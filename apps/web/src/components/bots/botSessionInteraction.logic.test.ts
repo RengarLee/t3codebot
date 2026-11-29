@@ -1,4 +1,8 @@
-import { BOT_WAKE_NOTIFICATION_DETAIL, isHiddenBotWakeNotification } from "@t3tools/bot/contracts";
+import {
+  BOT_WAKE_NOTIFICATION_DETAIL,
+  botReceiptWakeDetail,
+  isHiddenBotWakeNotification,
+} from "@t3tools/bot/contracts";
 import { MessageId, RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -46,7 +50,7 @@ describe("bot session interaction", () => {
           visibility: "local",
           item: {
             type: "notification",
-            detail: BOT_WAKE_NOTIFICATION_DETAIL,
+            detail: botReceiptWakeDetail({ used: 3, kept: 1 }),
           },
         } as never,
       },
@@ -86,19 +90,40 @@ describe("bot session interaction", () => {
       },
     };
 
-    const rows = deriveMessagesTimelineRows({
-      timelineEntries: [botWake, reply, normalWake],
-      isWorking: false,
-      activeTurnStartedAt: null,
-      latestRun: null,
-      turnDiffSummaries: [],
-      supportsConversationRollback: false,
-      toolCallVisibility: "showAll",
-    });
+    const earlier: TimelineEntry = {
+      ...reply,
+      id: "progress",
+      createdAt: at(11),
+      message: { ...reply.message, id: MessageId.make("progress"), text: "Checking." },
+    };
+    const unrelated: TimelineEntry = {
+      ...reply,
+      id: "unrelated",
+      createdAt: at(21),
+      message: {
+        ...reply.message,
+        id: MessageId.make("unrelated"),
+        runId: RunId.make("run-normal"),
+      },
+    };
+    for (const toolCallVisibility of ["showAll", "zen"] as const) {
+      const rows = deriveMessagesTimelineRows({
+        timelineEntries: [botWake, earlier, reply, normalWake, unrelated],
+        isWorking: false,
+        activeTurnStartedAt: null,
+        latestRun: null,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        toolCallVisibility,
+      });
 
-    const ids = rows.map((row) => row.id);
-    expect(ids).not.toContain("wake-bot");
-    expect(ids).toContain("reply-1");
-    expect(ids).toContain("wake-normal");
+      expect(rows.map((row) => row.id)).not.toContain("wake-bot");
+      expect(rows.map((row) => row.id)).toContain("wake-normal");
+      expect(
+        rows.flatMap((row) =>
+          row.kind === "message" && row.botMemoryTally ? [[row.id, row.botMemoryTally]] : [],
+        ),
+      ).toEqual([["reply-1", { used: 3, kept: 1 }]]);
+    }
   });
 });

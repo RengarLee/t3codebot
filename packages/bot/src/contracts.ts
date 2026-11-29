@@ -62,13 +62,33 @@ export const MAIN_BOT_ID = "main";
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
 
+export interface BotMemoryTally {
+  readonly used: number;
+  readonly kept: number;
+}
+
+export function botReceiptWakeDetail({ used, kept }: BotMemoryTally): string {
+  return `bot:wake:memory:${used}:${kept}`;
+}
+
+export function readBotMemoryTally(detail: string | undefined): BotMemoryTally | undefined {
+  const counts = detail?.match(/^bot:wake:memory:(\d+):(\d+)$/);
+  if (!counts) return undefined;
+  const used = Number(counts[1]);
+  const kept = Number(counts[2]);
+  return Number.isSafeInteger(used) && Number.isSafeInteger(kept) ? { used, kept } : undefined;
+}
+
 export function isHiddenBotWakeNotification(
   item:
     | { readonly type?: string | undefined; readonly detail?: string | undefined }
     | null
     | undefined,
 ): boolean {
-  return item?.type === "notification" && item.detail === BOT_WAKE_NOTIFICATION_DETAIL;
+  return (
+    item?.type === "notification" &&
+    (item.detail === BOT_WAKE_NOTIFICATION_DETAIL || readBotMemoryTally(item.detail) !== undefined)
+  );
 }
 
 export const BotRoleSchema = Schema.Literals(["main", "sub"]);

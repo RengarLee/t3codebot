@@ -75,17 +75,17 @@ export interface BotMemoryStoreShape {
   readonly listMemories: (
     status: BotMemoryStatus,
   ) => Effect.Effect<ReadonlyArray<BotMemoryRecord>, BotStoreError>;
-  readonly countMemories: () => Effect.Effect<number, BotStoreError>;
+  readonly countMemories: (threadId?: string) => Effect.Effect<number, BotStoreError>;
   /** Null when the id is unknown. */
   readonly updateMemory: (
     id: string,
     patch: BotMemoryPatch,
   ) => Effect.Effect<BotMemoryRecord | null, BotStoreError>;
-  /** Counts one use of each known id at `at`; unknown ids are ignored. */
+  /** Records one use per known id and returns those ids. */
   readonly recordUses: (
     ids: ReadonlyArray<string>,
     at: string,
-  ) => Effect.Effect<void, BotStoreError>;
+  ) => Effect.Effect<ReadonlyArray<string>, BotStoreError>;
   readonly upsertDomain: (
     input: Pick<BotDomainRecord, "name" | "about" | "aliases" | "archived">,
   ) => Effect.Effect<BotDomainRecord, BotStoreError>;
@@ -277,12 +277,16 @@ export function makeBotMemoryStore(
         ).map(mapMemoryRow),
       ),
 
-    countMemories: () =>
-      tryOp(
-        "countMemories",
-        () =>
-          (db.prepare("SELECT COUNT(*) AS n FROM bot_memories").get() as { readonly n: number }).n,
-      ),
+    countMemories: (threadId) =>
+      tryOp("countMemories", () => {
+        const row =
+          threadId === undefined
+            ? db.prepare("SELECT COUNT(*) AS n FROM bot_memories").get()
+            : db
+                .prepare("SELECT COUNT(*) AS n FROM bot_memories WHERE thread_id = ?")
+                .get(threadId);
+        return Number(row?.n ?? 0);
+      }),
 
     updateMemory: Effect.fn("bot.memory.update")(function* (id, patch) {
       const at = yield* now;
@@ -312,7 +316,7 @@ export function makeBotMemoryStore(
         const update = db.prepare(
           "UPDATE bot_memories SET uses = uses + 1, last_used_at = ? WHERE id = ?",
         );
-        for (const id of new Set(ids)) update.run(at, id);
+        return [...new Set(ids)].filter((id) => update.run(at, id).changes > 0);
       }),
 
     upsertDomain: Effect.fn("bot.memory.upsertDomain")(function* (input) {

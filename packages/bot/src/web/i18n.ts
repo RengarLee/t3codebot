@@ -4,6 +4,18 @@ import { SKILL_MESSAGES } from "./i18nSkills.ts";
 import { SESSION_MESSAGES } from "./i18nSessions.ts";
 
 export const BOT_MESSAGES = {
+  "bots.report.memoryTally": {
+    en: "Memories used: {used} · Saved: {kept}",
+    zh: "这件事用到 {used} 条记忆 · 记下 {kept} 条",
+    de: "Genutzte Erinnerungen: {used} · Gespeichert: {kept}",
+    es: "Recuerdos usados: {used} · Guardados: {kept}",
+    fr: "Souvenirs utilisés : {used} · Enregistrés : {kept}",
+    ja: "使った記憶 {used} 件 · 記録した記憶 {kept} 件",
+    ko: "활용한 기억 {used}개 · 저장한 기억 {kept}개",
+    "pt-BR": "Memórias usadas: {used} · Salvas: {kept}",
+    ru: "Записей использовано: {used} · Сохранено: {kept}",
+    sv: "Använda minnen: {used} · Sparade: {kept}",
+  },
   "bots.title": {
     en: "Bots",
     zh: "机器人",

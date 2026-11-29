@@ -314,6 +314,46 @@ const dreamCases: ReadonlyArray<{
     }),
     checks: [{ kind: "decision", id: "mt00006", actions: ["promote"] }],
   },
+  {
+    id: "receipt-quiet-own-words",
+    source: "真机试用：用户亲口说的“记住”，Home 已经答应过，做梦回执不再复述",
+    prompt: buildDreamPrompt({
+      temp: [
+        memory({
+          id: "mt00007",
+          text: "周报里都不要带审核人的名字",
+          kind: "rule",
+          source: "user",
+          domains: ["周报"],
+        }),
+      ],
+      formal: [],
+      domains: [
+        { name: "周报", about: "每周的工作周报", aliases: [], archived: false, updatedAt: at },
+      ],
+      workLog: [],
+      excerpts: [{ threadId: "home", text: "记住：以后周报里都不要带审核人的名字" }],
+    }),
+    checks: [
+      { kind: "decision", id: "mt00007", actions: ["promote"] },
+      { kind: "receipt", text: /^$/ },
+    ],
+  },
+  {
+    id: "receipt-tells-inferred",
+    source: "对照题：Bot 自己推断出来的，用户不知道，回执要说",
+    prompt: buildDreamPrompt({
+      temp: [memory({ id: "mt00008", text: "张三负责周报里的数据部分", domains: ["周报"] })],
+      formal: [],
+      domains: [],
+      workLog: [],
+      excerpts: [{ threadId: "t1", text: "连续三周的数据都是张三在整理，他下周还会接着做。" }],
+    }),
+    checks: [
+      { kind: "decision", id: "mt00008", actions: ["promote"] },
+      { kind: "receipt", text: /张三/ },
+    ],
+  },
 ];
 
 const WEEKLY_SKILL = `---

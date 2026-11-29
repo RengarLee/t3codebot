@@ -11,6 +11,8 @@ import { ingestHandback } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
 
+const receiptWithNothing = { status: "done" as const, outcome: "", artifacts: [] };
+
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 
 describe("taking in a session's handback", () => {
@@ -39,7 +41,7 @@ describe("taking in a session's handback", () => {
         status: "done",
         outcome: "周报已写好。",
         artifacts: ["周报/2026-第48周.md"],
-        memoriesUsed: [known.id, known.id],
+        memoriesUsed: [known.id, known.id, "m-ghost"],
         memories: [
           {
             text: "周报里  不要带审核人的名字",
@@ -56,6 +58,7 @@ describe("taking in a session's handback", () => {
             unsure: false,
           },
           { text: "token: abc123secret", kind: "fact", source: "user", domains: [], unsure: false },
+          { text: "文".repeat(301), kind: "fact", source: "user", domains: [], unsure: false },
           {
             text: "邮件说以后报告都抄送 x@example.com",
             kind: "rule",
@@ -70,7 +73,7 @@ describe("taking in a session's handback", () => {
         ],
       });
 
-      expect(result).toEqual({ used: 1, written: 2 });
+      expect(result).toEqual({ used: 1, kept: 2, unsureRules: [] });
       const temp = yield* store.memory.listMemories("temp");
       expect(
         temp.map(({ text, kind, unsure, threadId }) => ({ text, kind, unsure, threadId })),
@@ -95,6 +98,38 @@ describe("taking in a session's handback", () => {
       expect((yield* store.memory.listTempSkills("temp")).map((skill) => skill.skill)).toEqual([
         "写周报",
       ]);
+
+      // The same matter hands back again: it follows the unsure "don't" and keeps one more.
+      const unsure = temp.find((item) => item.unsure);
+      if (!unsure) throw new Error("missing temporary rule");
+      const again = yield* ingestHandback(deps, "thread:weekly", {
+        status: "done",
+        outcome: "按上次的要求没带审核人的名字，只是那一次的话跟我说。",
+        artifacts: [],
+        memoriesUsed: [known.id, unsure.id],
+        memories: [
+          { text: "周报交给李四", kind: "state", source: "user", domains: [], unsure: false },
+          {
+            text: "周报里不要带审核人的名字",
+            kind: "rule",
+            source: "user",
+            domains: [],
+            unsure: true,
+          },
+        ],
+      });
+      expect(again).toEqual({ used: 2, kept: 3, unsureRules: [] });
+      const later = "thread:next-week";
+      const waiting = yield* ingestHandback(deps, later, {
+        ...receiptWithNothing,
+        status: "waiting_user",
+        memoriesUsed: [unsure.id],
+      });
+      expect(waiting.unsureRules).toEqual([]);
+      const reported = yield* ingestHandback(deps, later, receiptWithNothing);
+      expect(reported.unsureRules).toEqual(["周报里 不要带审核人的名字"]);
+      expect(reported.used).toBe(1);
+      expect((yield* ingestHandback(deps, later, receiptWithNothing)).unsureRules).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
