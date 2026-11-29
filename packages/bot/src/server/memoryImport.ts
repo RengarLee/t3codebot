@@ -5,6 +5,7 @@ import { MAIN_BOT_ID } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
 import { writeAllMemoryFiles } from "./memoryFiles.ts";
 import { SENSITIVE_MEMORY_PATTERN } from "./memoryOperations.ts";
+import { writeSkillIndex } from "./skillDream.ts";
 import { readStandingNotes } from "./standingNotes.ts";
 
 /** The bullet lines of a memory file, without the "- " marker. */
@@ -55,4 +56,5 @@ export const prepareMainBotMemory = Effect.fn("bot.memory.prepareMain")(function
     botId: MAIN_BOT_ID,
     titleOf,
   });
+  yield* writeSkillIndex(store, folder);
 });

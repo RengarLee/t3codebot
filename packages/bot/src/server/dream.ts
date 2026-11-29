@@ -8,8 +8,10 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   BOT_DREAM_JSON_SCHEMA,
+  BOT_SKILL_DREAM_JSON_SCHEMA,
   BOT_WAKE_NOTIFICATION_DETAIL,
   BotDreamResultSchema,
+  BotSkillDreamResultSchema,
   DREAM_TITLE_PREFIX,
   MAIN_BOT_ID,
   type BotDreamResult,
@@ -20,6 +22,13 @@ import type { BotHostThreadLifecycleEvent, BotHostThreadMessage } from "./host.t
 import { writeAllMemoryFiles } from "./memoryFiles.ts";
 import { SENSITIVE_MEMORY_PATTERN } from "./memoryOperations.ts";
 import { normalizeDomainName, type BotDomainRecord, type BotMemoryRecord } from "./memoryStore.ts";
+import {
+  applySkillDreamResult,
+  buildSkillDreamPrompt,
+  hasRepeatedWorkWithoutSkill,
+  listMainSkills,
+  writeSkillIndex,
+} from "./skillDream.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Every number that decides when the dream runs and how much it reads. */
@@ -287,6 +296,10 @@ export function formatDreamReceipt(result: BotDreamResult, outcome: DreamOutcome
 }
 
 const decodeDreamResult = Schema.decodeUnknownOption(BotDreamResultSchema);
+const decodeSkillDreamResult = Schema.decodeUnknownOption(BotSkillDreamResultSchema);
+
+/** The skills step sees this much of the work log, to spot work done again and again. */
+const SKILL_WORK_LOG_ROWS = 60;
 
 export interface DreamService {
   /** Any session activity; the dream waits until the user has been away for a while. */
@@ -301,7 +314,11 @@ export interface DreamService {
 }
 
 const InflightJson = Schema.fromJsonString(
-  Schema.Struct({ threadId: Schema.String, startedAt: Schema.String }),
+  Schema.Struct({
+    threadId: Schema.String,
+    startedAt: Schema.String,
+    step: Schema.Literals(["memory", "skills"]),
+  }),
 );
 const encodeInflight = Schema.encodeSync(InflightJson);
 const decodeInflight = Schema.decodeUnknownOption(InflightJson);
@@ -400,7 +417,41 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     });
     yield* memory.setSetting(
       SETTING_INFLIGHT,
-      encodeInflight({ threadId: launched.threadId, startedAt: now }),
+      encodeInflight({ threadId: launched.threadId, startedAt: now, step: "memory" }),
+    );
+    return true;
+  });
+
+  /** The second step: only when there are skill notes or repeated work that no skill covers. */
+  const startSkills = Effect.fn("bot.dream.startSkills")(function* (since: string | null) {
+    const notes = yield* memory.listTempSkills("temp");
+    const receipts = yield* store.listSessionReceipts(MAIN_BOT_ID);
+    const recent = receipts.filter((receipt) => since === null || receipt.receivedAt >= since);
+    if (notes.length === 0 && !hasRepeatedWorkWithoutSkill(recent)) return false;
+    const home = yield* store.getHome(MAIN_BOT_ID);
+    if (home?.projectId == null) return false;
+    const workLog = yield* Effect.forEach(receipts.slice(0, SKILL_WORK_LOG_ROWS), (receipt) =>
+      titleOf(receipt.threadId).pipe(
+        Effect.map((title) => ({
+          title: title ?? "",
+          did: receipt.summary ?? receipt.outcome,
+          skillsUsed: receipt.skillsUsed ?? [],
+          at: receipt.receivedAt,
+        })),
+      ),
+    );
+    const now = yield* isoNow;
+    const launched = yield* orchestration.launchThread({
+      projectId: home.projectId,
+      title: `${DREAM_TITLE_PREFIX}skills ${now.slice(0, 10)}`,
+      initialText: buildSkillDreamPrompt({ notes, skills: yield* listMainSkills(store), workLog }),
+      outputSchema: BOT_SKILL_DREAM_JSON_SCHEMA,
+      runtimeMode: "approval-required",
+      clientRequestId: `bot:dream:skills:${now}`,
+    });
+    yield* memory.setSetting(
+      SETTING_INFLIGHT,
+      encodeInflight({ threadId: launched.threadId, startedAt: now, step: "skills" }),
     );
     return true;
   });
@@ -418,28 +469,58 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     }),
   );
 
-  const handleOutput = Effect.fn("bot.dream.handleOutput")(function* (output: unknown) {
+  const tellHome = Effect.fn("bot.dream.tellHome")(function* (text: string | null) {
+    const home = yield* store.getHome(MAIN_BOT_ID);
+    if (text === null || home?.homeThreadId == null) return;
+    yield* orchestration.sendMessage({
+      threadId: home.homeThreadId,
+      text,
+      notification: {
+        summary: "整理回执",
+        outcome: "updated",
+        detail: BOT_WAKE_NOTIFICATION_DETAIL,
+      },
+      clientRequestId: `bot:dream:receipt:${yield* isoNow}`,
+    });
+  });
+
+  const markDreamed = Effect.gen(function* () {
+    yield* memory.setSetting(SETTING_LAST, yield* isoNow);
+  });
+
+  const handleMemoryOutput = Effect.fn("bot.dream.handleMemoryOutput")(function* (output: unknown) {
     const result = decodeDreamResult(output);
     if (result._tag === "None") return yield* finish("the output does not fit");
     const outcome = yield* applyDreamResult(store, result.value);
     const folder = yield* mainFolder;
     yield* writeAllMemoryFiles({ store, folder, botId: MAIN_BOT_ID, titleOf });
     yield* options.refreshInstructions;
-    yield* memory.setSetting(SETTING_LAST, yield* isoNow);
+    const since = yield* memory.getSetting(SETTING_LAST);
     yield* finish(null);
-    const text = formatDreamReceipt(result.value, outcome);
-    const home = yield* store.getHome(MAIN_BOT_ID);
-    if (text !== null && home?.homeThreadId != null) {
-      yield* orchestration.sendMessage({
-        threadId: home.homeThreadId,
-        text,
-        notification: {
-          summary: "整理回执",
-          outcome: "updated",
-          detail: BOT_WAKE_NOTIFICATION_DETAIL,
-        },
-        clientRequestId: `bot:dream:receipt:${yield* isoNow}`,
-      });
+    yield* tellHome(formatDreamReceipt(result.value, outcome));
+    const skillsStarted = yield* startSkills(since).pipe(
+      Effect.catchCause((cause) =>
+        warn("bot dream skills step skipped")(cause).pipe(Effect.as(false)),
+      ),
+    );
+    if (!skillsStarted) yield* markDreamed;
+  });
+
+  const handleSkillsOutput = Effect.fn("bot.dream.handleSkillsOutput")(function* (
+    threadId: string,
+    output: unknown,
+  ) {
+    yield* markDreamed;
+    const result = decodeSkillDreamResult(output);
+    if (result._tag === "None") return yield* finish("the skills output does not fit");
+    const outcome = yield* applySkillDreamResult(deps, result.value, threadId);
+    yield* writeSkillIndex(store, yield* mainFolder);
+    yield* finish(null);
+    const receipt = result.value.receipt.trim();
+    if (outcome.written.length > 0 && receipt.length > 0) {
+      yield* tellHome(
+        `Dream receipt (pass on to the user in one short line; never say "skill"): ${receipt}`,
+      );
     }
   });
 
@@ -449,18 +530,24 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
           .withPermits(1)(
             Effect.gen(function* () {
               const inflight = yield* inflightThread;
-              if (inflight?.threadId !== event.threadId) return;
-              if (event.type === "run_output") return yield* handleOutput(event.output);
-              if (event.type === "runtime_request_pending") {
-                return yield* finish("the dream asked for permission");
+              if (inflight === null || inflight.threadId !== event.threadId) return;
+              if (event.type === "run_output") {
+                return inflight.step === "memory"
+                  ? yield* handleMemoryOutput(event.output)
+                  : yield* handleSkillsOutput(event.threadId, event.output);
               }
-              if (
-                event.status === "failed" ||
-                event.status === "interrupted" ||
-                event.status === "cancelled"
-              ) {
-                return yield* finish(`the dream ended ${event.status}`);
-              }
+              const problem =
+                event.type === "runtime_request_pending"
+                  ? "the dream asked for permission"
+                  : event.status === "failed" ||
+                      event.status === "interrupted" ||
+                      event.status === "cancelled"
+                    ? `the dream ended ${event.status}`
+                    : null;
+              if (problem === null) return;
+              // A failed skills step still counts as tonight's dream; memory was already tidied.
+              if (inflight.step === "skills") yield* markDreamed;
+              yield* finish(problem);
             }),
           )
           .pipe(Effect.catchCause(warn("bot dream event failed")), Effect.as(true))

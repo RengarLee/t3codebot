@@ -152,7 +152,7 @@ requires the user's explicit OK.`;
  * Where a bot's skills live and the one rule about changing them. The bot server keeps the history
  * of every change; the bot only reads and writes these folders.
  */
-function renderSkillsSection(skills: BotSkillRoots, extra = ""): string {
+function renderSkillsSection(skills: BotSkillRoots): string {
   return `## Skills
 
 Procedures live as \`<name>/SKILL.md\` in two folders you can read and write. Look for a matching
@@ -163,14 +163,30 @@ skill in both before you start a task. A skill name is unique across the two.
 
 Skills change only with the user's OK: never create, edit, or delete one on your own. When you
 learn something worth keeping, follow the \`skill-improver\` skill in the shared folder: it says how
-to propose a change and how to apply one the user approved.${extra}`;
+to propose a change and how to apply one the user approved.`;
 }
 
-/** The Home rules forbid doing work in Home; applying a skill change the user approved is the exception. */
-const SKILL_APPROVAL_IN_HOME = `
+/** Bot's skills are tidied by its dream; a session only reads them and notes what should change. */
+function renderMainSkillsSection(skills: BotSkillRoots): string {
+  return `## Skills
 
-The Home rules above do not stop you from applying a skill change the user approved (in chat, or
-through a message saying the user approved a suggestion): make that edit yourself, here.`;
+Procedures live as \`<name>/SKILL.md\` in two folders. Look for a matching skill in both before you
+start, and check \`./memory/SKILLS.md\` for how far each one is trusted.
+
+- Shared by every bot: \`${skills.sharedDir}\`
+- Bot's own: \`${skills.ownDir}\`
+
+How far a skill is trusted changes how carefully you work:
+- 新手: check the result against the skill's "验收标准" twice before you hand back, hand back
+  \`needs_decision\` before any step you cannot undo, and start \`outcome\` with "新做法".
+- 熟练 and 放心: check against "验收标准" as usual.
+
+Never create, edit or delete a skill file in an ordinary session: write what should change in the
+handback's \`skills\` and the bot server tidies skills overnight. The one exception is a session
+titled "Skill: …", started because the user asked for a way of doing something to be made or
+changed now: write it there, following the shared \`skill-improver\` skill's "How to apply a
+change" with basis \`user_request\`, and end each file with "## 验收标准".`;
+}
 
 /**
  * Bot's standing instructions. Providers read `AGENTS.md` (Claude reads `CLAUDE.md`) from the
@@ -294,6 +310,12 @@ standing preferences above. Then fill the handback:
 - A "Session finished" wake is input for your answer, not the subject of it. Give the actual
   result, blocker or decision in one or two short sentences, naming the matter so the user knows
   which one it is. Strip receipt and routing language. Link the session or artifact when it helps.
+- When the user asks for a way of doing something to be made or changed now ("做个技能",
+  "以后都按这个流程"), and it is about the matter just finished, pass the request to that session
+  with \`t3_thread_send\`: it remembers the steps best. Otherwise launch a session titled
+  "Skill: <what>" with the user's words. Never use the word skill with the user.
+- A session's \`outcome\` that starts with "新做法" is work Bot is still new at: say this kind of
+  thing is still new to you and ask the user to check the result.
 - A "Dream receipt" wake is what you tidied in your memory overnight. Pass it on in one or two
   short lines in your own words and ask its questions; never mention domains, ids or skills. Say
   nothing when it holds nothing the user would care about.
@@ -335,7 +357,7 @@ not approved, ask the user first. On "Working folders updated", continue the pen
 
 ${renderWorkingFoldersSection({ sessionsOnly: true })}
 
-${renderSkillsSection(skills, SKILL_APPROVAL_IN_HOME)}
+${renderMainSkillsSection(skills)}
 `;
 }
 

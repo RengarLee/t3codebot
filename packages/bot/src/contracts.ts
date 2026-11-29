@@ -382,7 +382,7 @@ export const SkillNameSchema = Schema.String.check(
 );
 
 /** The built-in skill every bot gets through the shared folder. */
-export const BUILTIN_SKILL_NAMES = ["skill-improver"] as const;
+export const BUILTIN_SKILL_NAMES = ["skill-improver", "memory-rules"] as const;
 
 /**
  * Where a skill lives. `shared` skills are read by every bot, so one edit reaches all of them;
@@ -678,6 +678,52 @@ export const BOT_DREAM_JSON_SCHEMA = strictObject({
   receipt: {
     type: "string",
     description: "One or two plain sentences for the user about what was remembered or changed.",
+  },
+});
+
+/** What the skills step of the dream hands back: whole skill files to write, and notes to retire. */
+export const BotSkillDreamResultSchema = Schema.Struct({
+  skills: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      content: Schema.String,
+      reason: Schema.String,
+      notes: Schema.Array(Schema.String),
+    }),
+  ),
+  retire: Schema.Array(Schema.String),
+  receipt: Schema.String,
+});
+export type BotSkillDreamResult = typeof BotSkillDreamResultSchema.Type;
+
+/** `BotSkillDreamResultSchema` as the JSON Schema the skills step hands back. */
+export const BOT_SKILL_DREAM_JSON_SCHEMA = strictObject({
+  skills: {
+    type: "array",
+    description: "Skills to create or rewrite, each as the complete new SKILL.md. Empty when none.",
+    items: strictObject({
+      name: {
+        type: "string",
+        description: "Folder name: lowercase letters, digits and single hyphens.",
+      },
+      content: { type: "string", description: "The whole SKILL.md, front matter first." },
+      reason: { type: "string", description: "Why, in one sentence." },
+      notes: {
+        type: "array",
+        items: { type: "string" },
+        description: "Ids of the temporary skill notes this covers.",
+      },
+    }),
+  },
+  retire: {
+    type: "array",
+    items: { type: "string" },
+    description: "Ids of temporary skill notes that are not worth acting on.",
+  },
+  receipt: {
+    type: "string",
+    description:
+      "One plain sentence for the user about which ways of doing things changed, without the word skill. Empty when none.",
   },
 });
 

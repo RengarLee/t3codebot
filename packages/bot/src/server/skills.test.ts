@@ -669,7 +669,12 @@ describe("bot shared skills", () => {
           );
           expect(agents).toContain(roots.shared);
           expect(agents).toContain("skill-improver");
-          expect(agents).toContain("Skills change only with the user's OK");
+          // Bot's own skills are tidied by its dream; a sub-bot still changes them with the user's OK.
+          expect(agents).toContain(
+            botId === MAIN_BOT_ID
+              ? "the bot server tidies skills overnight"
+              : "Skills change only with the user's OK",
+          );
         }
 
         // A run ending in either bot's project records an edit to the shared folder.
@@ -700,9 +705,12 @@ describe("bot shared skills", () => {
       expect(shipped).toContain("name: skill-improver");
       expect(shipped).toContain('"kind": "suggest"');
       expect(shipped).toContain('"kind": "change"');
-      expect((yield* listSkills(deps, SHARED)).skills).toMatchObject([
-        { name: "skill-improver", revision: 1, builtin: true, deleted: false },
-      ]);
+      expect((yield* listSkills(deps, SHARED)).skills).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: "skill-improver", revision: 1, builtin: true }),
+          expect.objectContaining({ name: "memory-rules", revision: 1, builtin: true }),
+        ]),
+      );
       expect(
         (yield* skillHistory(deps, { scope: SHARED, name: "skill-improver" })).revisions,
       ).toMatchObject([{ revision: 1, trigger: "builtin", botId: null }]);

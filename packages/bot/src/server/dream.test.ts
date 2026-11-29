@@ -10,6 +10,7 @@ import * as Stream from "effect/Stream";
 
 import type { BotDreamResult } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
+import { ensureMainBotInStateDir } from "./registry.ts";
 import {
   DEFAULT_DREAM_POLICY,
   applyDreamResult,
@@ -391,5 +392,105 @@ describe("a whole dream", () => {
         // Nothing left to tidy: a second dream does not start.
         expect(yield* dream.dreamNow).toBe(false);
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("follows the memory step with the skills step when sessions left skill notes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      yield* ensureMainBotInStateDir(stateDir);
+      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p-main" });
+      const skillNote = yield* store.memory.insertTempSkill({
+        kind: "new",
+        skill: "weekly-report",
+        note: "1. 拉 TFS 2. 排版 3. 自查",
+        threadId: "t1",
+      });
+
+      const launched: Array<BotHostLaunchThreadInput> = [];
+      const sent: Array<BotHostSendMessageInput> = [];
+      const orchestration: BotHostOrchestrationShape = {
+        readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
+        ensureProject: () => Effect.succeed({ projectId: "p-main" }),
+        syncProjectFolders: () => Effect.void,
+        updateProjectTitle: () => Effect.void,
+        getThread: (threadId) => Effect.succeed({ threadId, projectId: "p-main", title: threadId }),
+        launchThread: (input) =>
+          Effect.sync(() => {
+            launched.push(input);
+            return {
+              threadId: `dream-${launched.length}`,
+              projectId: input.projectId,
+              resumed: false,
+            };
+          }),
+        sendMessage: (input) =>
+          Effect.sync(() => {
+            sent.push(input);
+            return { threadId: input.threadId, messageId: "m", sequence: 1 };
+          }),
+        settleThread: () => Effect.void,
+        readRunResult: () => Effect.succeed(null),
+        readThreadMessages: () => Effect.succeed([]),
+        subscribeThreadEvents: () => Stream.empty,
+      };
+      const dream = yield* makeDream(
+        { stateDir, store, orchestration },
+        {
+          refreshInstructions: Effect.void,
+          policy: { checkEveryMs: 24 * hour, minIntervalMs: 24 * hour },
+        },
+      );
+      yield* dream.dreamNow;
+      yield* dream.handleThreadEvent(
+        { type: "run_output", threadId: "dream-1", runId: "r1", output: emptyResult },
+        launched[0]?.title ?? "",
+      );
+      expect(launched.map((input) => input.title.split(" ").slice(0, 2).join(" "))).toEqual([
+        "Dream: memory",
+        "Dream: skills",
+      ]);
+      expect(launched[1]?.initialText).toContain(skillNote.id);
+
+      const content = [
+        "---",
+        "name: weekly-report",
+        "description: 写周报。",
+        "---",
+        "",
+        "1. 拉 TFS",
+        "",
+        "## 验收标准",
+        "- 不带审核人名字",
+        "",
+      ].join("\n");
+      yield* dream.handleThreadEvent(
+        {
+          type: "run_output",
+          threadId: "dream-2",
+          runId: "r2",
+          output: {
+            skills: [{ name: "weekly-report", content, reason: "做了三次", notes: [skillNote.id] }],
+            retire: [],
+            receipt: "写周报的做法定下来了。",
+          },
+        },
+        launched[1]?.title ?? "",
+      );
+      expect(
+        yield* fs.readFileString(
+          path.join(stateDir, "bots", "main", "skills", "weekly-report", "SKILL.md"),
+        ),
+      ).toBe(content);
+      expect(
+        yield* fs.readFileString(
+          path.join(stateDir, "bots", "main", "workspace", "memory", "SKILLS.md"),
+        ),
+      ).toContain("- weekly-report（新手）：写周报。");
+      expect(sent.at(-1)?.text).toContain("写周报的做法定下来了。");
+      expect(yield* dream.dreamNow).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
