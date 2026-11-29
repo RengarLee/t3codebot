@@ -345,6 +345,15 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     return true;
   });
 
+  // The main bot's memory lives in its store; the review must see it to avoid re-noting known rules.
+  const knownMainMemories = Effect.gen(function* () {
+    const known = [
+      ...(yield* store.memory.listMemories("formal")),
+      ...(yield* store.memory.listMemories("temp")),
+    ];
+    return { bot: known.map((item) => `- ${item.text}`).join("\n"), user: "" };
+  }).pipe(Effect.orElseSucceed(() => ({ bot: "", user: "" })));
+
   const keepAsTemporary = Effect.fn("bot.skillReview.keepAsTemporary")(function* (
     row: SkillReviewRecord,
     result: SkillReviewResult,
@@ -479,10 +488,13 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
             bot: options.botFiles.read(botId, "MEMORY.md"),
             user: options.botFiles.read(botId, "USER.md"),
           }).pipe(Effect.orElseSucceed(() => null));
-    const prompt = yield* buildPrompt(botId, fresh, {
-      bot: memory?.bot.content ?? "",
-      user: memory?.user.content ?? "",
-    });
+    const prompt = yield* buildPrompt(
+      botId,
+      fresh,
+      botId === MAIN_BOT_ID
+        ? yield* knownMainMemories
+        : { bot: memory?.bot.content ?? "", user: memory?.user.content ?? "" },
+    );
     const done = yield* Deferred.make<void>();
     const reviewThreadId = yield* rowLock.withPermits(1)(
       Effect.gen(function* () {

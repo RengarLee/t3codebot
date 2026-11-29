@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 
 import type { BotSessionReceiptRecord } from "./db.ts";
 import {
@@ -171,14 +172,17 @@ describe("top layer", () => {
 
 describe("work log and file names", () => {
   it("writes one row per session with its summary and domains", () => {
-    const log = renderWorkLog([
-      {
-        ...session(0, { summary: "汇总了本周 TFS 完成项", domains: ["周报"] }),
-        title: "写周报 | 第48周",
-      },
-    ]);
+    const log = renderWorkLog(
+      [
+        {
+          ...session(0, { summary: "汇总了本周 TFS 完成项", domains: ["周报"] }),
+          title: "写周报 | 第48周",
+        },
+      ],
+      DateTime.zoneMakeOffset(8 * 60 * 60 * 1000),
+    );
     expect(log).toContain(
-      "| 2026-11-28 00:00 | 写周报 \\| 第48周 `thread:0` | 汇总了本周 TFS 完成项 | ok | 周报 |",
+      "| 2026-11-28 08:00 | 写周报 \\| 第48周 `thread:0` | 汇总了本周 TFS 完成项 | ok | 周报 |",
     );
   });
 

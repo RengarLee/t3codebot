@@ -338,7 +338,8 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
   const { store, orchestration } = deps;
   const { memory } = store;
   const lock = yield* Semaphore.make(1);
-  let lastActivityAt: string | null = null;
+  // Activity is not persisted, so a (re)start counts as activity: an update mid-chat must not dream.
+  let lastActivityAt: string | null = yield* isoNow;
   const warn = (message: string) => (cause: unknown) => Effect.logWarning(message, { cause });
 
   const mainFolder = Effect.gen(function* () {

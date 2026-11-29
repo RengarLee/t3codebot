@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -192,7 +193,12 @@ export function renderTempMemoryFile(temp: ReadonlyArray<BotMemoryRecord>): stri
 /** The work log (办事记录): one line per finished session, newest first. */
 export function renderWorkLog(
   entries: ReadonlyArray<BotSessionReceiptRecord & { readonly title: string }>,
+  zone: DateTime.TimeZone = DateTime.zoneMakeLocal(),
 ): string {
+  const at = (iso: string) =>
+    DateTime.formatIsoOffset(DateTime.setZone(DateTime.makeUnsafe(iso), zone))
+      .slice(0, 16)
+      .replace("T", " ");
   const cell = (value: string) => value.replaceAll("|", "\\|").replaceAll(/\r?\n/g, " ");
   const rows =
     entries.length === 0
@@ -202,7 +208,7 @@ export function renderWorkLog(
           "| --- | --- | --- | --- | --- |",
           ...entries.map(
             (entry) =>
-              `| ${entry.receivedAt.slice(0, 16).replace("T", " ")} | ${cell(entry.title)} \`${entry.threadId}\` | ${cell(entry.summary ?? "")} | ${cell(entry.outcome)} | ${cell((entry.domains ?? []).join("、"))} |`,
+              `| ${at(entry.receivedAt)} | ${cell(entry.title)} \`${entry.threadId}\` | ${cell(entry.summary ?? "")} | ${cell(entry.outcome)} | ${cell((entry.domains ?? []).join("、"))} |`,
           ),
         ].join("\n");
   return `# 办事记录\n\n每个办完的会话一行，最新的在上面。开工前可以在这里找做过的类似的事来参考。不要改这个文件。\n\n${rows}\n`;

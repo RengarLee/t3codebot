@@ -81,7 +81,9 @@ describe("bot prompt templates", () => {
     expect(main).not.toContain("## Custom instructions and memory");
     expect(main).toContain("Read `./domains/<name>.md` for each one before you\n  begin.");
     expect(main).toContain("3. Domains: the names from the domain index above");
-    expect(main).toContain('launch a session titled\n  "Remember: <a few words>"');
+    expect(main).toContain(
+      `launch a session titled\n  "Remember: <a few words in the user's language>"`,
+    );
     expect(main).toContain("Never mention domains, skills, memory ids");
     expect(main).toContain('"required":["status","outcome","artifacts","summary"');
   });

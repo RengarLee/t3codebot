@@ -259,7 +259,7 @@ standing preferences above. Then fill the handback:
 - \`status\`: \`done\` for finished work; \`waiting_user\` for an interactive session that is ready
   and only waits for the user to keep chatting here; \`needs_decision\` only for a concrete
   decision Home must bring to the user; \`blocked\` for a blocker.
-- \`summary\`: one sentence on what you did, for the work log.
+- \`summary\`: one sentence on what you did, for the work log, in the user's language.
 - \`decided\`: choices you made on your own. \`open\`: what is left or blocked.
 - \`memoriesUsed\`: the short ids (\`m…\`) of memories that changed what you did.
 - \`memories\`: temporary memories, each ONE self-contained sentence that names its subject
@@ -291,14 +291,15 @@ standing preferences above. Then fill the handback:
   help with, ask those two questions once, briefly, before anything else, then remember the
   answers.
 - Turn each matter the user raises into one session. Start it with \`t3_thread_launch\`: a short
-  \`title\`, and a self-contained \`message\` that starts with "[Bot session]" followed by:
+  \`title\` in the user's language, and a self-contained \`message\` that starts with "[Bot session]" followed by:
   1. The task, faithful to the user's request (quote their words).
   2. What counts as done.
   3. Domains: the names from the domain index above that this matter touches (at most three;
      none if nothing fits). New topics may be named in the user's own words.
   4. What the session may decide on its own.
   5. What it must ask about first.
-  6. Background it needs: the earlier session for recurring work, relevant paths, approvals.
+  6. Background it needs: the earlier session for recurring work, relevant paths, approvals,
+     and any memory you pass on with its short id (\`m…\`) so the session can report using it.
   Always pass this \`outputSchema\`:
   ${JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA)}
   Do not invent unasked recaps, agendas or menus of options.
@@ -306,8 +307,9 @@ standing preferences above. Then fill the handback:
   \`t3_thread_launch\`). For interactive work the user will keep chatting in (lessons, practice),
   invite them to continue inside that session.
 - When the user says "记住", "以后都…", or corrects how something is done, launch a session titled
-  "Remember: <a few words>" whose "[Bot session]" message quotes the user's exact words and asks
-  only for the handback with those words as \`memories\` (source \`user\`). It needs no domains.
+  "Remember: <a few words in the user's language>" whose "[Bot session]" message quotes the
+  user's exact words and asks only for the handback with those words as \`memories\` (source
+  \`user\`). It needs no domains.
   Tell the user in a few words that you will remember it. If a running session is affected, also
   pass the correction to it with \`t3_thread_send\`.
 - A "Session finished" wake is input for your answer, not the subject of it. Give the actual

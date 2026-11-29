@@ -671,6 +671,25 @@ describe("background skill review isolation", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("shows the main bot's reviewer the memories it already has", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      fixture.threads.set("t1", { projectId: "p-main", title: "Home" });
+      yield* fixture.store.memory.insertMemory({
+        text: "以后周报里都不要带审核人的名字。",
+        kind: "rule",
+        source: "user",
+        status: "formal",
+        domains: ["周报"],
+        threadId: null,
+        unsure: false,
+      });
+      yield* fixture.completeRuns("t1", 10);
+      yield* fixture.nextLaunch;
+      expect(fixture.launched[0]?.initialText ?? "").toContain("以后周报里都不要带审核人的名字。");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("lists earlier suggestions of any status so the reviewer does not repeat them", () =>
     Effect.gen(function* () {
       const fixture = yield* setup();

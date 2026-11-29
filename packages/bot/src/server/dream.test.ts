@@ -326,8 +326,10 @@ describe("a whole dream", () => {
             policy: { checkEveryMs: 24 * hour, minIntervalMs: 24 * hour },
           },
         );
-        // The worker's own first check may already have started it; asking again starts nothing new.
-        yield* dream.dreamNow;
+        // A server start counts as activity, so the worker's first check waits for the user to go idle.
+        yield* Effect.yieldNow;
+        expect(launched).toHaveLength(0);
+        expect(yield* dream.dreamNow).toBe(true);
         expect(yield* dream.dreamNow).toBe(false);
         expect(launched).toHaveLength(1);
         expect(launched[0]?.title).toMatch(/^Dream: memory \d{4}-\d{2}-\d{2}$/);
