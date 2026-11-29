@@ -3,7 +3,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import type { BotSessionReceiptRecord, BotStoreShape } from "./db.ts";
-import type { BotDomainRecord, BotMemoryRecord } from "./memoryStore.ts";
+import type { BotBanRecord, BotDomainRecord, BotMemoryRecord } from "./memoryStore.ts";
+
+const BAN_VERBS: Readonly<Record<BotBanRecord["action"], string>> = {
+  open_url: "不打开",
+  delete: "不删除",
+  send: "不发送给",
+  pay: "不付钱给",
+};
 
 /** Each block a session reads at the start stays under this many lines (第 20、33 条). */
 export const LAYER_MAX_LINES = 50;
@@ -133,6 +140,7 @@ export function renderDomainFile(
 export function renderTopLayer(
   formal: ReadonlyArray<BotMemoryRecord>,
   domains: ReadonlyArray<BotDomainRecord>,
+  bans: ReadonlyArray<BotBanRecord> = [],
 ): string {
   const crossDomain = formal
     .filter((memory) => memory.domains.length === 0)
@@ -150,8 +158,13 @@ export function renderTopLayer(
     (domain) =>
       `- **${domain.name}**${domain.aliases.length > 0 ? `（${domain.aliases.join("、")}）` : ""}：${domain.about}`,
   );
+  const banLines = bans.map(
+    (ban) => `- ${BAN_VERBS[ban.action]} ${ban.target}（用户原话：${ban.rule}）`,
+  );
   const lines = capLines(
     [
+      // First, so the cap never cuts them.
+      ["绝对不做", banLines],
       ["关于用户和长期偏好", crossDomain.map(line)],
       ["领域目录", index],
     ],
@@ -248,7 +261,7 @@ export const writeAllMemoryFiles = Effect.fn("bot.memoryFiles.all")(function* (
   const receipts = yield* deps.store.listSessionReceipts(deps.botId);
   yield* writeFileIfChanged(
     path.join(deps.folder, MEMORY_FILES.top),
-    renderTopLayer(formal, domains),
+    renderTopLayer(formal, domains, yield* deps.store.memory.listBans()),
   );
   yield* writeFileIfChanged(
     path.join(deps.folder, MEMORY_FILES.formal),

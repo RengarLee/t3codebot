@@ -145,6 +145,25 @@ describe("top layer", () => {
     expect(top).not.toContain("旧项目");
   });
 
+  it("puts the user's hard bans first, where the line cap can never cut them", () => {
+    const top = renderTopLayer(
+      [],
+      [weekly],
+      [
+        {
+          id: "b1",
+          action: "open_url",
+          target: "example.com",
+          rule: "以后别打开 example.com",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        },
+      ],
+    );
+    expect(
+      top.startsWith("## 绝对不做\n- 不打开 example.com（用户原话：以后别打开 example.com）\n"),
+    ).toBe(true);
+  });
+
   it("is empty before anything is known", () => {
     expect(renderTopLayer([], [])).toBe("");
   });
