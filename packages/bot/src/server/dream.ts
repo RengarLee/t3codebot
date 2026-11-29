@@ -758,12 +758,16 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
 
   // Visible on its own, without Home's model: a Home that cannot be checked may not run at all.
   const tellBanState = Effect.fn("bot.dream.tellBanState")(function* (
-    state: "active" | "pending" | "lifted",
+    state: "active" | "pending" | "lifted" | "removed",
     change: { readonly host: string; readonly rule: string; readonly messageId: string },
   ) {
     const home = yield* store.getHome(MAIN_BOT_ID);
     if (home?.homeThreadId == null) return;
-    const text = banStateMessage(state, change.host, change.rule);
+    const text = banStateMessage(
+      state,
+      state === "removed" ? change.rule : change.host,
+      change.rule,
+    );
     yield* options.postNotice({
       threadId: home.homeThreadId,
       text,
@@ -808,12 +812,18 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
           }
           const found = liftsInLatestHomeMessage(messages, bans, used, latest.id);
           if (found === null) return;
-          const lifted: Array<{ messageId: string; host: string; rule: string }> = [];
+          const lifted: Array<{ messageId: string; host: string; rule: string; site: boolean }> =
+            [];
           for (const ban of found.bans) {
             if (yield* memory.removeBan(ban.id)) {
               const host = banHost(ban.target) ?? ban.target;
               yield* voidRefusals(ban, host);
-              lifted.push({ messageId: found.messageId, host, rule: ban.rule });
+              lifted.push({
+                messageId: found.messageId,
+                host,
+                rule: ban.rule,
+                site: ban.action === "open_url",
+              });
             }
           }
           yield* markBanMessagesUsed(store, lifted);
@@ -824,7 +834,8 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
             titleOf,
           });
           yield* options.refreshInstructions;
-          for (const change of lifted) yield* tellBanState("lifted", change);
+          for (const change of lifted)
+            yield* tellBanState(change.site ? "lifted" : "removed", change);
         }),
       )
       .pipe(Effect.catchCause(warn("bot home ban lift failed")));

@@ -756,6 +756,17 @@ describe("bans the dream makes and lifts", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("lets the user withdraw an old non-site rule by its exact text", () =>
+    Effect.gen(function* () {
+      const rule = "永远不要删除账本";
+      const { store, dream, sent } = yield* setUp([{ ...never("u"), text: `解除禁令：${rule}` }]);
+      yield* store.memory.insertBan({ action: "delete", target: "账本", rule });
+      yield* dream.handleHomeMessage("home", "u");
+      expect(yield* store.memory.listBans()).toEqual([]);
+      expect(sent.at(-1)?.text).toBe(`${rule} · 这条规则已解除`);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("a Home lift after Bot answered also clears the memories that said never", () =>
     Effect.gen(function* () {
       const messages: Array<BotHostThreadMessage> = [
@@ -781,15 +792,18 @@ describe("bans the dream makes and lifts", () => {
         });
       const same = yield* formal(ban.rule);
       const other = yield* formal("跟用户说话要简洁");
+      const send = yield* formal("禁止发送邮件到 example.com");
       yield* dream.handleHomeMessage("home");
       expect(yield* store.memory.listBans()).toEqual([]);
       expect((yield* store.memory.getMemory(same.id))?.status).toBe("void");
       expect((yield* store.memory.getMemory(other.id))?.status).toBe("formal");
+      expect((yield* store.memory.getMemory(send.id))?.status).toBe("formal");
       expect((yield* store.memory.listMemories("temp")).map(({ text }) => text)).toEqual([]);
       const top = yield* FileSystem.FileSystem.pipe(
         Effect.flatMap((fs) => fs.readFileString(`${stateDir}/bots/main/TOP.md`)),
       );
-      expect(top).not.toContain("example.com");
+      expect(top).not.toContain(ban.rule);
+      expect(top).toContain(send.text);
       expect(top).toContain("跟用户说话要简洁");
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );

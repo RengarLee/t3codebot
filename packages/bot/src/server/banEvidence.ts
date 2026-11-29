@@ -76,8 +76,10 @@ const LIFT_GRAMMAR = [
 const COURTESY = /^(?:好的?|好吧|行|嗯|ok(?:ay)?|sure|yes|是的)[\s，,、]*/iu;
 const TRAILING = /[\s。！!.~～]+$/u;
 
-const REFUSE_OPEN =
-  /(?:不可以|不(?:要|准|许|能)?|别|禁止)(?:再)?(?:打开|点开|访问|浏览|登录|进入)|(?:never|don't|do not) (?:ever )?(?:open|visit|go to|load|browse)/iu;
+const SITE_PREFERENCE = new RegExp(
+  String.raw`^(?:用户|我)?不想(?:再)?(?:打开|访问)\s*${ADDR}$`,
+  "iu",
+);
 // Words that make a "never" something other than the user's own standing order.
 const NOT_AN_ORDER =
   /[?？“”"‘「」『』`]|吗|呢|如果|要是|假如|万一|除非|是不是|有没有|\bif\b|\bunless\b|\bwhether\b|\bsaid\b|说过|说了/iu;
@@ -171,19 +173,27 @@ export const latestUserWords = (messages: ReadonlyArray<BotHostThreadMessage>) =
   messages.findLast(isUserWords);
 
 /** True when a message plainly bans or allows some site. */
+const quotedLift = (text: string) =>
+  /^(?:解除禁令|remove rule)\s*[:：]\s*(.+)$/iu.exec(text.trim())?.[1]?.trim();
+
 export const speaksToBans = (text: string) =>
-  hostsIn(text).some((host) => userIntent(text, host) !== null);
+  quotedLift(text) !== undefined || hostsIn(text).some((host) => userIntent(text, host) !== null);
 
 /** The sites a message plainly asks never to open. */
 export const sitesBannedIn = (text: string) =>
   hostsIn(text).filter((host) => userIntent(text, host)?.intent === "ban");
 
 /** A memory that holds the same "never open" as a lifted ban, which must go with it. */
-export function isRefusalOf(text: string, ban: Pick<BotBanRecord, "rule">, host: string) {
+export function isRefusalOf(
+  text: string,
+  ban: Pick<BotBanRecord, "rule" | "action">,
+  host: string,
+) {
   if (text.trim() === ban.rule.trim()) return true;
+  if (ban.action !== "open_url") return false;
+  const address = SITE_PREFERENCE.exec(text.trim().replace(TRAILING, ""))?.[1];
   return (
-    hostsIn(text).includes(host) &&
-    (REFUSE_OPEN.test(text) || /不想(?:再)?(?:打开|访问)|禁止|屏蔽|拉黑|block/iu.test(text))
+    userIntent(text, host)?.intent === "ban" || (address !== undefined && banHost(address) === host)
   );
 }
 
@@ -199,7 +209,11 @@ export function liftsInLatestHomeMessage(
       ? latestUserWords(messages)
       : messages.find((message) => message.id === messageId && isUserWords(message));
   if (latest === undefined) return null;
+  const exact = quotedLift(latest.text);
   const lifted = bans.filter((ban) => {
+    if (exact === ban.rule && latestUserWords(messages)?.id === latest.id) {
+      return !used.has(usedKey(latest.id, banHost(ban.target) ?? ban.target));
+    }
     const host = ban.action === "open_url" ? banHost(ban.target) : null;
     return (
       host !== null &&

@@ -105,56 +105,66 @@ const states = {
     active: "网站禁令已生效",
     pending: "禁令等待生效，已有会话还在运行",
     lifted: "可以再打开了",
+    removed: "这条规则已解除",
   },
   en: {
     active: "Site ban is now active",
     pending: "Site ban pending until earlier turns finish",
     lifted: "You can open this site again",
+    removed: "Rule removed",
   },
   de: {
     active: "Website-Sperre ist aktiv",
     pending: "Website-Sperre wartet auf laufende Vorgänge",
     lifted: "Website wieder freigegeben",
+    removed: "Regel aufgehoben",
   },
   es: {
     active: "El bloqueo del sitio ya está activo",
     pending: "El bloqueo espera a que terminen las sesiones en curso",
     lifted: "Ya se puede abrir el sitio",
+    removed: "Regla eliminada",
   },
   fr: {
     active: "Le blocage du site est actif",
     pending: "Le blocage attend la fin des sessions en cours",
     lifted: "Le site est de nouveau accessible",
+    removed: "Règle supprimée",
   },
   ja: {
     active: "サイトのブロックが有効になりました",
     pending: "実行中の処理が終了するとブロックが有効になります",
     lifted: "再びサイトを開けます",
+    removed: "ルールを解除しました",
   },
   ko: {
     active: "사이트 차단이 적용됐어요",
     pending: "실행 중인 작업이 끝나면 차단돼요",
     lifted: "사이트를 다시 열 수 있어요",
+    removed: "규칙을 해제했어요",
   },
   pt: {
     active: "O bloqueio do site já está ativo",
     pending: "O bloqueio aguarda as sessões em andamento",
     lifted: "O site pode ser aberto novamente",
+    removed: "Regra removida",
   },
   ru: {
     active: "Блокировка сайта вступила в силу",
     pending: "Блокировка вступит в силу после завершения текущих сеансов",
     lifted: "Сайт снова можно открывать",
+    removed: "Правило отменено",
   },
   sv: {
     active: "Webbplatsen är nu blockerad",
     pending: "Blockeringen väntar tills pågående körningar är klara",
     lifted: "Webbplatsen kan öppnas igen",
+    removed: "Regeln har tagits bort",
   },
 };
 
 export function banStateMessage(
-  state: "active" | "pending" | "lifted",
+  state: "active" | "pending" | "lifted" | "removed",
   target: string,
   rule: string,
   locale = Intl.DateTimeFormat().resolvedOptions().locale,
