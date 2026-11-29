@@ -8,6 +8,7 @@ import {
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
+import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -102,6 +103,36 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
   `;
   return { rows: rows.slice(0, 40), hasMore: rows.length > 40 };
 });
+
+export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCandidates")(
+  function* (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql<{
+      readonly threadId: string;
+      readonly runId: string;
+      readonly lastStep: string | null;
+    }>`
+          SELECT t.thread_id AS threadId, r.run_id AS runId,
+            (SELECT json_extract(item.payload_json, '$.title')
+             FROM orchestration_v2_projection_turn_items item
+             WHERE item.run_id = r.run_id AND item.type IN ('command_execution','dynamic_tool','subagent')
+             ORDER BY item.ordinal DESC LIMIT 1) AS lastStep
+          FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.status = 'running'
+          WHERE t.project_id IN ${sql.in(input.projectIds)}
+            AND t.archived_at IS NULL AND t.deleted_at IS NULL
+            AND COALESCE((SELECT e.occurred_at FROM orchestration_events e
+                 WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+                   AND e.stream_id = r.thread_id
+                   AND e.event_type IN ('run.updated', 'turn-item.updated', 'message.updated',
+                     'provider-turn.updated', 'node.updated', 'subagent.updated', 'runtime-request.updated')
+                 ORDER BY e.sequence DESC LIMIT 1), r.requested_at) <= ${input.inactiveBefore}
+        `;
+  },
+);
 
 function mapRunStatus(
   status: string,
@@ -401,6 +432,41 @@ const layerBotServerHostLive = Layer.effect(
           .pipe(Effect.mapError((cause) => toHostError("settleThread", cause)));
       }),
 
+      findSilentRuns: Effect.fn("botHostAdapter.findSilentRuns")(
+        function* (input) {
+          const candidates = yield* readSilentRunCandidates(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+          const silent = [];
+          for (const run of candidates) {
+            const shell = yield* projections.getThreadShell(ThreadId.make(run.threadId));
+            if (
+              shell?.activeRunId === run.runId &&
+              shell.latestRunId === run.runId &&
+              !shell.latestRunStopRequested &&
+              !shell.blockedOnThreadWait &&
+              shell.pendingRuntimeRequest === null
+            ) {
+              silent.push(run);
+            }
+          }
+          return silent;
+        },
+        Effect.mapError((cause) => toHostError("findSilentRuns", cause)),
+      ),
+
+      interruptRun: Effect.fn("botHostAdapter.interruptRun")(function* (input) {
+        yield* orchestrator
+          .dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(input.clientRequestId),
+            threadId: ThreadId.make(input.threadId),
+            runId: RunId.make(input.runId),
+            reason: BOT_SILENCE_STOP_REASON,
+          })
+          .pipe(Effect.mapError((cause) => toHostError("interruptRun", cause)));
+      }),
+
       readRunResult: Effect.fn("botHostAdapter.readRunResult")(function* (threadId, runId) {
         const records = yield* projections
           .getThreadRecords(ThreadId.make(threadId), ["runs", "messages"], {
@@ -435,7 +501,7 @@ const layerBotServerHostLive = Layer.effect(
               ? runUserMessage.createdBy
               : null,
           scheduledTaskId: runUserMessage?.scheduledTaskId,
-          hasOutputSchema: run.outputSchema !== undefined,
+          outputSchema: run.outputSchema,
           assistantText: assistant?.text ?? null,
           output: run.output?.value ?? null,
         };

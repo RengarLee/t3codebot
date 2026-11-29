@@ -1,4 +1,8 @@
-import { isHiddenBotWakeNotification } from "@t3tools/bot/contracts";
+import {
+  isHiddenBotWakeNotification,
+  readBotMemoryTally,
+  type BotMemoryTally,
+} from "@t3tools/bot/contracts";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
@@ -628,6 +632,7 @@ type MessagesTimelineRowContent =
       message: ChatMessage;
       projectedItem?: OrchestrationV2ProjectedTurnItem;
       showAssistantMeta: boolean;
+      botMemoryTally?: BotMemoryTally | undefined;
       suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
       assistantCopyStreaming: boolean;
@@ -1634,8 +1639,17 @@ export function deriveMessagesTimelineRows(
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
   const timelineEntries = timelineRowEntries(input);
+  const botTallies = new Map<RunId, BotMemoryTally>();
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
+    if (
+      entry.kind === "work" &&
+      entry.entry.runId &&
+      entry.entry.projectedItem?.item.type === "notification"
+    ) {
+      const tally = readBotMemoryTally(entry.entry.projectedItem.item.detail);
+      if (tally) botTallies.set(entry.entry.runId, tally);
+    }
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
       embeddedResultRunIds.add(entry.runId);
     }
@@ -2324,6 +2338,10 @@ export function deriveMessagesTimelineRows(
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
       showAssistantMeta,
+      botMemoryTally:
+        showAssistantMeta && timelineEntry.message.runId
+          ? botTallies.get(timelineEntry.message.runId)
+          : undefined,
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
         timelineEntry.message.runId != null &&
@@ -2916,6 +2934,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.message === bm.message &&
         a.projectedItem === bm.projectedItem &&
         a.showAssistantMeta === bm.showAssistantMeta &&
+        a.botMemoryTally?.used === bm.botMemoryTally?.used &&
+        a.botMemoryTally?.kept === bm.botMemoryTally?.kept &&
         a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&

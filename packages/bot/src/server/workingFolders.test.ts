@@ -51,6 +51,8 @@ function makeHost(options?: { readonly failSync?: boolean }) {
     settleThread: () => Effect.void,
     readRunResult: () => Effect.succeed(null),
     readThreadMessages: () => Effect.succeed(null),
+    findSilentRuns: () => Effect.succeed([]),
+    interruptRun: () => Effect.void,
     subscribeThreadEvents: () => Stream.empty,
   };
   return { orchestration, projectsByRoot, synced };

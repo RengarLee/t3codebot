@@ -123,7 +123,7 @@ Rules:
 - Domains are what a memory is about, named in the user's own words ("周报", "stock"), not actions ("写代码"). Create a domain only when today's memories need one and no existing domain fits; merge two that are always used together (mergeInto); archive one nobody used for a long time. Keep one level, no nesting.
 - "bans": only when the user said never to open a site, delete, send or pay something.
 - How Bot talks to the user (tone, identity) is never tied to a domain: leave its domains empty.
-- "receipt": one or two plain sentences telling the user what you remembered or changed, without mentioning domains, ids or skills. Empty when nothing changed.
+- "receipt": one or two short sentences in the user's language, only about news for them. When you infer a lasting pattern from individual observations, tell them your conclusion so they can correct it, even when the observations came from the user. Also mention meaningful merges, corrections or drops. Put questions in "questions". If all you did was file the user's own words, return an empty string, even if you promoted a rule or found it in the excerpts. Do not restate or acknowledge their instruction. Never mention domains, ids or skills.
 
 ${asBlock("temporary_memories", input.temp.map(memoryView))}
 
@@ -202,7 +202,12 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
     if (decision.action === "merge") {
       const target = yield* memory.getMemory(decision.into);
       if (target !== null && target.status === "formal") {
-        yield* memory.updateMemory(target.id, { text, kind, domains: decision.domains });
+        yield* memory.updateMemory(target.id, {
+          text,
+          kind,
+          domains: decision.domains,
+          unsure: kind === "rule" && temp.unsure && (target.kind !== "rule" || target.unsure),
+        });
         yield* memory.updateMemory(temp.id, { status: "void" });
         updated += 1;
         continue;
@@ -213,7 +218,7 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
       text,
       kind,
       domains: decision.domains,
-      unsure: false,
+      unsure: temp.unsure && kind === "rule",
     });
     added += 1;
   }

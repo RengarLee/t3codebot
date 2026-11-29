@@ -48,7 +48,9 @@ describe("one-bot memory store", () => {
       ]);
       expect((yield* memory.listMemories("formal")).map((item) => item.unsure)).toEqual([true]);
 
-      yield* memory.recordUses([temp.id, temp.id, "m-unknown"], "2026-11-29T10:00:00.000Z");
+      expect(
+        yield* memory.recordUses([temp.id, temp.id, "m-unknown"], "2026-11-29T10:00:00.000Z"),
+      ).toEqual([temp.id]);
       const used = yield* memory.getMemory(temp.id);
       expect(used?.uses).toBe(1);
       expect(used?.lastUsedAt).toBe("2026-11-29T10:00:00.000Z");

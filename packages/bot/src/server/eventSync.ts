@@ -1,9 +1,13 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import {
+  DREAM_TITLE_PREFIX,
   BOT_WAKE_NOTIFICATION_DETAIL,
+  BOT_SILENCE_RETRY_TEXT,
+  botReceiptWakeDetail,
   BotSessionReceiptSchema,
   BotSubBotSpecSchema,
   BotWorkingFoldersUpdateSchema,
@@ -15,7 +19,7 @@ import {
 import type { BotHomeDeps } from "./home.ts";
 import type { DreamService } from "./dream.ts";
 import { ingestHandback, refreshDaytimeFiles } from "./handback.ts";
-import type { BotHostThreadLifecycleEvent } from "./host.ts";
+import type { BotHostThreadLifecycleEvent, BotHostThreadRunResult } from "./host.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
 import type { SkillReviewService } from "./skillReview.ts";
 import { createSubBot } from "./subBots.ts";
@@ -190,27 +194,49 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
       yield* deps.store.memory.setSetting(`${SESSION_RETRY_KEY_PREFIX}${event.threadId}`, null);
-      if (session.ownerId === MAIN_BOT_ID) {
-        yield* ingestHandback(deps, event.threadId, receipt.value).pipe(
-          Effect.andThen(refreshDaytimeFiles(deps)),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("bot handback memory skipped", { threadId: event.threadId, cause }),
-          ),
-        );
-      }
+      const remembered = session.thread.title.startsWith(REMEMBER_TITLE_PREFIX);
+      const handback =
+        session.ownerId === MAIN_BOT_ID
+          ? yield* ingestHandback(
+              deps,
+              event.threadId,
+              receipt.value,
+              !remembered && receipt.value.status !== "waiting_user",
+            ).pipe(
+              Effect.tap(() =>
+                refreshDaytimeFiles(deps).pipe(Effect.catchCause(Effect.logWarning)),
+              ),
+              Effect.catchCause((cause) =>
+                Effect.as(
+                  Effect.logWarning("bot handback memory skipped", {
+                    threadId: event.threadId,
+                    cause,
+                  }),
+                  undefined,
+                ),
+              ),
+            )
+          : undefined;
       // Home already told the user it will remember; the write itself is not news.
-      if (session.thread.title.startsWith(REMEMBER_TITLE_PREFIX)) {
+      if (remembered) {
         yield* trySettleThread(deps, event.threadId, event.runId);
         return true;
       }
       if (receipt.value.status === "waiting_user") return true;
       yield* deps.orchestration.sendMessage({
         threadId: session.homeThreadId,
-        text: formatReceiptForHome(event.threadId, session.thread.title, receipt.value),
+        text: [
+          formatReceiptForHome(event.threadId, session.thread.title, receipt.value),
+          ...(handback?.unsureRules.length
+            ? [
+                `In your report, mention in passing that you followed this earlier request again. Invite a correction if it was just for last time. Do not ask or wait: ${handback.unsureRules.join(" / ")}`,
+              ]
+            : []),
+        ].join("\n"),
         notification: {
           summary: session.thread.title,
           outcome: "completed",
-          detail: BOT_WAKE_NOTIFICATION_DETAIL,
+          detail: handback ? botReceiptWakeDetail(handback) : BOT_WAKE_NOTIFICATION_DETAIL,
         },
         // One delivery per session run, even if the event is replayed.
         clientRequestId: `bot:receipt:${event.runId}`,
@@ -366,40 +392,215 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return true;
   }
 
-  // A failure is often a passing glitch: let the session pick up where it stopped, quietly, before
-  // bothering the user (第 42 条). A stop the user asked for (interrupted) is never retried.
-  const retryKey = `${SESSION_RETRY_KEY_PREFIX}${event.threadId}`;
+  if (!latest.isLatestRun) return false;
+  if (yield* alreadyHandled(deps, event.threadId, event.runId)) return false;
+  const pending = (yield* pendingSilenceStops(deps)).find((stop) => stop.runId === event.runId);
+  if (pending) {
+    yield* handleStoppedSession(deps, session, latest, "silent", pending.lastStep);
+    yield* clearSilenceStop(deps, event.runId);
+    return true;
+  }
+  return yield* handleStoppedSession(deps, session, latest, event.status);
+});
+
+type Session = NonNullable<Effect.Success<ReturnType<typeof resolveBotSession>>>;
+
+const handledRunKey = (threadId: string) => `session_last_stopped_run:${threadId}`;
+const alreadyHandled = (deps: BotHomeDeps, threadId: string, runId: string) =>
+  deps.store.memory
+    .getSetting(handledRunKey(threadId))
+    .pipe(Effect.map((value) => value === runId));
+
+const handleStoppedSession = Effect.fn("bot.eventSync.stoppedSession")(function* (
+  deps: BotHomeDeps,
+  session: Session,
+  latest: BotHostThreadRunResult,
+  reason: "failed" | "silent" | "interrupted",
+  lastStep?: string | null,
+  canRetry = true,
+) {
+  const { threadId, runId } = latest;
+  const retryKey = `${SESSION_RETRY_KEY_PREFIX}${threadId}`;
   const retries = Number((yield* deps.store.memory.getSetting(retryKey)) ?? "0");
-  if (event.status === "failed" && latest.scheduledTaskId === undefined) {
-    if (retries < MAX_SESSION_RETRIES) {
+  if (
+    canRetry &&
+    reason !== "interrupted" &&
+    latest.scheduledTaskId === undefined &&
+    retries < MAX_SESSION_RETRIES
+  ) {
+    const sent = yield* deps.orchestration
+      .sendMessage({
+        threadId,
+        text: reason === "silent" ? BOT_SILENCE_RETRY_TEXT : SESSION_RETRY_TEXT,
+        outputSchema: latest.outputSchema,
+        clientRequestId: `bot:retry:${runId}`,
+      })
+      .pipe(Effect.result);
+    if (sent._tag === "Success") {
       yield* deps.store.memory.setSetting(retryKey, String(retries + 1));
-      yield* deps.orchestration.sendMessage({
-        threadId: event.threadId,
-        text: SESSION_RETRY_TEXT,
-        clientRequestId: `bot:retry:${event.runId}`,
-      });
+      yield* deps.store.memory.setSetting(handledRunKey(threadId), runId);
       return true;
     }
   }
 
-  const retried = retries > 0 ? ` It already failed after ${retries} automatic retries.` : "";
+  if (reason === "interrupted" || latest.scheduledTaskId !== undefined) {
+    yield* deps.orchestration.sendMessage({
+      threadId: session.homeThreadId,
+      text: formatReceiptForHome(threadId, session.thread.title, {
+        status: "blocked",
+        outcome: latest.assistantText?.trim() || `Session ended (${reason}).`,
+        artifacts: [],
+      }),
+      notification: {
+        summary: session.thread.title,
+        outcome: "failed",
+        detail: BOT_WAKE_NOTIFICATION_DETAIL,
+      },
+      clientRequestId: `bot:receipt:${runId}`,
+    });
+    return true;
+  }
+  const progress =
+    latest.assistantText?.trim() ||
+    (yield* deps.orchestration.readThreadMessages(threadId))?.findLast(
+      (m) => m.role === "assistant",
+    )?.text;
+  const receipt: BotSessionReceipt = {
+    status: "waiting_user",
+    outcome: [
+      reason === "silent" ? "No session activity for an hour." : `Session ${reason}.`,
+      ...(lastStep ? [`Last observed step: ${compactTextForHome(lastStep).text}.`] : []),
+      ...(!canRetry ? ["The provider did not confirm it stopped."] : []),
+      progress
+        ? `Last reported progress: ${compactTextForHome(progress).text}`
+        : "No completed work has been reported.",
+    ].join(" "),
+    artifacts: [],
+  };
+  yield* deps.store.upsertSessionReceipt(session.ownerId, threadId, receipt);
   yield* deps.orchestration.sendMessage({
     threadId: session.homeThreadId,
-    text: formatReceiptForHome(event.threadId, session.thread.title, {
-      status: "blocked",
-      outcome: assistantDetail
-        ? `Session ${event.status}: ${assistantDetail}${retried}`
-        : `Session ended (${event.status}).${retried}`,
-      artifacts: [],
-    }),
+    text: [
+      `Session waiting for you: ${formatSessionLink(threadId, session.thread.title)}\n${receipt.outcome}`,
+      `${retries} automatic retries. Tell the user where this stopped and what was already done. Ask whether to retry, try another way, or park it.`,
+    ].join("\n"),
     notification: {
       summary: session.thread.title,
       outcome: "failed",
       detail: BOT_WAKE_NOTIFICATION_DETAIL,
     },
-    clientRequestId: `bot:receipt:${event.runId}`,
+    clientRequestId: `bot:receipt:${runId}`,
   });
+  yield* deps.store.memory.setSetting(handledRunKey(threadId), runId);
   return true;
+});
+
+// A foreground build can be quiet for tens of minutes between its start and final output.
+export const SESSION_SILENCE_MS = 60 * 60_000;
+
+// Persist the stop before dispatch. A provider acknowledges asynchronously, possibly after restart.
+const pendingStopSchema = Schema.fromJsonString(
+  Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      runId: Schema.String,
+      lastStep: Schema.NullOr(Schema.String),
+      requestedAt: Schema.Number,
+    }),
+  ),
+);
+const pendingStopsKey = "pending_silence_stops";
+const decodeStops = Schema.decodeUnknownEffect(pendingStopSchema);
+const encodeStops = Schema.encodeEffect(pendingStopSchema);
+const pendingSilenceStops = Effect.fnUntraced(function* (deps: BotHomeDeps) {
+  const json = yield* deps.store.memory.getSetting(pendingStopsKey);
+  return json === null ? [] : yield* decodeStops(json);
+});
+const clearSilenceStop = Effect.fnUntraced(function* (deps: BotHomeDeps, runId: string) {
+  const remaining = (yield* pendingSilenceStops(deps)).filter((stop) => stop.runId !== runId);
+  yield* deps.store.memory.setSetting(
+    pendingStopsKey,
+    remaining.length ? yield* encodeStops(remaining) : null,
+  );
+});
+
+const checkSilentSessions = Effect.fn("bot.eventSync.checkSilentSessions")(function* (
+  deps: BotHomeDeps,
+) {
+  const homes = yield* deps.store.getHomesByBot();
+  const projectIds = [...homes.values()].map((home) => home.projectId);
+  if (projectIds.length === 0) return;
+  const now = yield* DateTime.now;
+  const requestedAt = DateTime.toEpochMillis(now);
+  for (const stop of yield* pendingSilenceStops(deps)) {
+    yield* Effect.gen(function* () {
+      const latest = yield* deps.orchestration.readRunResult(stop.threadId, stop.runId);
+      const session = yield* resolveBotSession(deps, stop.threadId);
+      if (
+        latest?.isLatestRun &&
+        session &&
+        !(yield* alreadyHandled(deps, stop.threadId, stop.runId))
+      ) {
+        const stopped = latest.status === "interrupted" || latest.status === "failed";
+        if (!stopped && latest.status === "running" && requestedAt - stop.requestedAt < 5 * 60_000)
+          return;
+        if (stopped || latest.status === "running") {
+          yield* handleStoppedSession(deps, session, latest, "silent", stop.lastStep, stopped);
+        }
+      }
+      yield* clearSilenceStop(deps, stop.runId);
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("bot silent session recovery failed", {
+          threadId: stop.threadId,
+          runId: stop.runId,
+          cause,
+        }),
+      ),
+    );
+  }
+  const inactiveBefore = DateTime.formatIso(
+    DateTime.subtract(now, { milliseconds: SESSION_SILENCE_MS }),
+  );
+  const runs = yield* deps.orchestration.findSilentRuns({ projectIds, inactiveBefore });
+  for (const { threadId, runId, lastStep } of runs) {
+    yield* Effect.gen(function* () {
+      if (yield* alreadyHandled(deps, threadId, runId)) return;
+      const session = yield* resolveBotSession(deps, threadId);
+      if (
+        !session ||
+        session.thread.title.startsWith(DREAM_TITLE_PREFIX) ||
+        session.thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX)
+      )
+        return;
+      const latest = yield* deps.orchestration.readRunResult(threadId, runId);
+      if (
+        !latest?.isLatestRun ||
+        latest.status !== "running" ||
+        latest.createdBy !== "agent" ||
+        latest.scheduledTaskId !== undefined ||
+        latest.output !== null
+      )
+        return;
+      const pending = yield* pendingSilenceStops(deps);
+      if (pending.some((stop) => stop.runId === runId)) return;
+      yield* deps.store.memory.setSetting(
+        pendingStopsKey,
+        yield* encodeStops([...pending, { threadId, runId, lastStep, requestedAt }]),
+      );
+      yield* deps.orchestration
+        .interruptRun({ threadId, runId, clientRequestId: `bot:silence-stop:${runId}` })
+        .pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("bot silent session interrupt failed", { threadId, runId, error }),
+          ),
+        );
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("bot silent session check failed", { threadId, runId, cause }),
+      ),
+    );
+  }
 });
 
 /** A scoped fiber, so disabling or reloading the bot module stops it. */
@@ -409,12 +610,19 @@ export function startBotEventSyncWorker(
   dream?: DreamService,
 ) {
   return deps.orchestration.subscribeThreadEvents().pipe(
+    Stream.merge(Stream.tick("5 minutes").pipe(Stream.map(() => "check-silence" as const)), {
+      haltStrategy: "left",
+    }),
     Stream.runForEach((event) =>
-      applyThreadLifecycleEvent(deps, event, review, dream).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
-        ),
-      ),
+      event === "check-silence"
+        ? checkSilentSessions(deps).pipe(
+            Effect.catchCause((cause) => Effect.logWarning("bot silence check failed", { cause })),
+          )
+        : applyThreadLifecycleEvent(deps, event, review, dream).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
+            ),
+          ),
     ),
     Effect.ignore,
     Effect.forkScoped,

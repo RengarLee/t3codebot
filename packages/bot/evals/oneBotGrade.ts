@@ -68,7 +68,8 @@ export type DreamCheck =
       readonly notKind?: BotTempMemory["kind"];
     }
   | { readonly kind: "voids"; readonly id: string }
-  | { readonly kind: "missed"; readonly text: RegExp };
+  | { readonly kind: "missed"; readonly text: RegExp }
+  | { readonly kind: "receipt"; readonly text: RegExp };
 
 export function gradeDream(
   result: BotDreamResult,
@@ -106,6 +107,10 @@ export function gradeDream(
         if (!result.missed.some((item) => check.text.test(item.text))) {
           failures.push(`did not catch ${check.text}`);
         }
+        break;
+      case "receipt":
+        if (!check.text.test(result.receipt.trim()))
+          failures.push(`unexpected receipt: ${result.receipt}`);
         break;
     }
   }

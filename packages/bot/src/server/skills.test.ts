@@ -83,6 +83,8 @@ const setup = Effect.gen(function* () {
     settleThread: () => Effect.void,
     readRunResult: () => Effect.succeed(null),
     readThreadMessages: () => Effect.succeed(null),
+    findSilentRuns: () => Effect.succeed([]),
+    interruptRun: () => Effect.void,
     subscribeThreadEvents: () => Stream.empty,
   };
   const deps: SkillCommandDeps = {

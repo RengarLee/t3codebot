@@ -140,6 +140,7 @@ describe("applying the dream's answer", () => {
           unsure: false,
         });
       const keep = yield* newTemp("周报里不要带审核人的名字", "user");
+      yield* memory.updateMemory(keep.id, { unsure: true });
       const guess = yield* newTemp("用户喜欢表格", "inferred");
       const repeat = yield* newTemp("周报存在 周报/ 文件夹里", "inferred");
       const junk = yield* newTemp("今天聊了天气", "inferred");
@@ -197,7 +198,11 @@ describe("applying the dream's answer", () => {
         voided: 2,
         questions: ["周报以后都周五交吗？"],
       });
-      expect(yield* memory.getMemory(keep.id)).toMatchObject({ status: "formal", kind: "rule" });
+      expect(yield* memory.getMemory(keep.id)).toMatchObject({
+        status: "formal",
+        kind: "rule",
+        unsure: true,
+      });
       expect(yield* memory.getMemory(guess.id)).toMatchObject({
         status: "formal",
         kind: "fact",
@@ -211,6 +216,54 @@ describe("applying the dream's answer", () => {
         "周报现在交给李四",
       );
       expect((yield* memory.listBans()).map((ban) => ban.target)).toEqual(["example.com"]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("keeps a bare prohibition tentative until the user gives it a duration", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const store = yield* openBotStore(path.join(yield* fs.makeTempDirectoryScoped(), "b.sqlite"));
+      const fact = yield* store.memory.insertMemory({
+        text: "上周周报隐去了审核人姓名",
+        kind: "fact",
+        source: "user",
+        status: "formal",
+        domains: ["周报"],
+        threadId: "last-week",
+        unsure: false,
+      });
+      for (const [text, unsure] of [
+        ["周报里别写审核人名字", true],
+        ["以后周报都不要带审核人名字", false],
+      ] as const) {
+        const correction = yield* store.memory.insertMemory({
+          ...fact,
+          text,
+          kind: "rule",
+          status: "temp",
+          unsure,
+          threadId: "this-week",
+        });
+        yield* applyDreamResult(store, {
+          ...emptyResult,
+          decisions: [
+            {
+              id: correction.id,
+              action: "merge",
+              kind: "rule",
+              text,
+              domains: ["周报"],
+              into: fact.id,
+            },
+          ],
+        });
+        expect(yield* store.memory.getMemory(fact.id)).toMatchObject({
+          text,
+          kind: "rule",
+          unsure,
+        });
+      }
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -258,142 +311,137 @@ describe("applying the dream's answer", () => {
     expect(formatDreamReceipt(emptyResult, counts)).toBeNull();
     expect(
       formatDreamReceipt(
-        { ...emptyResult, receipt: "记住了周报不带审核人名字。" },
+        { ...emptyResult, receipt: "两条周报交付时间的记录有冲突，我保留了较新的那条。" },
         { ...counts, questions: ["周报都周五交吗？"] },
       ),
     ).toBe(
-      "Dream receipt (pass on to the user in one or two short lines; ask the questions): 记住了周报不带审核人名字。\nQuestions: 周报都周五交吗？",
+      "Dream receipt (pass on to the user in one or two short lines; ask the questions): 两条周报交付时间的记录有冲突，我保留了较新的那条。\nQuestions: 周报都周五交吗？",
     );
   });
 });
 
 describe("a whole dream", () => {
-  it.effect(
-    "launches one background session, applies its answer, rewrites the files and tells Home",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const stateDir = yield* fs.makeTempDirectoryScoped();
-        const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-        yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p-main" });
-        const temp = yield* store.memory.insertMemory({
-          text: "周报里不要带审核人的名字",
-          kind: "rule",
-          source: "user",
-          status: "temp",
-          domains: ["周报"],
-          threadId: "t1",
-          unsure: false,
-        });
+  it.effect("files the user’s own instruction without waking Home", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p-main" });
+      const temp = yield* store.memory.insertMemory({
+        text: "周报里不要带审核人的名字",
+        kind: "rule",
+        source: "user",
+        status: "temp",
+        domains: ["周报"],
+        threadId: "t1",
+        unsure: false,
+      });
 
-        const launched: Array<BotHostLaunchThreadInput> = [];
-        const sent: Array<BotHostSendMessageInput> = [];
-        let refreshed = 0;
-        const orchestration: BotHostOrchestrationShape = {
-          readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
-          ensureProject: () => Effect.succeed({ projectId: "p-main" }),
-          syncProjectFolders: () => Effect.void,
-          updateProjectTitle: () => Effect.void,
-          getThread: (threadId) =>
-            Effect.succeed({ threadId, projectId: "p-main", title: `Title ${threadId}` }),
-          launchThread: (input) =>
-            Effect.sync(() => {
-              launched.push(input);
-              return { threadId: "dream-1", projectId: input.projectId, resumed: false };
-            }),
-          sendMessage: (input) =>
-            Effect.sync(() => {
-              sent.push(input);
-              return { threadId: input.threadId, messageId: "m", sequence: 1 };
-            }),
-          settleThread: () => Effect.void,
-          readRunResult: () => Effect.succeed(null),
-          readThreadMessages: () =>
-            Effect.succeed([
-              { id: "1", role: "user", text: "周报别带审核人名字", createdBy: "user" },
-            ]),
-          subscribeThreadEvents: () => Stream.empty,
-        };
-
-        const dream = yield* makeDream(
-          { stateDir, store, orchestration },
-          {
-            refreshInstructions: Effect.sync(() => {
-              refreshed += 1;
-            }),
-            // The background check is not what this test is about.
-            policy: { checkEveryMs: 24 * hour, minIntervalMs: 24 * hour },
-          },
-        );
-        // A server start counts as activity, so the worker's first check waits for the user to go idle.
-        yield* Effect.yieldNow;
-        expect(launched).toHaveLength(0);
-        expect(yield* dream.dreamNow).toBe(true);
-        expect(yield* dream.dreamNow).toBe(false);
-        expect(launched).toHaveLength(1);
-        expect(launched[0]?.title).toMatch(/^Dream: memory \d{4}-\d{2}-\d{2}$/);
-        expect(launched[0]?.runtimeMode).toBe("approval-required");
-        expect(launched[0]?.initialText).toContain(temp.id);
-
-        // An event of some other thread is not the dream's business.
-        expect(
-          yield* dream.handleThreadEvent(
-            { type: "run_output", threadId: "t9", runId: "r", output: {} },
-            "Title t9",
-          ),
-        ).toBe(false);
-
-        const handled = yield* dream.handleThreadEvent(
-          {
-            type: "run_output",
-            threadId: "dream-1",
-            runId: "r1",
-            output: {
-              ...emptyResult,
-              decisions: [
-                {
-                  id: temp.id,
-                  action: "promote",
-                  text: "周报里不要带审核人的名字",
-                  kind: "rule",
-                  domains: ["周报"],
-                  into: "",
-                },
-              ],
-              domains: [
-                {
-                  name: "周报",
-                  about: "每周的工作周报",
-                  aliases: [],
-                  archived: false,
-                  mergeInto: "",
-                },
-              ],
-              receipt: "记住了：周报里不带审核人的名字。",
-            },
-          },
-          "Dream: memory 2026-11-29",
-        );
-        expect(handled).toBe(true);
-        expect((yield* store.memory.getMemory(temp.id))?.status).toBe("formal");
-        expect(refreshed).toBe(1);
-        const domainFile = yield* fs.readFileString(
-          path.join(stateDir, "bots", "main", "workspace", "domains", "周报.md"),
-        );
-        expect(domainFile).toContain(`- 周报里不要带审核人的名字 \`${temp.id}\``);
-        expect(yield* fs.readFileString(path.join(stateDir, "bots", "main", "TOP.md"))).toContain(
-          "- **周报**：每周的工作周报",
-        );
-        expect(sent).toEqual([
-          expect.objectContaining({
-            threadId: "home",
-            text: expect.stringContaining("记住了：周报里不带审核人的名字。"),
+      const launched: Array<BotHostLaunchThreadInput> = [];
+      const sent: Array<BotHostSendMessageInput> = [];
+      let refreshed = 0;
+      const orchestration: BotHostOrchestrationShape = {
+        readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
+        ensureProject: () => Effect.succeed({ projectId: "p-main" }),
+        syncProjectFolders: () => Effect.void,
+        updateProjectTitle: () => Effect.void,
+        getThread: (threadId) =>
+          Effect.succeed({ threadId, projectId: "p-main", title: `Title ${threadId}` }),
+        launchThread: (input) =>
+          Effect.sync(() => {
+            launched.push(input);
+            return { threadId: "dream-1", projectId: input.projectId, resumed: false };
           }),
-        ]);
-        // Nothing left to tidy: a second dream does not start.
-        expect(yield* dream.dreamNow).toBe(false);
-      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+        sendMessage: (input) =>
+          Effect.sync(() => {
+            sent.push(input);
+            return { threadId: input.threadId, messageId: "m", sequence: 1 };
+          }),
+        settleThread: () => Effect.void,
+        readRunResult: () => Effect.succeed(null),
+        readThreadMessages: () =>
+          Effect.succeed([
+            { id: "1", role: "user", text: "周报别带审核人名字", createdBy: "user" },
+          ]),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
+        subscribeThreadEvents: () => Stream.empty,
+      };
+
+      const dream = yield* makeDream(
+        { stateDir, store, orchestration },
+        {
+          refreshInstructions: Effect.sync(() => {
+            refreshed += 1;
+          }),
+          // The background check is not what this test is about.
+          policy: { checkEveryMs: 24 * hour, minIntervalMs: 24 * hour },
+        },
+      );
+      // A server start counts as activity, so the worker's first check waits for the user to go idle.
+      yield* Effect.yieldNow;
+      expect(launched).toHaveLength(0);
+      expect(yield* dream.dreamNow).toBe(true);
+      expect(yield* dream.dreamNow).toBe(false);
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.title).toMatch(/^Dream: memory \d{4}-\d{2}-\d{2}$/);
+      expect(launched[0]?.runtimeMode).toBe("approval-required");
+      expect(launched[0]?.initialText).toContain(temp.id);
+
+      // An event of some other thread is not the dream's business.
+      expect(
+        yield* dream.handleThreadEvent(
+          { type: "run_output", threadId: "t9", runId: "r", output: {} },
+          "Title t9",
+        ),
+      ).toBe(false);
+
+      const handled = yield* dream.handleThreadEvent(
+        {
+          type: "run_output",
+          threadId: "dream-1",
+          runId: "r1",
+          output: {
+            ...emptyResult,
+            decisions: [
+              {
+                id: temp.id,
+                action: "promote",
+                text: "周报里不要带审核人的名字",
+                kind: "rule",
+                domains: ["周报"],
+                into: "",
+              },
+            ],
+            domains: [
+              {
+                name: "周报",
+                about: "每周的工作周报",
+                aliases: [],
+                archived: false,
+                mergeInto: "",
+              },
+            ],
+            receipt: "",
+          },
+        },
+        "Dream: memory 2026-11-29",
+      );
+      expect(handled).toBe(true);
+      expect((yield* store.memory.getMemory(temp.id))?.status).toBe("formal");
+      expect(refreshed).toBe(1);
+      const domainFile = yield* fs.readFileString(
+        path.join(stateDir, "bots", "main", "workspace", "domains", "周报.md"),
+      );
+      expect(domainFile).toContain(`- 周报里不要带审核人的名字 \`${temp.id}\``);
+      expect(yield* fs.readFileString(path.join(stateDir, "bots", "main", "TOP.md"))).toContain(
+        "- **周报**：每周的工作周报",
+      );
+      expect(sent).toEqual([]);
+      // Nothing left to tidy: a second dream does not start.
+      expect(yield* dream.dreamNow).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
   it.effect("follows the memory step with the skills step when sessions left skill notes", () =>
@@ -436,6 +484,8 @@ describe("a whole dream", () => {
         settleThread: () => Effect.void,
         readRunResult: () => Effect.succeed(null),
         readThreadMessages: () => Effect.succeed([]),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         subscribeThreadEvents: () => Stream.empty,
       };
       const dream = yield* makeDream(

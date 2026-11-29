@@ -17,6 +17,7 @@ import {
   makeBotRequestAuthorizer,
   mapDomainEvent,
   readBotSessionRows,
+  readSilentRunCandidates,
   toHostThreadMessages,
 } from "./botHostAdapter.ts";
 
@@ -24,6 +25,24 @@ const message = (fields: Record<string, unknown>) =>
   ({ streaming: false, ...fields }) as unknown as OrchestrationV2ConversationMessage;
 
 describe("bot host adapter", () => {
+  it.effect(
+    "finds only idle running sessions; visiting does not mask silence and tool output resets it",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, archived_at TEXT, deleted_at TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, requested_at TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (run_id TEXT, type TEXT, ordinal INTEGER, payload_json TEXT)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES ('r1','command_execution',2,'{"title":"Run tests"}')`;
+        yield* sql`CREATE TABLE orchestration_events (stream_id TEXT, sequence INTEGER, event_type TEXT, occurred_at TEXT, application_event_version INTEGER, aggregate_kind TEXT)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('stuck','bot',NULL,NULL), ('build','bot',NULL,NULL), ('approval','bot',NULL,NULL), ('other','elsewhere',NULL,NULL)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES ('r1','stuck','running','01'), ('r2','build','running','01'), ('r3','approval','waiting','01'), ('r4','other','running','01')`;
+        yield* sql`INSERT INTO orchestration_events VALUES ('stuck',1,'run.updated','01',2,'thread'), ('stuck',2,'thread.visit-recorded','03',2,'thread'), ('build',3,'turn-item.updated','03',2,'thread')`;
+        expect(
+          yield* readSilentRunCandidates({ projectIds: ["bot"], inactiveBefore: "02" }),
+        ).toEqual([{ threadId: "stuck", runId: "r1", lastStep: "Run tests" }]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
   it.effect(
     "reads cross-project creation chains, preserves the original sender, and pages history",
     () =>

@@ -67,6 +67,11 @@ it("grades the dream's decisions, voids and catches", () => {
   ).toHaveLength(1);
   expect(gradeDream(dream({}), [{ kind: "decision", id: "a", actions: ["skip"] }])).toEqual([]);
 
+  expect(gradeDream(promoted, [{ kind: "receipt", text: /^$/ }])).toEqual([]);
+  expect(gradeDream(dream({ receipt: "记住了" }), [{ kind: "receipt", text: /^$/ }])).toHaveLength(
+    1,
+  );
+
   const merged = dream({
     decisions: [{ id: "a", action: "merge", text: "x", kind: "state", domains: [], into: "f1" }],
   });
