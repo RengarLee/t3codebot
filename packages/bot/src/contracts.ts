@@ -138,19 +138,86 @@ export const BotUpdateProfileResponseSchema = Schema.Struct({
 });
 export type BotUpdateProfileResponse = typeof BotUpdateProfileResponseSchema.Type;
 
-/** What every Bot session must hand back. T3 enforces it as the launch's `outputSchema`. */
+/** What a memory says: a standing rule, a lesson, a state that changes, a fact, a decision, an approval. */
+export const BotMemoryKindSchema = Schema.Literals([
+  "rule",
+  "lesson",
+  "state",
+  "fact",
+  "decision",
+  "approval",
+]);
+export type BotMemoryKind = typeof BotMemoryKindSchema.Type;
+
+/** Who it came from. Only `user` may become a rule; `external` stays a fact forever. */
+export const BotMemorySourceSchema = Schema.Literals(["user", "inferred", "external"]);
+export type BotMemorySource = typeof BotMemorySourceSchema.Type;
+
+/** `temp` is written by a session, `formal` only by the dream, `void` is kept but never shown. */
+export const BotMemoryStatusSchema = Schema.Literals(["temp", "formal", "void"]);
+export type BotMemoryStatus = typeof BotMemoryStatusSchema.Type;
+
+/** One memory a session wants kept: a single self-contained sentence. */
+export const BotTempMemorySchema = Schema.Struct({
+  text: Schema.String,
+  kind: BotMemoryKindSchema,
+  source: BotMemorySourceSchema,
+  /** Domains it is about, in the user's own words; empty for cross-domain. */
+  domains: Schema.Array(Schema.String),
+  /** Set when the user's words left it unclear whether this is standing or one-time. */
+  unsure: Schema.Boolean,
+});
+export type BotTempMemory = typeof BotTempMemorySchema.Type;
+
+/** A skill a session thinks should change (`update`) or exist (`new`). */
+export const BotTempSkillSchema = Schema.Struct({
+  kind: Schema.Literals(["update", "new"]),
+  /** The skill's name; for `new`, the proposed name. */
+  skill: Schema.String,
+  /** What to change and why, or the steps and commands in order, each with where it happened. */
+  note: Schema.String,
+});
+export type BotTempSkill = typeof BotTempSkillSchema.Type;
+
+/** What every Bot session must hand back (交回). T3 enforces it as the launch's `outputSchema`. */
 export const BotSessionReceiptSchema = Schema.Struct({
   status: Schema.Literals(["done", "blocked", "needs_decision", "waiting_user"]),
   outcome: Schema.String,
   artifacts: Schema.Array(Schema.String),
+  /** Receipts from before the handback grew these fields decode without them. */
+  summary: Schema.optional(Schema.String),
+  decided: Schema.optional(Schema.Array(Schema.String)),
+  open: Schema.optional(Schema.Array(Schema.String)),
+  domains: Schema.optional(Schema.Array(Schema.String)),
+  references: Schema.optional(Schema.Array(Schema.String)),
+  skillsUsed: Schema.optional(Schema.Array(Schema.String)),
+  memoriesUsed: Schema.optional(Schema.Array(Schema.String)),
+  memories: Schema.optional(Schema.Array(BotTempMemorySchema)),
+  skills: Schema.optional(Schema.Array(BotTempSkillSchema)),
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
+
+const stringList = (description: string) =>
+  ({ type: "array", items: { type: "string" }, description }) as const;
 
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["status", "outcome", "artifacts"],
+  required: [
+    "status",
+    "outcome",
+    "artifacts",
+    "summary",
+    "decided",
+    "open",
+    "domains",
+    "references",
+    "skillsUsed",
+    "memoriesUsed",
+    "memories",
+    "skills",
+  ],
   properties: {
     status: { type: "string", enum: ["done", "blocked", "needs_decision", "waiting_user"] },
     outcome: {
@@ -158,10 +225,54 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
       description:
         "Concise 1-2 sentence takeaway (under 200 chars): what happened or what is needed. Keep full details in the session thread or files.",
     },
-    artifacts: {
+    artifacts: stringList("Paths or links to what the session produced. Empty when none."),
+    summary: {
+      type: "string",
+      description: "One sentence: what this session did, for the work log.",
+    },
+    decided: stringList("Choices you made on your own that the user should know about."),
+    open: stringList("What is left undone or blocked, one item each."),
+    domains: stringList("Domains this work belonged to, including any you picked up mid-way."),
+    references: stringList("Earlier sessions or files you followed as a reference."),
+    skillsUsed: stringList("Names of skills you read and followed."),
+    memoriesUsed: stringList("Short ids of memories that changed what you did."),
+    memories: {
       type: "array",
-      items: { type: "string" },
-      description: "Paths or links to what the session produced. Empty when none.",
+      description:
+        "Temporary memories per the memory rules: each one self-contained sentence naming its subject. Empty when nothing qualifies.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text", "kind", "source", "domains", "unsure"],
+        properties: {
+          text: { type: "string" },
+          kind: {
+            type: "string",
+            enum: ["rule", "lesson", "state", "fact", "decision", "approval"],
+          },
+          source: { type: "string", enum: ["user", "inferred", "external"] },
+          domains: { type: "array", items: { type: "string" } },
+          unsure: {
+            type: "boolean",
+            description: "True when it is unclear whether the user meant it as standing.",
+          },
+        },
+      },
+    },
+    skills: {
+      type: "array",
+      description:
+        "Temporary skills: a skill you used that should change, or ordered steps worth keeping as a new skill. Empty when none.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind", "skill", "note"],
+        properties: {
+          kind: { type: "string", enum: ["update", "new"] },
+          skill: { type: "string" },
+          note: { type: "string" },
+        },
+      },
     },
   },
 } as const;

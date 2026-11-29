@@ -7,10 +7,13 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import type * as Scope from "effect/Scope";
 
 import {
+  BotSessionReceiptSchema,
   DEFAULT_SKILL_REVIEW_SETTINGS,
   type BotHomeRecord,
   type BotMemoryRevisionTrigger,
@@ -19,6 +22,11 @@ import {
   type SkillTrigger,
 } from "../contracts.ts";
 import { BotServerHost } from "./host.ts";
+import {
+  MEMORY_STORE_MIGRATION_SQL,
+  makeBotMemoryStore,
+  type BotMemoryStoreShape,
+} from "./memoryStore.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
@@ -127,6 +135,8 @@ export class BotStoreError extends Schema.TaggedError<
 
 export interface BotStoreShape {
   readonly sqlitePath: string;
+  /** Memories, domains, temporary skills and bans: the one-bot memory model. */
+  readonly memory: BotMemoryStoreShape;
   readonly getHome: (botId: string) => Effect.Effect<BotHomeRecord | null, BotStoreError>;
   readonly getHomesByBot: () => Effect.Effect<ReadonlyMap<string, BotHome>, BotStoreError>;
   readonly upsertHome: (
@@ -421,6 +431,11 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       );
     `,
   },
+  {
+    version: 9,
+    name: "one_bot_memory",
+    sql: MEMORY_STORE_MIGRATION_SQL,
+  },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
@@ -567,6 +582,16 @@ const decodeArtifacts = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Array(Schema.String)),
 );
 
+const decodeReceiptDetailsOption = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    BotSessionReceiptSchema.mapFields(Struct.omit(["status", "outcome", "artifacts"])),
+  ),
+);
+
+/** Handback fields beyond status, outcome and artifacts; a row that predates them decodes empty. */
+const decodeReceiptDetails = (json: string) =>
+  Option.getOrElse(decodeReceiptDetailsOption(json), () => ({}));
+
 function mapHomeRow(row: RawHomeRow): BotHomeRecord {
   return {
     botId: row.bot_id,
@@ -687,6 +712,8 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
   return {
     sqlitePath,
 
+    memory: makeBotMemoryStore(db, currentIsoNow, tryOp),
+
     getHome: (botId) => tryOp("getHome", () => selectHome(botId)),
 
     getHomesByBot: () =>
@@ -732,21 +759,24 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       function* (botId, threadId, receipt) {
         const now = yield* currentIsoNow;
         yield* tryOp("upsertSessionReceipt", () => {
+          const { status, outcome, artifacts, ...details } = receipt;
           db.prepare(
             `INSERT INTO bot_session_receipts
-               (thread_id, bot_id, status, outcome, artifacts_json, received_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+               (thread_id, bot_id, status, outcome, artifacts_json, details_json, received_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(thread_id) DO UPDATE SET
                status = excluded.status,
                outcome = excluded.outcome,
                artifacts_json = excluded.artifacts_json,
+               details_json = excluded.details_json,
                received_at = excluded.received_at`,
           ).run(
             threadId,
             botId,
-            receipt.status,
-            receipt.outcome,
-            JSON.stringify(receipt.artifacts),
+            status,
+            outcome,
+            JSON.stringify(artifacts),
+            JSON.stringify(details),
             now,
           );
         });
@@ -757,7 +787,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       tryOp("listSessionReceipts", () => {
         const rows = db
           .prepare(
-            `SELECT thread_id, status, outcome, artifacts_json, received_at
+            `SELECT thread_id, status, outcome, artifacts_json, details_json, received_at
                FROM bot_session_receipts
               WHERE bot_id = ?
               ORDER BY received_at DESC`,
@@ -767,9 +797,11 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           status: BotSessionReceipt["status"];
           outcome: string;
           artifacts_json: string;
+          details_json: string;
           received_at: string;
         }>;
         return rows.map((row) => ({
+          ...decodeReceiptDetails(row.details_json),
           threadId: row.thread_id,
           status: row.status,
           outcome: row.outcome,
