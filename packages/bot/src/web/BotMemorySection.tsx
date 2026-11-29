@@ -1,9 +1,16 @@
 import { useState } from "react";
 
-import { BOT_INSTRUCTIONS_FILE, BOT_MEMORY_FILE, BOT_USER_MEMORY_FILE } from "../contracts.ts";
+import {
+  MAIN_BOT_ID,
+  BOT_INSTRUCTIONS_FILE,
+  BOT_MEMORY_FILE,
+  BOT_USER_MEMORY_FILE,
+} from "../contracts.ts";
+import { fetchBotMemories } from "./apiClient.ts";
 import { BotFileEditor } from "./BotFileEditor.tsx";
 import type { BotMessageKey, BotTranslator } from "./i18n.ts";
-import { SKILL_CARD_CLASS } from "./skillUi.tsx";
+import { SKILL_BUTTON_CLASS, SKILL_CARD_CLASS } from "./skillUi.tsx";
+import { useSkillResource } from "./useSkillResource.ts";
 
 interface BotFileSectionProps {
   readonly botId: string;
@@ -65,7 +72,15 @@ const MEMORY_TABS: ReadonlyArray<{
   },
 ];
 
-export function BotMemorySection({ botId, httpBaseUrl, t }: BotFileSectionProps) {
+export function BotMemorySection(props: BotFileSectionProps) {
+  return props.botId === MAIN_BOT_ID ? (
+    <MainBotMemorySection {...props} />
+  ) : (
+    <SubBotMemorySection {...props} />
+  );
+}
+
+function SubBotMemorySection({ botId, httpBaseUrl, t }: BotFileSectionProps) {
   const [tab, setTab] = useState<MemoryTab>("bot");
 
   return (
@@ -112,6 +127,72 @@ export function BotMemorySection({ botId, httpBaseUrl, t }: BotFileSectionProps)
             />
           </div>
         ))}
+      </div>
+    </section>
+  );
+}
+
+function MemoryList({ items }: { readonly items: ReadonlyArray<string> }) {
+  return (
+    <ul className="list-disc space-y-1.5 ps-8 pe-3 pb-3 text-sm text-foreground sm:ps-9 sm:pe-4">
+      {items.map((text) => (
+        <li key={text} className="break-words">
+          {text}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function MainBotMemorySection({ httpBaseUrl, t }: BotFileSectionProps) {
+  const resource = useSkillResource(`memories:${httpBaseUrl ?? ""}`, () =>
+    fetchBotMemories({ httpBaseUrl }),
+  );
+  const memories = resource.data;
+
+  return (
+    <section className="space-y-2.5" data-testid="bot-memory-main">
+      <SectionHeading title={t("bots.memory.title")} />
+      <div className={SKILL_CARD_CLASS}>
+        <p className="px-3 py-3 text-xs leading-normal text-muted-foreground sm:px-4">
+          {t("bots.memory.main.description")}
+        </p>
+        {memories === null ? (
+          resource.error === null ? (
+            <p className="px-3 py-3 text-xs text-muted-foreground sm:px-4">
+              {t("bots.file.loading")}
+            </p>
+          ) : (
+            <div className="flex items-center justify-between gap-3 px-3 py-3 sm:px-4">
+              <p role="alert" className="text-xs text-destructive">
+                {t("bots.memory.main.loadFailed")}
+              </p>
+              <button type="button" className={SKILL_BUTTON_CLASS} onClick={resource.reload}>
+                {t("bots.file.retry")}
+              </button>
+            </div>
+          )
+        ) : memories.formal.length === 0 && memories.temp.length === 0 ? (
+          <p className="px-3 py-3 text-sm text-muted-foreground sm:px-4">
+            {t("bots.memory.main.empty")}
+          </p>
+        ) : (
+          <>
+            {memories.formal.length > 0 ? (
+              <div className="pt-3">
+                <MemoryList items={memories.formal} />
+              </div>
+            ) : null}
+            {memories.temp.length > 0 ? (
+              <div>
+                <p className="px-3 pt-3 pb-1.5 text-xs font-medium text-muted-foreground sm:px-4">
+                  {t("bots.memory.main.unchecked")}
+                </p>
+                <MemoryList items={memories.temp} />
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
     </section>
   );

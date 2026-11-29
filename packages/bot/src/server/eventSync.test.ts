@@ -1,6 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as Clock from "effect/Clock";
+import * as TestClock from "effect/testing/TestClock";
+import * as Queue from "effect/Queue";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -8,9 +11,13 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
-import { BOT_WAKE_NOTIFICATION_DETAIL } from "../contracts.ts";
+import { BOT_WAKE_NOTIFICATION_DETAIL, botReceiptWakeDetail } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
-import { applyThreadLifecycleEvent, startBotEventSyncWorker } from "./eventSync.ts";
+import {
+  applyThreadLifecycleEvent,
+  startBotEventSyncWorker,
+  SESSION_SILENCE_MS,
+} from "./eventSync.ts";
 import { createBotInStateDir, ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import {
   BotHostError,
@@ -31,6 +38,128 @@ const output = (threadId: string, runId: string, value: unknown): BotHostThreadL
 });
 
 describe("bot session receipts", () => {
+  it.effect(
+    "resumes an existing silent run twice, then saves a waiting receipt and alerts Home once",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fs.makeTempDirectoryScoped();
+        const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+        yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p" });
+        const sent = yield* Queue.unbounded<BotHostSendMessageInput>();
+        const events = yield* Queue.unbounded<BotHostThreadLifecycleEvent>();
+        const stopped: string[] = [];
+        const started = yield* Clock.currentTimeMillis;
+        yield* store.memory.setSetting(
+          "pending_silence_stops",
+          JSON.stringify([
+            { threadId: "denied", runId: "r-denied", lastStep: null, requestedAt: started },
+          ]),
+        );
+        let progressAt = started;
+        let ordinal = 1;
+        const orchestration: BotHostOrchestrationShape = {
+          readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
+          findSilentRuns: ({ inactiveBefore }) =>
+            Effect.succeed(
+              Date.parse(inactiveBefore) < progressAt
+                ? []
+                : ["home", "dream", "human", "matter"].map((threadId) => ({
+                    threadId,
+                    runId: `r${ordinal}`,
+                    lastStep: "Run tests",
+                  })),
+            ),
+          ensureProject: () => Effect.die("unused"),
+          syncProjectFolders: () => Effect.void,
+          updateProjectTitle: () => Effect.void,
+          getThread: (threadId) =>
+            Effect.succeed({
+              threadId,
+              projectId: "p",
+              title: threadId === "dream" ? "Dream: memory" : threadId,
+            }),
+          launchThread: () => Effect.die("unused"),
+          sendMessage: (input) =>
+            Effect.gen(function* () {
+              if (input.threadId === "matter") {
+                ordinal++;
+                progressAt = yield* Clock.currentTimeMillis;
+              }
+              yield* Queue.offer(sent, input);
+              return { threadId: input.threadId, messageId: "m", sequence: ordinal };
+            }),
+          settleThread: () => Effect.void,
+          interruptRun: ({ threadId, runId }) =>
+            Effect.gen(function* () {
+              stopped.push(runId);
+              yield* Queue.offer(events, {
+                type: "run_status",
+                threadId,
+                runId,
+                status: "interrupted",
+              });
+            }),
+          readRunResult: (threadId, runId) =>
+            Effect.succeed({
+              threadId,
+              runId,
+              isLatestRun: true,
+              status:
+                threadId === "denied"
+                  ? "failed"
+                  : stopped.includes(runId)
+                    ? "interrupted"
+                    : "running",
+              blockedByBan: threadId === "denied",
+              createdBy: threadId === "human" ? "user" : "agent",
+              output: null,
+              assistantText: null,
+              outputSchema: { type: "object" },
+            }),
+          readThreadMessages: () =>
+            Effect.succeed([
+              { id: "m", role: "assistant", createdBy: "agent", text: "Draft is saved." },
+            ]),
+          subscribeThreadEvents: () => Stream.fromQueue(events),
+        };
+        yield* startBotEventSyncWorker({ stateDir, store, orchestration });
+        // A tool has just reported progress during a lengthy build.
+        yield* TestClock.adjust(SESSION_SILENCE_MS / 2);
+        expect(yield* store.memory.getSetting("pending_silence_stops")).toBeNull();
+        progressAt = yield* Clock.currentTimeMillis;
+        yield* TestClock.adjust(SESSION_SILENCE_MS / 2);
+        expect(yield* Queue.size(sent)).toBe(0);
+        yield* TestClock.adjust(SESSION_SILENCE_MS / 2);
+        expect(yield* Queue.take(sent)).toMatchObject({
+          threadId: "matter",
+          clientRequestId: "bot:retry:r1",
+          outputSchema: { type: "object" },
+        });
+        yield* TestClock.adjust(SESSION_SILENCE_MS);
+        expect(yield* Queue.take(sent)).toMatchObject({
+          threadId: "matter",
+          clientRequestId: "bot:retry:r2",
+        });
+        yield* TestClock.adjust(SESSION_SILENCE_MS);
+        expect(yield* Queue.take(sent)).toMatchObject({
+          threadId: "home",
+          text: expect.stringContaining("Draft is saved."),
+        });
+        expect(stopped).toEqual(["r1", "r2", "r3"]);
+        expect(yield* store.listSessionReceipts("main")).toMatchObject([
+          { threadId: "matter", status: "waiting_user" },
+        ]);
+        yield* applyThreadLifecycleEvent(
+          { stateDir, store, orchestration },
+          { type: "run_status", threadId: "matter", runId: "r3", status: "interrupted" },
+        );
+        yield* TestClock.adjust(SESSION_SILENCE_MS);
+        expect(yield* Queue.size(sent)).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("keeps interactive readiness in the session and wakes Home for a later decision", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -64,11 +193,13 @@ describe("bot session receipts", () => {
             isLatestRun: true,
             status: "completed",
             createdBy: "agent",
-            hasOutputSchema: true,
+            outputSchema: { type: "object" },
             assistantText: receipt.outcome,
             output: receipt,
           }),
         readThreadMessages: () => Effect.succeed(null),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         subscribeThreadEvents: () => Stream.empty,
       };
       const deps = { stateDir, store, orchestration };
@@ -129,11 +260,13 @@ describe("bot session receipts", () => {
                 isLatestRun: runId === "user-new",
                 status: "completed",
                 createdBy: runId === "bot-old" ? "agent" : "user",
-                hasOutputSchema: true,
+                outputSchema: { type: "object" },
                 assistantText: "Answer",
                 output: receipt,
               }),
             readThreadMessages: () => Effect.succeed(null),
+            findSilentRuns: () => Effect.succeed([]),
+            interruptRun: () => Effect.void,
             subscribeThreadEvents: () => Stream.empty,
           };
           const deps = { stateDir, store, orchestration };
@@ -170,7 +303,20 @@ describe("bot session receipts", () => {
         const researcher = yield* createBotInStateDir(stateDir, { name: "Researcher" });
         yield* store.upsertHome(researcher.id, { homeThreadId: null, projectId: "p2" });
 
-        const receipt = { status: "done", outcome: "Fixed the parser.", artifacts: ["src/p.ts"] };
+        const receipt = {
+          status: "done",
+          outcome: "Fixed the parser.",
+          artifacts: ["src/p.ts"],
+          memories: [
+            {
+              text: "Parser reports go in docs/",
+              kind: "fact",
+              source: "user",
+              domains: [],
+              unsure: false,
+            },
+          ],
+        };
         const needsDecision = {
           status: "needs_decision",
           outcome: "Choose between option A and B.",
@@ -187,7 +333,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Fixed the parser.",
               output: receipt,
             },
@@ -200,7 +346,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Choose between option A and B.",
               output: needsDecision,
             },
@@ -244,8 +390,13 @@ describe("bot session receipts", () => {
             Effect.sync(() => {
               settled.push(input);
             }),
-          readRunResult: (threadId) => Effect.succeed(resultsByThread.get(threadId) ?? null),
+          readRunResult: (threadId, runId) => {
+            const result = resultsByThread.get(threadId);
+            return Effect.succeed(result ? { ...result, runId } : null);
+          },
           readThreadMessages: () => Effect.succeed(null),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("fix", "r1", receipt),
@@ -292,7 +443,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of fix",
               outcome: "completed",
-              detail: BOT_WAKE_NOTIFICATION_DETAIL,
+              detail: botReceiptWakeDetail({ used: 0, kept: 1 }),
             },
             clientRequestId: "bot:receipt:r1",
           },
@@ -310,11 +461,11 @@ describe("bot session receipts", () => {
         expect((yield* store.listSessionReceipts(researcher.id)).map((r) => r.threadId)).toEqual([
           "survey",
         ]);
-        // Only Bot's own one-off sessions count toward spotting recurring work.
+        // Only Bot's own sessions go into the work log the dream and later sessions read.
         const log = yield* fs.readFileString(
-          path.join(stateDir, "bots", "main", "workspace", "SESSIONS.md"),
+          path.join(stateDir, "bots", "main", "workspace", "WORKLOG.md"),
         );
-        expect(log).toContain("| Title of fix | done | Fixed the parser. |");
+        expect(log).toContain("| Title of fix `fix` |  | Fixed the parser. |  |");
         expect(log).not.toContain("survey");
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
@@ -370,6 +521,8 @@ describe("bot session receipts", () => {
             output: spec,
           }),
         readThreadMessages: () => Effect.succeed(null),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         subscribeThreadEvents: () =>
           Stream.fromIterable([
             output("hire", "r1", spec),
@@ -470,6 +623,8 @@ describe("bot session receipts", () => {
               assistantText: null,
               output: runId === "r-invalid" ? invalidSpec : validSpec,
             }),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("hire-bad", "r-invalid", invalidSpec),
@@ -603,12 +758,14 @@ describe("bot session receipts", () => {
                     isLatestRun: true,
                     status: "completed",
                     createdBy: entry.createdBy,
-                    hasOutputSchema: true,
+                    outputSchema: { type: "object" },
                     assistantText: null,
                     output: entry.output,
                   },
             );
           },
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("update-ok", "r-add", updatesByRun.get("r-add")?.output),
@@ -702,7 +859,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Full weekly report...",
               output: longReceipt,
             },
@@ -715,7 +872,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Finished checking upstream PRs without calling submit output.",
               output: null,
             },
@@ -728,7 +885,6 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "failed",
               createdBy: "agent",
-              hasOutputSchema: false,
               assistantText: "Rate limit exceeded.",
               output: null,
             },
@@ -741,13 +897,23 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "user",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Great pronunciation! Try the next sentence.",
               output: { status: "done", outcome: "Direct answer", artifacts: [] },
             },
           ],
         ]);
 
+        resultsByThread.set("policy-stop", {
+          threadId: "policy-stop",
+          runId: "r-stop",
+          isLatestRun: true,
+          status: "failed",
+          createdBy: "agent",
+          assistantText: null,
+          output: null,
+          blockedByBan: true,
+        });
         const eventsOrder: Array<string> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const orchestration: BotHostOrchestrationShape = {
@@ -771,8 +937,13 @@ describe("bot session receipts", () => {
                 detail: "simulated settle failure",
               });
             }),
-          readRunResult: (threadId) => Effect.succeed(resultsByThread.get(threadId) ?? null),
+          readRunResult: (threadId, runId) => {
+            const result = resultsByThread.get(threadId);
+            return Effect.succeed(result ? { ...result, runId } : null);
+          },
           readThreadMessages: () => Effect.succeed(null),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("report", "r-report", longReceipt),
@@ -784,6 +955,7 @@ describe("bot session receipts", () => {
                 status: "completed",
               },
               { type: "run_status", threadId: "crashed", runId: "r-crashed", status: "failed" },
+              { type: "run_status", threadId: "policy-stop", runId: "r-stop", status: "failed" },
               output("english-practice", "r-user-turn", {
                 status: "done",
                 outcome: "Direct answer",
@@ -805,7 +977,8 @@ describe("bot session receipts", () => {
           "send:bot:receipt:r-report",
           "settle:report",
           "send:bot:receipt:r-forgot",
-          "send:bot:receipt:r-crashed",
+          // The first failure quietly asks the session itself to continue.
+          "send:bot:retry:r-crashed",
         ]);
 
         expect(sent).toHaveLength(3);
@@ -819,9 +992,25 @@ describe("bot session receipts", () => {
         expect(sent[1]?.text).toBe(
           "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
         );
-        // Failed bot run wakes Home with failed outcome.
         expect(sent[2]).toMatchObject({
-          text: "Session finished (blocked): [crashed](t3-thread://v1/crashed)\nSession failed: Rate limit exceeded.",
+          threadId: "crashed",
+          text: expect.stringContaining("continue from where you stopped"),
+        });
+
+        // After two quiet retries, the next failure wakes Home with what happened.
+        for (const runId of ["r-crashed", "r-crashed-2", "r-crashed-2", "r-crashed-3"]) {
+          yield* applyThreadLifecycleEvent(
+            { stateDir, store, orchestration },
+            { type: "run_status", threadId: "crashed", runId, status: "failed" },
+          );
+        }
+        expect(sent.map((message) => message.clientRequestId).slice(3)).toEqual([
+          "bot:retry:r-crashed-2",
+          "bot:receipt:r-crashed-3",
+        ]);
+        expect(sent[4]).toMatchObject({
+          threadId: "home",
+          text: expect.stringContaining("2 automatic retries"),
           notification: { outcome: "failed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
         });
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
@@ -847,6 +1036,8 @@ describe("skill review feed", () => {
         settleThread: () => Effect.void,
         readRunResult: () => Effect.succeed(null),
         readThreadMessages: () => Effect.succeed(null),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         subscribeThreadEvents: () => Stream.empty,
       };
       const counted: Array<readonly [string, string]> = [];

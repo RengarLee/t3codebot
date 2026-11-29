@@ -13,6 +13,7 @@ import {
   BOT_FILES_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
+  BOT_MEMORIES_ROUTE,
   BOT_INSTRUCTIONS_FILE,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
@@ -20,6 +21,7 @@ import {
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
+import { openBotStore } from "./db.ts";
 import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
 import {
@@ -32,6 +34,21 @@ import { resolveBotStoragePaths } from "./storage.ts";
 
 const decodeHealthResponse = Schema.decodeSync(BotHealthResponseSchema);
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
+
+function testRoutes(stateDir: string, authorize: BotServerHostShape["authorize"]) {
+  return botHttpRoutesLayer.pipe(
+    Layer.provide(
+      Layer.succeed(BotServerHost, {
+        stateDir,
+        authorize,
+        registerToolGuard: () => Effect.void,
+        postNotice: () => Effect.void,
+        unguardedProjects: () => Effect.succeed(new Set<string>()),
+      }),
+    ),
+    Layer.provide(nodeLayer),
+  );
+}
 
 describe("bot server module", () => {
   it("builds a schema-valid health payload on /api/bots/health", () => {
@@ -179,7 +196,8 @@ describe("bot server module", () => {
       expect(yield* fs.readFileString(path.join(main.path, "workspace", "CLAUDE.md"))).toBe(
         "@AGENTS.md\n",
       );
-      expect(initialInstructions).toContain("No sub-bots yet.");
+      expect(initialInstructions).toContain("## Existing sub-bots");
+      expect(initialInstructions).not.toContain("Create sub-bot");
 
       // Bot routes only to active sub-bots that already have their own project.
       const again = yield* ensureMainBotInStateDir(
@@ -213,10 +231,7 @@ describe("bot server module", () => {
           ? Effect.fail(new BotHostAuthError({ status: 403, detail: "Read-only session." }))
           : Effect.void;
       };
-      const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize })),
-        Layer.provide(nodeLayer),
-      );
+      const routes = testRoutes(stateDir, authorize);
       const send = (path: string, init: { method?: string; token?: string; body?: unknown }) =>
         new Request(`http://localhost${path}`, {
           method: init.method ?? "POST",
@@ -254,6 +269,13 @@ describe("bot server module", () => {
             expect(
               (await handler(send(BOT_LIST_ROUTE, { method: "GET", token: "reader" }))).status,
             ).toBe(200);
+            expect(
+              (await handler(send(BOT_MEMORIES_ROUTE, { method: "GET", token: "reader" }))).status,
+            ).toBe(403);
+            expect(
+              (await handler(send(BOT_MEMORIES_ROUTE, { method: "GET", token: "operator" })))
+                .status,
+            ).toBe(200);
 
             const read = await handler(
               send(`${BOT_FILES_ROUTE_PREFIX}/read`, {
@@ -266,6 +288,61 @@ describe("bot server module", () => {
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("serves what the main bot remembers as plain sentences, without internals", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const paths = yield* resolveBotStoragePaths(stateDir);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { memory } = yield* openBotStore(paths.sqlitePath);
+          const base = { source: "user", threadId: null, unsure: false } as const;
+          yield* memory.insertMemory({
+            ...base,
+            text: "周报里不带审核人的名字",
+            kind: "rule",
+            status: "formal",
+            domains: ["周报"],
+          });
+          yield* memory.insertMemory({
+            ...base,
+            text: "用户喜欢简短的回答",
+            kind: "fact",
+            status: "temp",
+            domains: [],
+          });
+          const dropped = yield* memory.insertMemory({
+            ...base,
+            text: "已经作废的一条",
+            kind: "fact",
+            status: "temp",
+            domains: [],
+          });
+          yield* memory.updateMemory(dropped.id, { status: "void" });
+        }),
+      );
+      const routes = testRoutes(stateDir, () => Effect.void);
+      const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+      const body = yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+        (web) =>
+          Effect.promise(async () => {
+            const response = await web.handler(
+              new Request(`http://localhost${BOT_MEMORIES_ROUTE}`),
+              services,
+            );
+            expect(response.status).toBe(200);
+            return response.text();
+          }),
+        ({ dispose }) => Effect.promise(() => dispose()),
+      );
+      expect(JSON.parse(body)).toEqual({
+        formal: ["周报里不带审核人的名字"],
+        temp: ["用户喜欢简短的回答"],
+      });
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });

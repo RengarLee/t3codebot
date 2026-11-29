@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 import type { HttpServerRequest } from "effect/http";
 import type {
@@ -9,6 +10,7 @@ import type {
   BotSessionsRequest,
   BotSessionsResponse,
 } from "../contracts.ts";
+import type { BotToolGuard } from "./banGuard.ts";
 
 export class BotHostError extends Schema.TaggedError<
   BotHostError,
@@ -102,10 +104,11 @@ export interface BotHostThreadRunResult {
   readonly threadId: string;
   readonly runId: string;
   readonly isLatestRun: boolean;
+  readonly blockedByBan?: boolean;
   readonly status: string | null;
   readonly createdBy?: "user" | "agent" | null | undefined;
   readonly scheduledTaskId?: string | undefined;
-  readonly hasOutputSchema?: boolean | undefined;
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
   readonly assistantText: string | null;
   readonly output: unknown | null;
 }
@@ -120,6 +123,12 @@ export interface BotHostThreadMessage {
 }
 
 export type BotHostThreadLifecycleEvent =
+  | {
+      readonly type: "user_message";
+      readonly threadId: string;
+      readonly messageId: string;
+      readonly text: string;
+    }
   | {
       readonly type: "run_status";
       readonly threadId: string;
@@ -169,6 +178,22 @@ export interface BotHostOrchestrationShape {
     input: BotHostSendMessageInput,
   ) => Effect.Effect<BotHostSendMessageResult, BotHostError>;
   readonly settleThread: (input: BotHostSettleThreadInput) => Effect.Effect<void, BotHostError>;
+  readonly findSilentRuns: (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly runId: string;
+      readonly lastStep: string | null;
+    }>,
+    BotHostError
+  >;
+  readonly interruptRun: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly clientRequestId: string;
+  }) => Effect.Effect<void, BotHostError>;
   readonly readRunResult: (
     threadId: string,
     runId: string,
@@ -210,6 +235,19 @@ export interface BotServerHostShape {
     request: HttpServerRequest.HttpServerRequest,
     access: BotRequestAccess,
   ) => Effect.Effect<void, BotHostAuthError>;
+  /**
+   * Consults the guard before every tool call the host can intercept, in every permission mode,
+   * and before each turn on a provider it cannot, until the scope closes.
+   */
+  readonly registerToolGuard: (guard: BotToolGuard) => Effect.Effect<void, never, Scope.Scope>;
+  /** Writes a timeline notice without starting a provider turn. */
+  readonly postNotice: (input: {
+    readonly threadId: string;
+    readonly text: string;
+    readonly clientRequestId?: string;
+  }) => Effect.Effect<void, BotHostError>;
+  /** Projects with a run in flight on a provider whose tool calls the guard cannot see. */
+  readonly unguardedProjects: () => Effect.Effect<ReadonlySet<string>>;
 }
 
 /**

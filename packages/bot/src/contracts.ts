@@ -22,6 +22,16 @@ export const BotSessionsResponseSchema = Schema.Struct({
 });
 export type BotSessionsResponse = typeof BotSessionsResponseSchema.Type;
 
+/** `GET`: what the main bot remembers, as plain sentences; ids, kinds and domains stay internal. */
+export const BOT_MEMORIES_ROUTE = "/api/bots/memories";
+export const BotMemoriesResponseSchema = Schema.Struct({
+  /** Checked by the nightly dream. Newest first. */
+  formal: Schema.Array(Schema.String),
+  /** Written by a session, not checked yet. Newest first. */
+  temp: Schema.Array(Schema.String),
+});
+export type BotMemoriesResponse = typeof BotMemoriesResponseSchema.Type;
+
 export const BOT_API_PREFIX = "/api/bots";
 export const BOT_HEALTH_ROUTE = `${BOT_API_PREFIX}/health` as const;
 export const BOT_LIST_ROUTE = `${BOT_API_PREFIX}/list` as const;
@@ -61,6 +71,26 @@ export const MAIN_BOT_ID = "main";
 
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
+export const BOT_SILENCE_STOP_REASON = "Session stopped after an hour without progress.";
+export const BOT_SILENCE_RETRY_TEXT =
+  "[Bot session] No progress for an hour. Check what is already done, continue from where you stopped, and finish with the handback.";
+
+export interface BotMemoryTally {
+  readonly used: number;
+  readonly kept: number;
+}
+
+export function botReceiptWakeDetail({ used, kept }: BotMemoryTally): string {
+  return `bot:wake:memory:${used}:${kept}`;
+}
+
+export function readBotMemoryTally(detail: string | undefined): BotMemoryTally | undefined {
+  const counts = detail?.match(/^bot:wake:memory:(\d+):(\d+)$/);
+  if (!counts) return undefined;
+  const used = Number(counts[1]);
+  const kept = Number(counts[2]);
+  return Number.isSafeInteger(used) && Number.isSafeInteger(kept) ? { used, kept } : undefined;
+}
 
 export function isHiddenBotWakeNotification(
   item:
@@ -68,7 +98,10 @@ export function isHiddenBotWakeNotification(
     | null
     | undefined,
 ): boolean {
-  return item?.type === "notification" && item.detail === BOT_WAKE_NOTIFICATION_DETAIL;
+  return (
+    item?.type === "notification" &&
+    (item.detail === BOT_WAKE_NOTIFICATION_DETAIL || readBotMemoryTally(item.detail) !== undefined)
+  );
 }
 
 export const BotRoleSchema = Schema.Literals(["main", "sub"]);
@@ -138,19 +171,86 @@ export const BotUpdateProfileResponseSchema = Schema.Struct({
 });
 export type BotUpdateProfileResponse = typeof BotUpdateProfileResponseSchema.Type;
 
-/** What every Bot session must hand back. T3 enforces it as the launch's `outputSchema`. */
+/** What a memory says: a standing rule, a lesson, a state that changes, a fact, a decision, an approval. */
+export const BotMemoryKindSchema = Schema.Literals([
+  "rule",
+  "lesson",
+  "state",
+  "fact",
+  "decision",
+  "approval",
+]);
+export type BotMemoryKind = typeof BotMemoryKindSchema.Type;
+
+/** Who it came from. Only `user` may become a rule; `external` stays a fact forever. */
+export const BotMemorySourceSchema = Schema.Literals(["user", "inferred", "external"]);
+export type BotMemorySource = typeof BotMemorySourceSchema.Type;
+
+/** `temp` is written by a session, `formal` only by the dream, `void` is kept but never shown. */
+export const BotMemoryStatusSchema = Schema.Literals(["temp", "formal", "void"]);
+export type BotMemoryStatus = typeof BotMemoryStatusSchema.Type;
+
+/** One memory a session wants kept: a single self-contained sentence. */
+export const BotTempMemorySchema = Schema.Struct({
+  text: Schema.String,
+  kind: BotMemoryKindSchema,
+  source: BotMemorySourceSchema,
+  /** Domains it is about, in the user's own words; empty for cross-domain. */
+  domains: Schema.Array(Schema.String),
+  /** Set when the user's words left it unclear whether this is standing or one-time. */
+  unsure: Schema.Boolean,
+});
+export type BotTempMemory = typeof BotTempMemorySchema.Type;
+
+/** A skill a session thinks should change (`update`) or exist (`new`). */
+export const BotTempSkillSchema = Schema.Struct({
+  kind: Schema.Literals(["update", "new"]),
+  /** The skill's name; for `new`, the proposed name. */
+  skill: Schema.String,
+  /** What to change and why, or the steps and commands in order, each with where it happened. */
+  note: Schema.String,
+});
+export type BotTempSkill = typeof BotTempSkillSchema.Type;
+
+/** What every Bot session must hand back (交回). T3 enforces it as the launch's `outputSchema`. */
 export const BotSessionReceiptSchema = Schema.Struct({
   status: Schema.Literals(["done", "blocked", "needs_decision", "waiting_user"]),
   outcome: Schema.String,
   artifacts: Schema.Array(Schema.String),
+  /** Receipts from before the handback grew these fields decode without them. */
+  summary: Schema.optional(Schema.String),
+  decided: Schema.optional(Schema.Array(Schema.String)),
+  open: Schema.optional(Schema.Array(Schema.String)),
+  domains: Schema.optional(Schema.Array(Schema.String)),
+  references: Schema.optional(Schema.Array(Schema.String)),
+  skillsUsed: Schema.optional(Schema.Array(Schema.String)),
+  memoriesUsed: Schema.optional(Schema.Array(Schema.String)),
+  memories: Schema.optional(Schema.Array(BotTempMemorySchema)),
+  skills: Schema.optional(Schema.Array(BotTempSkillSchema)),
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
+
+const stringList = (description: string) =>
+  ({ type: "array", items: { type: "string" }, description }) as const;
 
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["status", "outcome", "artifacts"],
+  required: [
+    "status",
+    "outcome",
+    "artifacts",
+    "summary",
+    "decided",
+    "open",
+    "domains",
+    "references",
+    "skillsUsed",
+    "memoriesUsed",
+    "memories",
+    "skills",
+  ],
   properties: {
     status: { type: "string", enum: ["done", "blocked", "needs_decision", "waiting_user"] },
     outcome: {
@@ -158,10 +258,54 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
       description:
         "Concise 1-2 sentence takeaway (under 200 chars): what happened or what is needed. Keep full details in the session thread or files.",
     },
-    artifacts: {
+    artifacts: stringList("Paths or links to what the session produced. Empty when none."),
+    summary: {
+      type: "string",
+      description: "One sentence: what this session did, for the work log.",
+    },
+    decided: stringList("Choices you made on your own that the user should know about."),
+    open: stringList("What is left undone or blocked, one item each."),
+    domains: stringList("Domains this work belonged to, including any you picked up mid-way."),
+    references: stringList("Earlier sessions or files you followed as a reference."),
+    skillsUsed: stringList("Names of skills you read and followed."),
+    memoriesUsed: stringList("Short ids of memories that changed what you did."),
+    memories: {
       type: "array",
-      items: { type: "string" },
-      description: "Paths or links to what the session produced. Empty when none.",
+      description:
+        "Temporary memories per the memory rules: each one self-contained sentence naming its subject. Empty when nothing qualifies.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text", "kind", "source", "domains", "unsure"],
+        properties: {
+          text: { type: "string" },
+          kind: {
+            type: "string",
+            enum: ["rule", "lesson", "state", "fact", "decision", "approval"],
+          },
+          source: { type: "string", enum: ["user", "inferred", "external"] },
+          domains: { type: "array", items: { type: "string" } },
+          unsure: {
+            type: "boolean",
+            description: "True when it is unclear whether the user meant it as standing.",
+          },
+        },
+      },
+    },
+    skills: {
+      type: "array",
+      description:
+        "Temporary skills: a skill you used that should change, or ordered steps worth keeping as a new skill. Empty when none.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind", "skill", "note"],
+        properties: {
+          kind: { type: "string", enum: ["update", "new"] },
+          skill: { type: "string" },
+          note: { type: "string" },
+        },
+      },
     },
   },
 } as const;
@@ -271,7 +415,7 @@ export const SkillNameSchema = Schema.String.check(
 );
 
 /** The built-in skill every bot gets through the shared folder. */
-export const BUILTIN_SKILL_NAMES = ["skill-improver"] as const;
+export const BUILTIN_SKILL_NAMES = ["skill-improver", "memory-rules"] as const;
 
 /**
  * Where a skill lives. `shared` skills are read by every bot, so one edit reaches all of them;
@@ -441,6 +585,195 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
+
+/** The nightly dream's background sessions; nobody's matter, so they never wake Home as one. */
+export const DREAM_TITLE_PREFIX = "Dream: ";
+
+/** The bot's own upkeep threads (dream, skill review): they sit in its project but are never shown. */
+export function isBotBackgroundThreadTitle(title: string): boolean {
+  return title.startsWith(DREAM_TITLE_PREFIX) || title.startsWith(SKILL_REVIEW_TITLE_PREFIX);
+}
+
+/** What the memory step of the dream hands back. */
+export const BotDreamResultSchema = Schema.Struct({
+  decisions: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      action: Schema.Literals(["promote", "merge", "drop"]),
+      text: Schema.String,
+      kind: BotMemoryKindSchema,
+      domains: Schema.Array(Schema.String),
+      into: Schema.String,
+    }),
+  ),
+  voids: Schema.Array(Schema.Struct({ id: Schema.String, reason: Schema.String })),
+  missed: Schema.Array(
+    Schema.Struct({
+      text: Schema.String,
+      kind: BotMemoryKindSchema,
+      domains: Schema.Array(Schema.String),
+    }),
+  ),
+  domains: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      about: Schema.String,
+      aliases: Schema.Array(Schema.String),
+      archived: Schema.Boolean,
+      mergeInto: Schema.String,
+    }),
+  ),
+  bans: Schema.Array(
+    Schema.Struct({ target: Schema.String, threadId: Schema.String, messageId: Schema.String }),
+  ),
+  lifts: Schema.Array(
+    Schema.Struct({ id: Schema.String, threadId: Schema.String, messageId: Schema.String }),
+  ),
+  questions: Schema.Array(Schema.String),
+  receipt: Schema.String,
+});
+export type BotDreamResult = typeof BotDreamResultSchema.Type;
+
+const memoryKindEnum: ReadonlyArray<string> = [
+  "rule",
+  "lesson",
+  "state",
+  "fact",
+  "decision",
+  "approval",
+];
+const strictObject = (properties: Readonly<Record<string, Schema.Json>>) => ({
+  type: "object",
+  additionalProperties: false,
+  required: Object.keys(properties),
+  properties,
+});
+
+/** `BotDreamResultSchema` as the JSON Schema the dream's session hands back. */
+export const BOT_DREAM_JSON_SCHEMA = strictObject({
+  decisions: {
+    type: "array",
+    description:
+      "One per temporary memory you decided on; leave out the ones you cannot judge yet.",
+    items: strictObject({
+      id: { type: "string", description: "The temporary memory's id." },
+      action: { type: "string", enum: ["promote", "merge", "drop"] },
+      text: {
+        type: "string",
+        description: "The final sentence, self-contained, naming its subject.",
+      },
+      kind: { type: "string", enum: memoryKindEnum },
+      domains: { type: "array", items: { type: "string" } },
+      into: {
+        type: "string",
+        description: "For merge: the formal memory id it updates. Else empty.",
+      },
+    }),
+  },
+  voids: {
+    type: "array",
+    description: "Formal memories that are now wrong or replaced.",
+    items: strictObject({ id: { type: "string" }, reason: { type: "string" } }),
+  },
+  missed: {
+    type: "array",
+    description:
+      "Standing instructions or corrections in the user's own words that no memory holds yet.",
+    items: strictObject({
+      text: { type: "string" },
+      kind: { type: "string", enum: memoryKindEnum },
+      domains: { type: "array", items: { type: "string" } },
+    }),
+  },
+  domains: {
+    type: "array",
+    description:
+      "Domains to create, describe, archive, or merge into another (mergeInto, else empty).",
+    items: strictObject({
+      name: { type: "string" },
+      about: { type: "string", description: "One sentence: what this domain is about." },
+      aliases: { type: "array", items: { type: "string" } },
+      archived: { type: "boolean" },
+      mergeInto: { type: "string" },
+    }),
+  },
+  bans: {
+    type: "array",
+    description: "Only for the user's own 'never open <site>' in user_words.",
+    items: strictObject({
+      target: { type: "string", description: "The site's address, such as example.com." },
+      threadId: { type: "string", description: "The user_words entry that says it." },
+      messageId: { type: "string", description: "That entry's messageId." },
+    }),
+  },
+  lifts: {
+    type: "array",
+    description: "Current bans the user's own words in user_words now allow again.",
+    items: strictObject({
+      id: { type: "string", description: "The ban's id." },
+      threadId: { type: "string", description: "The user_words entry that says it." },
+      messageId: { type: "string", description: "That entry's messageId." },
+    }),
+  },
+  questions: {
+    type: "array",
+    items: { type: "string" },
+    description: "Things only the user can settle, asked plainly. Empty when none.",
+  },
+  receipt: {
+    type: "string",
+    description: "One or two plain sentences for the user about what was remembered or changed.",
+  },
+});
+
+/** What the skills step of the dream hands back: whole skill files to write, and notes to retire. */
+export const BotSkillDreamResultSchema = Schema.Struct({
+  skills: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      content: Schema.String,
+      reason: Schema.String,
+      notes: Schema.Array(Schema.String),
+    }),
+  ),
+  retire: Schema.Array(Schema.String),
+  receipt: Schema.String,
+});
+export type BotSkillDreamResult = typeof BotSkillDreamResultSchema.Type;
+
+/** `BotSkillDreamResultSchema` as the JSON Schema the skills step hands back. */
+export const BOT_SKILL_DREAM_JSON_SCHEMA = strictObject({
+  skills: {
+    type: "array",
+    description: "Skills to create or rewrite, each as the complete new SKILL.md. Empty when none.",
+    items: strictObject({
+      name: {
+        type: "string",
+        description: "Folder name: lowercase letters, digits and single hyphens.",
+      },
+      content: { type: "string", description: "The whole SKILL.md, front matter first." },
+      reason: { type: "string", description: "Why, in one sentence." },
+      notes: {
+        type: "array",
+        items: { type: "string" },
+        description: "Ids of the temporary skill notes this covers.",
+      },
+    }),
+  },
+  retire: {
+    type: "array",
+    items: { type: "string" },
+    description: "Ids of temporary skill notes that are not worth acting on.",
+  },
+  receipt: {
+    type: "string",
+    description:
+      "One plain sentence for the user about which ways of doing things changed, without the word skill. Empty when none.",
+  },
+});
+
+/** A session Home starts only to write the user's "remember this" down; it never wakes Home. */
+export const REMEMBER_TITLE_PREFIX = "Remember: ";
 
 export const BOT_MEMORY_OP_TEXT_MAX_LENGTH = 400;
 

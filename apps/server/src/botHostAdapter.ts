@@ -7,11 +7,20 @@ import {
   type BotHostThreadLifecycleEvent,
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
+import {
+  BOT_BAN_SIGNAL,
+  BotToolGuardRegistry,
+  ENDED_RUN_STATUSES,
+} from "@t3tools/bot/server/banGuard";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
+import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
+  EventId,
+  TurnItemId,
   MessageId,
   ProjectId,
   RunId,
@@ -21,6 +30,7 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -28,13 +38,20 @@ import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { HttpServerRequest } from "effect/http";
-import type { BotScheduleUpdate, BotSessionsRequest } from "@t3tools/bot/contracts";
+import {
+  DREAM_TITLE_PREFIX,
+  SKILL_REVIEW_TITLE_PREFIX,
+  type BotScheduleUpdate,
+  type BotSessionsRequest,
+} from "@t3tools/bot/contracts";
 
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerConfig from "./config.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
+import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
+import { layerEventSink } from "./orchestration-v2/runtimeLayer.ts";
 import * as ProjectStoreV2 from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
@@ -73,6 +90,8 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
           ) END) AS parent_id
       FROM orchestration_v2_projection_threads t
       WHERE t.deleted_at IS NULL
+        AND t.title NOT GLOB ${DREAM_TITLE_PREFIX + "*"}
+        AND t.title NOT GLOB ${SKILL_REVIEW_TITLE_PREFIX + "*"}
         AND t.project_id IN ${sql.in(input.projectIds)}
     ), descendants(thread_id) AS (
       SELECT thread_id FROM sessions WHERE parent_id = ${input.parentThreadId}
@@ -96,6 +115,36 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
   return { rows: rows.slice(0, 40), hasMore: rows.length > 40 };
 });
 
+export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCandidates")(
+  function* (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql<{
+      readonly threadId: string;
+      readonly runId: string;
+      readonly lastStep: string | null;
+    }>`
+          SELECT t.thread_id AS threadId, r.run_id AS runId,
+            (SELECT json_extract(item.payload_json, '$.title')
+             FROM orchestration_v2_projection_turn_items item
+             WHERE item.run_id = r.run_id AND item.type IN ('command_execution','dynamic_tool','subagent')
+             ORDER BY item.ordinal DESC LIMIT 1) AS lastStep
+          FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.status = 'running'
+          WHERE t.project_id IN ${sql.in(input.projectIds)}
+            AND t.archived_at IS NULL AND t.deleted_at IS NULL
+            AND COALESCE((SELECT e.occurred_at FROM orchestration_events e
+                 WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+                   AND e.stream_id = r.thread_id
+                   AND e.event_type IN ('run.updated', 'turn-item.updated', 'message.updated',
+                     'provider-turn.updated', 'node.updated', 'subagent.updated', 'runtime-request.updated')
+                 ORDER BY e.sequence DESC LIMIT 1), r.requested_at) <= ${input.inactiveBefore}
+        `;
+  },
+);
+
 function mapRunStatus(
   status: string,
 ): Extract<BotHostThreadLifecycleEvent, { readonly type: "run_status" }>["status"] | null {
@@ -115,6 +164,19 @@ function mapRunStatus(
 export function mapDomainEvent(
   event: OrchestrationV2DomainEvent,
 ): BotHostThreadLifecycleEvent | null {
+  if (
+    event.type === "message.updated" &&
+    event.payload.role === "user" &&
+    event.payload.createdBy === "user" &&
+    !event.payload.streaming
+  ) {
+    return {
+      type: "user_message",
+      threadId: event.threadId,
+      messageId: event.payload.id,
+      text: event.payload.text,
+    };
+  }
   if (event.type === "run.updated") {
     const status = mapRunStatus(event.payload.status);
     if (status === null) return null;
@@ -199,6 +261,7 @@ const layerBotServerHostLive = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
+    const events = yield* EventSinkV2;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
     const projectStore = yield* ProjectStoreV2.ProjectStoreV2;
@@ -207,6 +270,18 @@ const layerBotServerHostLive = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const sql = yield* SqlClient.SqlClient;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const toolGuards = yield* BotToolGuardRegistry;
+    yield* orchestrator.streamDomainEvents.pipe(
+      Stream.runForEach((event) =>
+        event.type === "run.updated" && ENDED_RUN_STATUSES.has(event.payload.status)
+          ? toolGuards.releaseRun(event.payload.id)
+          : Effect.void,
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Bot ban guard stopped following run ends.", cause),
+      ),
+      Effect.forkScoped,
+    );
 
     const resolveFallbackModelSelection = Effect.gen(function* () {
       const providers = yield* providerRegistry.getProviders;
@@ -394,6 +469,41 @@ const layerBotServerHostLive = Layer.effect(
           .pipe(Effect.mapError((cause) => toHostError("settleThread", cause)));
       }),
 
+      findSilentRuns: Effect.fn("botHostAdapter.findSilentRuns")(
+        function* (input) {
+          const candidates = yield* readSilentRunCandidates(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+          const silent = [];
+          for (const run of candidates) {
+            const shell = yield* projections.getThreadShell(ThreadId.make(run.threadId));
+            if (
+              shell?.activeRunId === run.runId &&
+              shell.latestRunId === run.runId &&
+              !shell.latestRunStopRequested &&
+              !shell.blockedOnThreadWait &&
+              shell.pendingRuntimeRequest === null
+            ) {
+              silent.push(run);
+            }
+          }
+          return silent;
+        },
+        Effect.mapError((cause) => toHostError("findSilentRuns", cause)),
+      ),
+
+      interruptRun: Effect.fn("botHostAdapter.interruptRun")(function* (input) {
+        yield* orchestrator
+          .dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(input.clientRequestId),
+            threadId: ThreadId.make(input.threadId),
+            runId: RunId.make(input.runId),
+            reason: BOT_SILENCE_STOP_REASON,
+          })
+          .pipe(Effect.mapError((cause) => toHostError("interruptRun", cause)));
+      }),
+
       readRunResult: Effect.fn("botHostAdapter.readRunResult")(function* (threadId, runId) {
         const records = yield* projections
           .getThreadRecords(ThreadId.make(threadId), ["runs", "messages"], {
@@ -408,6 +518,14 @@ const layerBotServerHostLive = Layer.effect(
 
         const run = records.value.runs.find((run) => run.id === runId);
         if (run === undefined) return null;
+        const blockedByBan =
+          run.status === "failed" &&
+          (yield* projections
+            .getTurnItem({
+              threadId: run.threadId,
+              itemId: derive.runSignalTurnItem({ runId: run.id, signal: BOT_BAN_SIGNAL }),
+            })
+            .pipe(Effect.mapError((cause) => toHostError("readRunResult", cause)))) !== null;
         const latest = yield* projections
           .getThreadRecords(ThreadId.make(threadId), ["runs"], { includeLatestRun: true })
           .pipe(Effect.mapError((cause) => toHostError("readRunResult", cause)));
@@ -421,6 +539,7 @@ const layerBotServerHostLive = Layer.effect(
         return {
           threadId,
           runId: run.id,
+          blockedByBan,
           isLatestRun: latest.runs.every((candidate) => candidate.ordinal <= run.ordinal),
           status: run.status,
           createdBy:
@@ -428,7 +547,7 @@ const layerBotServerHostLive = Layer.effect(
               ? runUserMessage.createdBy
               : null,
           scheduledTaskId: runUserMessage?.scheduledTaskId,
-          hasOutputSchema: run.outputSchema !== undefined,
+          outputSchema: run.outputSchema,
           assistantText: assistant?.text ?? null,
           output: run.output?.value ?? null,
         };
@@ -531,6 +650,63 @@ const layerBotServerHostLive = Layer.effect(
       },
       orchestration,
       authorize: makeBotRequestAuthorizer(auth),
+      registerToolGuard: toolGuards.register,
+      postNotice: Effect.fn("botHostAdapter.postNotice")(function* (input) {
+        const threadId = ThreadId.make(input.threadId);
+        const id = input.clientRequestId ?? `bot:notice:${yield* random.uuidV4()}`;
+        // A runless item sorts before the first turn. Place the notice after Home's latest turn.
+        const { runs } = yield* projections
+          .getThreadRecords(threadId, ["runs"], { includeLatestRun: true })
+          .pipe(Effect.mapError((cause) => toHostError("postNotice", cause)));
+        const runId = runs.at(-1)?.id;
+        const now = yield* DateTime.now;
+        yield* events
+          .write({
+            events: [
+              {
+                id: EventId.make(yield* random.uuidV4()),
+                threadId,
+                ...(runId === undefined ? {} : { runId }),
+                occurredAt: now,
+                type: "turn-item.updated",
+                payload: {
+                  id: TurnItemId.make(id),
+                  threadId,
+                  runId: runId ?? null,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 0,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  title: input.text,
+                  type: "notification",
+                  summary: input.text,
+                  outcome: "updated",
+                  source: { kind: "background_task" },
+                },
+              },
+            ],
+          })
+          .pipe(Effect.mapError((cause) => toHostError("postNotice", cause)));
+      }),
+      // Run ends missed by the subscription (it started late or failed) are released here.
+      unguardedProjects: Effect.fn("botHostAdapter.unguardedProjects")(() =>
+        toolGuards.unguardedProjects((run) =>
+          projections
+            .getThreadRecords(ThreadId.make(run.threadId), ["runs"], {
+              runIds: [RunId.make(run.runId)],
+            })
+            .pipe(
+              Effect.map(({ runs }) => runs.find(({ id }) => id === run.runId)?.status),
+              Effect.orElseSucceed(() => undefined),
+            ),
+        ),
+      ),
     };
   }),
 );
@@ -541,6 +717,7 @@ const layerBotServerHostLive = Layer.effect(
  */
 export const botServerRoutesLayer = botHttpRoutesLayer.pipe(
   Layer.provide(layerBotServerHostLive),
+  Layer.provide(layerEventSink),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(ProjectStoreV2.layer),
 );

@@ -103,6 +103,8 @@ const setup = Effect.fn("test.setup")(function* (
       Effect.sync(() => {
         return chats.get(threadId) ?? null;
       }),
+    findSilentRuns: () => Effect.succeed([]),
+    interruptRun: () => Effect.void,
     subscribeThreadEvents: () => Stream.empty,
   };
   const deps = { stateDir, store, orchestration };

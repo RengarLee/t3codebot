@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./web/BotMemoryTallyLine": {
+      "types": "./src/web/BotMemoryTallyLine.tsx",
+      "import": "./src/web/BotMemoryTallyLine.tsx"
+    },
     "./web/BotSessionsPanel": {
       "types": "./src/web/BotSessionsPanel.tsx",
       "import": "./src/web/BotSessionsPanel.tsx"
@@ -11,6 +15,10 @@
     "./contracts": {
       "types": "./src/contracts.ts",
       "import": "./src/contracts.ts"
+    },
+    "./server/banGuard": {
+      "types": "./src/server/banGuard.ts",
+      "import": "./src/server/banGuard.ts"
     },
     "./server/db": {
       "types": "./src/server/db.ts",
@@ -67,6 +75,7 @@
   },
   "scripts": {
     "eval:memory": "node evals/run.ts",
+    "eval:one-bot": "node evals/oneBot.ts",
     "typecheck": "effect-tsgo tsrs --noEmit",
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },

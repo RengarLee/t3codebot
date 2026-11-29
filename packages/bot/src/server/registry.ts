@@ -12,7 +12,8 @@ import { MAIN_BOT_ID, type BotListResponse, type BotSummary } from "../contracts
 import type { BotHome } from "./db.ts";
 import { botSkillRoots } from "./skillRoots.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
-import { renderBotFiles, renderMainBotInstructions, renderSessionLog } from "./template.ts";
+import { MEMORY_FILES, renderWorkLog } from "./memoryFiles.ts";
+import { renderBotFiles, renderMainBotInstructions } from "./template.ts";
 
 export class BotCreateValidationError extends Schema.TaggedError<
   BotCreateValidationError,
@@ -373,7 +374,7 @@ export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* 
       yield* readStandingNotes(main.path),
     ),
   );
-  const sessionLog = path.join(main.path, "workspace", "SESSIONS.md");
-  if (!(yield* isFile(sessionLog))) yield* writeFileIfChanged(sessionLog, renderSessionLog([]));
+  const workLog = path.join(main.path, MEMORY_FILES.workLog);
+  if (!(yield* isFile(workLog))) yield* writeFileIfChanged(workLog, renderWorkLog([]));
   return main;
 });

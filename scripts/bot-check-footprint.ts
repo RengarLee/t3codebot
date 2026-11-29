@@ -91,15 +91,25 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "evals/mcp-tool-use/README.md": 4,
   "evals/mcp-tool-use/run.ts": 2,
   "packages/contracts/src/orchestrationV2.ts": 9,
-  // The turn start passes the thread's creator so only agent-created threads label a person's message.
-  "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 1,
+  // The turn start passes the thread's creator so only agent-created threads label a person's message,
+  // and refuses a run the bot ban guard denies on a provider whose tool calls it cannot see.
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 19,
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": 24,
+  // A PreToolUse hook asks the bot ban guard before every Claude tool call, in every permission mode.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 18,
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 57,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
   "apps/server/package.json": 6,
   "apps/server/src/server.ts": 10,
   "apps/mobile/src/features/settings/environment-maintenance.test.ts": 10,
   "apps/server/src/cli/update.test.ts": 4,
   "apps/web/package.json": 6,
-  "apps/web/src/components/chat/MessagesTimeline.logic.ts": 10,
+  // A bot wake carries the memory counts for the final assistant message in that run.
+  "apps/web/src/components/chat/MessagesTimeline.logic.ts": 28,
+  "apps/web/src/components/chat/TimelineAssistantRows.tsx": 5,
+  // The raw retry prompt and interrupt reason are translated only when displayed.
+  "apps/web/src/components/chat/TimelineUserMessageRow.tsx": 7,
+  "apps/web/src/components/chat/V2LifecycleRow.tsx": 6,
   "apps/web/src/components/chat/ThreadDetailsPanel.tsx": 6,
   "apps/web/src/components/Sidebar.tsx": 10,
   // Tailwind must scan packages/bot/src/web; a second utilities sheet would override app variants.

@@ -396,6 +396,50 @@ export const saveSkill = Effect.fn("bot.skills.save")(function* (
   );
 });
 
+/**
+ * The dream's change to one of Bot's skills: written straight away and recorded with its reason,
+ * so the history shows it and an older version can be read back. Unchanged content writes nothing.
+ */
+export const writeSkillFromDream = Effect.fn("bot.skills.writeFromDream")(function* (
+  deps: SkillDeps,
+  scope: SkillScope,
+  input: {
+    readonly name: string;
+    readonly content: string;
+    readonly reason: string;
+    readonly threadId: string;
+  },
+) {
+  const invalid = checkContent(input.content);
+  if (invalid !== null) return yield* invalid;
+  const scopeKey = skillScopeKey(scope);
+  return yield* writeUnderLock(
+    deps,
+    scope,
+    Effect.gen(function* () {
+      const latest = yield* deps.store.latestSkillRevision(scopeKey, input.name);
+      const live = latest !== null && latest.content !== null;
+      const contentHash = hashSkillContent(input.content);
+      if (live && latest.contentHash === contentHash) return null;
+      if (!live) yield* assertNameFree(deps, scope, input.name);
+      yield* writeSkillFile(deps, scope, input.name, input.content);
+      return yield* deps.store.insertSkillRevision({
+        scopeKey,
+        skill: input.name,
+        revision: (latest?.revision ?? 0) + 1,
+        parentRevision: latest?.revision ?? null,
+        content: input.content,
+        contentHash,
+        trigger: "suggested",
+        reason: cleanReason(input.reason, "Tidied in the nightly dream"),
+        threadId: input.threadId,
+        botId: null,
+        suggestionId: null,
+      });
+    }),
+  );
+});
+
 export const deleteSkill = Effect.fn("bot.skills.delete")(function* (
   deps: SkillDeps,
   request: typeof SkillDeleteRequestSchema.Type,

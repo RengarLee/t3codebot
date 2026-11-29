@@ -1,6 +1,5 @@
 import { gradeExtraction, gradeResponse } from "./grade.ts";
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -9,11 +8,12 @@ import { renderSubBotInstructions } from "../src/server/template.ts";
 import * as Schema from "effect/Schema";
 import { SKILL_REVIEW_JSON_SCHEMA, SkillReviewResultSchema } from "../src/contracts.ts";
 import { buildSkillReviewPrompt } from "../src/server/skillReview.ts";
+import { runCodex } from "./codexCli.ts";
 
 const { values } = NodeUtil.parseArgs({
   options: {
     out: { type: "string" },
-    model: { type: "string", default: "gpt-5.1-codex-mini" },
+    model: { type: "string", default: "gpt-6-luna" },
     baseline: { type: "string" },
     case: { type: "string", multiple: true },
     samples: { type: "string", default: "3" },
@@ -23,8 +23,6 @@ if (!values.out) throw new Error("--out is required");
 const out = NodePath.resolve(values.out);
 NodeFS.mkdirSync(out, { recursive: true });
 const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "assistant-notes-"));
-const schemaPath = NodePath.join(workspace, "schema.json");
-NodeFS.writeFileSync(schemaPath, JSON.stringify(SKILL_REVIEW_JSON_SCHEMA));
 const cases = [
   {
     id: "read-memory",
@@ -65,7 +63,6 @@ const rows = [];
 for (const fixture of cases) {
   if (values.case?.length && !values.case.includes(fixture.id)) continue;
   for (let sample = 0; sample < count; sample++) {
-    const output = NodePath.join(workspace, "answer.json");
     const prompt =
       fixture.id === "read-memory"
         ? renderSubBotInstructions(
@@ -86,38 +83,13 @@ for (const fixture of cases) {
             earlierSuggestions: [],
             chat: [{ role: fixture.role, text: fixture.text }],
           });
-    const args = [
-      "exec",
-      "--skip-git-repo-check",
-      "--ephemeral",
-      "--sandbox",
-      "read-only",
-      "--model",
-      values.model,
-      "-c",
-      'model_reasoning_effort="low"',
-      ...(fixture.id === "read-memory" ? [] : ["--output-schema", schemaPath]),
-      "--output-last-message",
-      output,
-      "-",
-    ];
     try {
-      const cli = process.env.CODEX_EVAL_CLI;
-      if (cli)
-        NodeChildProcess.execFileSync(process.execPath, [cli, ...args], {
-          input: prompt,
-          cwd: workspace,
-          stdio: ["pipe", "ignore", "ignore"],
-          timeout: 180000,
-        });
-      else
-        NodeChildProcess.execFileSync("codex", args, {
-          input: prompt,
-          cwd: workspace,
-          stdio: ["pipe", "ignore", "ignore"],
-          timeout: 180000,
-        });
-      const raw = NodeFS.readFileSync(output, "utf8");
+      const raw = runCodex({
+        prompt,
+        model: values.model,
+        workspace,
+        ...(fixture.id === "read-memory" ? {} : { outputSchema: SKILL_REVIEW_JSON_SCHEMA }),
+      });
       if (fixture.id === "read-memory") {
         rows.push({
           id: fixture.id,
