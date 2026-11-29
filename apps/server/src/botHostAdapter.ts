@@ -8,6 +8,7 @@ import {
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
+import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -454,7 +455,7 @@ const layerBotServerHostLive = Layer.effect(
             commandId: CommandId.make(input.clientRequestId),
             threadId: ThreadId.make(input.threadId),
             runId: RunId.make(input.runId),
-            reason: "Session stopped after an hour without progress.",
+            reason: BOT_SILENCE_STOP_REASON,
           })
           .pipe(Effect.mapError((cause) => toHostError("interruptRun", cause)));
       }),

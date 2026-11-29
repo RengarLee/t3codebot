@@ -6,6 +6,7 @@ import * as Stream from "effect/Stream";
 import {
   DREAM_TITLE_PREFIX,
   BOT_WAKE_NOTIFICATION_DETAIL,
+  BOT_SILENCE_RETRY_TEXT,
   botReceiptWakeDetail,
   BotSessionReceiptSchema,
   BotSubBotSpecSchema,
@@ -430,10 +431,7 @@ const handleStoppedSession = Effect.fn("bot.eventSync.stoppedSession")(function*
     const sent = yield* deps.orchestration
       .sendMessage({
         threadId,
-        text:
-          reason === "silent"
-            ? "[Bot session] No progress for an hour. Check what is already done, continue from where you stopped, and finish with the handback."
-            : SESSION_RETRY_TEXT,
+        text: reason === "silent" ? BOT_SILENCE_RETRY_TEXT : SESSION_RETRY_TEXT,
         outputSchema: latest.outputSchema,
         clientRequestId: `bot:retry:${runId}`,
       })

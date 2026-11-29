@@ -102,6 +102,9 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   // A bot wake carries the memory counts for the final assistant message in that run.
   "apps/web/src/components/chat/MessagesTimeline.logic.ts": 28,
   "apps/web/src/components/chat/TimelineAssistantRows.tsx": 5,
+  // The raw retry prompt and interrupt reason are translated only when displayed.
+  "apps/web/src/components/chat/TimelineUserMessageRow.tsx": 7,
+  "apps/web/src/components/chat/V2LifecycleRow.tsx": 6,
   "apps/web/src/components/chat/ThreadDetailsPanel.tsx": 6,
   "apps/web/src/components/Sidebar.tsx": 10,
   // Tailwind must scan packages/bot/src/web; a second utilities sheet would override app variants.

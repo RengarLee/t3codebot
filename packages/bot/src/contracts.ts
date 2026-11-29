@@ -61,6 +61,9 @@ export const MAIN_BOT_ID = "main";
 
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
+export const BOT_SILENCE_STOP_REASON = "Session stopped after an hour without progress.";
+export const BOT_SILENCE_RETRY_TEXT =
+  "[Bot session] No progress for an hour. Check what is already done, continue from where you stopped, and finish with the handback.";
 
 export interface BotMemoryTally {
   readonly used: number;

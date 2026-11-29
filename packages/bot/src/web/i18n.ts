@@ -2,8 +2,33 @@ import { SCHEDULE_MESSAGES } from "./i18nSchedules.ts";
 import { MEMORY_MESSAGES } from "./i18nMemory.ts";
 import { SKILL_MESSAGES } from "./i18nSkills.ts";
 import { SESSION_MESSAGES } from "./i18nSessions.ts";
+import { BOT_SILENCE_RETRY_TEXT, BOT_SILENCE_STOP_REASON } from "../contracts.ts";
 
 export const BOT_MESSAGES = {
+  "bots.session.silentRetry": {
+    en: "Please check what’s already done and pick up where you left off.",
+    zh: "请先看看已经做完了什么，再从停下的地方继续。",
+    de: "Schau bitte nach, was schon erledigt ist, und mach dort weiter.",
+    es: "Revisa lo que ya está hecho y continúa donde te quedaste.",
+    fr: "Vérifie ce qui est déjà fait et reprends là où tu en étais.",
+    ja: "終わったところを確認して、続きからお願いします。",
+    ko: "이미 끝난 일을 확인하고 멈춘 곳부터 이어서 진행해 주세요.",
+    "pt-BR": "Confira o que já foi feito e continue de onde parou.",
+    ru: "Проверь, что уже сделано, и продолжи с того места, где остановился.",
+    sv: "Kolla vad som redan är klart och fortsätt där du slutade.",
+  },
+  "bots.session.silentStop": {
+    en: "No progress for an hour",
+    zh: "一小时没有新进展",
+    de: "Seit einer Stunde kein Fortschritt",
+    es: "Una hora sin avances",
+    fr: "Aucune avancée depuis une heure",
+    ja: "1 時間進展がありません",
+    ko: "한 시간 동안 진행 상황이 없었어요",
+    "pt-BR": "Uma hora sem avanços",
+    ru: "Час без продвижения",
+    sv: "Inga framsteg på en timme",
+  },
   "bots.report.memoryTally": {
     en: "Memories used: {used} · Saved: {kept}",
     zh: "这件事用到 {used} 条记忆 · 记下 {kept} 条",
@@ -580,6 +605,18 @@ export function translateBotMessage(
 }
 
 export type BotTranslator = (key: BotMessageKey, params?: BotMessageParams) => string;
+
+export function botSessionMessageText(locale: string, messageId: string, text: string) {
+  return messageId.startsWith("bot:msg:") && text === BOT_SILENCE_RETRY_TEXT
+    ? translateBotMessage(locale, "bots.session.silentRetry")
+    : text;
+}
+
+export function botInterruptDetail(locale: string, detail: string | undefined) {
+  return detail === BOT_SILENCE_STOP_REASON
+    ? translateBotMessage(locale, "bots.session.silentStop")
+    : detail;
+}
 
 export function createBotTranslator(locale: string | undefined): BotTranslator {
   return (key, params) => translateBotMessage(locale, key, params);
