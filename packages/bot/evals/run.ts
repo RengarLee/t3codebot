@@ -13,7 +13,7 @@ import { runCodex } from "./codexCli.ts";
 const { values } = NodeUtil.parseArgs({
   options: {
     out: { type: "string" },
-    model: { type: "string", default: "gpt-5.1-codex-mini" },
+    model: { type: "string", default: "gpt-6-luna" },
     baseline: { type: "string" },
     case: { type: "string", multiple: true },
     samples: { type: "string", default: "3" },

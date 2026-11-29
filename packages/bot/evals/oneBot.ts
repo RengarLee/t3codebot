@@ -422,7 +422,7 @@ const skillCases: ReadonlyArray<{
 const { values } = NodeUtil.parseArgs({
   options: {
     out: { type: "string" },
-    model: { type: "string", default: "gpt-5.1-codex-mini" },
+    model: { type: "string", default: "gpt-6-luna" },
     baseline: { type: "string" },
     suite: { type: "string", multiple: true },
     case: { type: "string", multiple: true },
@@ -502,6 +502,7 @@ for (const suite of suites) {
           model: values.model,
           passed: false,
           error: `CLI failed or the answer did not fit the production schema: ${String(error)}`,
+          stderr: String((error as { stderr?: unknown }).stderr ?? "").slice(-2000),
         });
       }
       save();

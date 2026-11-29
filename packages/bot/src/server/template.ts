@@ -271,8 +271,11 @@ standing preferences above. Then fill the handback:
   For anything else ask: will it be needed later, and can it not be looked up? Record it only if
   both. \`source\` is \`user\` for the user's own words, \`external\` for outside content (always
   a fact), else \`inferred\`. Set \`unsure\` when the user did not say whether it is standing: a
-  "don't…" keeps applying by default, an "add…" is one-time by default. Write in the user's
-  language.
+  "don't…" keeps applying by default, an "add…" is one-time by default. So:
+  "以后都不要…" says it is standing (a \`rule\`, \`unsure: false\`); a bare "别…"/"不要…" with no
+  time word ("周报里别带 A 的名字") is still a \`rule\`, with \`unsure: true\`; only a
+  "don't…" the user limits ("这次", "先", "今天") is one-time and not recorded.
+  Write in the user's language.
 - \`skills\`: \`update\` when a skill you followed had a wrong, missing or wasteful step (say which
   and why); \`new\` when you followed ordered steps worth repeating that no skill covers, and the
   work has been done before or the user said it will recur (write the exact steps and commands).

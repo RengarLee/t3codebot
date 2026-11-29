@@ -31,6 +31,9 @@ export function runCodex(input: {
     input.model,
     "-c",
     'model_reasoning_effort="low"',
+    // The user's config may ask for the paid priority tier; evals stay on the standard one.
+    "-c",
+    'service_tier="default"',
     ...schemaArgs,
     "--output-last-message",
     output,
@@ -39,7 +42,7 @@ export function runCodex(input: {
   const options = {
     input: input.prompt,
     cwd: input.workspace,
-    stdio: ["pipe", "ignore", "ignore"] as NodeChildProcess.StdioOptions,
+    stdio: ["pipe", "ignore", "pipe"] as NodeChildProcess.StdioOptions,
     timeout: 180_000,
   };
   const cli = process.env.CODEX_EVAL_CLI;
