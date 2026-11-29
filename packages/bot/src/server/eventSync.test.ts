@@ -748,6 +748,16 @@ describe("bot session receipts", () => {
           ],
         ]);
 
+        resultsByThread.set("policy-stop", {
+          threadId: "policy-stop",
+          runId: "r-stop",
+          isLatestRun: true,
+          status: "failed",
+          createdBy: "agent",
+          assistantText: null,
+          output: null,
+          blockedByBan: true,
+        });
         const eventsOrder: Array<string> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const orchestration: BotHostOrchestrationShape = {
@@ -784,6 +794,7 @@ describe("bot session receipts", () => {
                 status: "completed",
               },
               { type: "run_status", threadId: "crashed", runId: "r-crashed", status: "failed" },
+              { type: "run_status", threadId: "policy-stop", runId: "r-stop", status: "failed" },
               output("english-practice", "r-user-turn", {
                 status: "done",
                 outcome: "Direct answer",

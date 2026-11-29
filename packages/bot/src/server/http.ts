@@ -31,6 +31,8 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
+import { banActivation } from "./banActivation.ts";
+import { checkBotPermission } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { makeDream } from "./dream.ts";
@@ -113,6 +115,11 @@ export const botHttpRoutesLayer = Layer.unwrap(
       host.orchestration === undefined
         ? null
         : { stateDir, store, orchestration: host.orchestration };
+    if (homeDeps !== null) {
+      yield* host.registerToolGuard((input) =>
+        checkBotPermission({ store, postNotice: host.postNotice }, input).pipe(Effect.orDie),
+      );
+    }
     // Two clients opening Home at once must not launch two Home threads.
     const homeLock = yield* Semaphore.make(1);
 
@@ -183,7 +190,11 @@ export const botHttpRoutesLayer = Layer.unwrap(
 
     if (homeDeps !== null) {
       // The nightly tidy-up of memory; its timer lives as long as this layer.
-      const dream = yield* makeDream(homeDeps, { refreshInstructions: ensureMainBot });
+      const dream = yield* makeDream(homeDeps, {
+        refreshInstructions: ensureMainBot,
+        postNotice: host.postNotice,
+        ...banActivation({ store, postNotice: host.postNotice }, host.unguardedProjects),
+      });
       yield* startBotEventSyncWorker(homeDeps, skillReview, dream);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock

@@ -215,7 +215,15 @@ describe("bot server module", () => {
           : Effect.void;
       };
       const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize })),
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize,
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+            unguardedProjects: () => Effect.succeed(new Set<string>()),
+          }),
+        ),
         Layer.provide(nodeLayer),
       );
       const send = (path: string, init: { method?: string; token?: string; body?: unknown }) =>

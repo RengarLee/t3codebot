@@ -104,6 +104,8 @@ export interface BotMemoryStoreShape {
     input: Omit<BotBanRecord, "id" | "createdAt">,
   ) => Effect.Effect<BotBanRecord, BotStoreError>;
   readonly listBans: () => Effect.Effect<ReadonlyArray<BotBanRecord>, BotStoreError>;
+  /** Lifts a ban; false when the id is unknown. */
+  readonly removeBan: (id: string) => Effect.Effect<boolean, BotStoreError>;
   /** A small value kept across restarts (the dream's bookkeeping); null when unset. */
   readonly getSetting: (key: string) => Effect.Effect<string | null, BotStoreError>;
   /** Null removes the key. */
@@ -475,5 +477,8 @@ export function makeBotMemoryStore(
             )
             .all() as unknown as ReadonlyArray<BotBanRecord>,
       ),
+
+    removeBan: (id) =>
+      tryOp("removeBan", () => db.prepare("DELETE FROM bot_bans WHERE id = ?").run(id).changes > 0),
   };
 }

@@ -35,6 +35,11 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import {
+  BotToolGuardRegistry,
+  makeBotToolGuardRegistry,
+  type BotToolGuardInput,
+} from "@t3tools/bot/server/banGuard";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -2377,6 +2382,25 @@ it("finds abandoned turns in a long history reading each record a bounded number
   const records = runs.length + attempts.length + providerTurns.length;
   expect(reads).toBeLessThanOrEqual(4 * records);
 });
+
+effectIt.effect.each([null, "Banned."])(
+  "asks the bot ban guard before a Codex turn: %s",
+  (denial) =>
+    Effect.gen(function* () {
+      const guards = makeBotToolGuardRegistry("strict");
+      const asked: Array<BotToolGuardInput> = [];
+      yield* guards.register((input) => Effect.sync(() => (asked.push(input), denial)));
+      const harness = makeLocalCommandHarness({
+        text: "Open it",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+      yield* harness.start.pipe(Effect.provideService(BotToolGuardRegistry, guards));
+      expect(asked).toEqual([expect.objectContaining({ provider: "codex" })]);
+      expect(asked[0]).not.toHaveProperty("toolName");
+      expect(harness.startRootRun).toHaveBeenCalledTimes(denial === null ? 1 : 0);
+      expect((yield* guards.inFlightRuns).length).toBe(denial === null ? 1 : 0);
+    }),
+);
 
 effectIt.effect("sends new steering text when restarting a manual continuation", () =>
   Effect.gen(function* () {

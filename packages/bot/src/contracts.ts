@@ -586,11 +586,10 @@ export const BotDreamResultSchema = Schema.Struct({
     }),
   ),
   bans: Schema.Array(
-    Schema.Struct({
-      action: Schema.Literals(["open_url", "delete", "send", "pay"]),
-      target: Schema.String,
-      rule: Schema.String,
-    }),
+    Schema.Struct({ target: Schema.String, threadId: Schema.String, messageId: Schema.String }),
+  ),
+  lifts: Schema.Array(
+    Schema.Struct({ id: Schema.String, threadId: Schema.String, messageId: Schema.String }),
   ),
   questions: Schema.Array(Schema.String),
   receipt: Schema.String,
@@ -662,12 +661,20 @@ export const BOT_DREAM_JSON_SCHEMA = strictObject({
   },
   bans: {
     type: "array",
-    description:
-      "Only for the user's own 'never' about opening a site, deleting, sending or paying.",
+    description: "Only for the user's own 'never open <site>' in user_words.",
     items: strictObject({
-      action: { type: "string", enum: ["open_url", "delete", "send", "pay"] },
-      target: { type: "string" },
-      rule: { type: "string", description: "The user's words." },
+      target: { type: "string", description: "The site's address, such as example.com." },
+      threadId: { type: "string", description: "The user_words entry that says it." },
+      messageId: { type: "string", description: "That entry's messageId." },
+    }),
+  },
+  lifts: {
+    type: "array",
+    description: "Current bans the user's own words in user_words now allow again.",
+    items: strictObject({
+      id: { type: "string", description: "The ban's id." },
+      threadId: { type: "string", description: "The user_words entry that says it." },
+      messageId: { type: "string", description: "That entry's messageId." },
     }),
   },
   questions: {

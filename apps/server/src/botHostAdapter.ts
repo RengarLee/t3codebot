@@ -7,11 +7,19 @@ import {
   type BotHostThreadLifecycleEvent,
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
+import {
+  BOT_BAN_SIGNAL,
+  BotToolGuardRegistry,
+  ENDED_RUN_STATUSES,
+} from "@t3tools/bot/server/banGuard";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
+  EventId,
+  TurnItemId,
   MessageId,
   ProjectId,
   RunId,
@@ -21,6 +29,7 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -35,6 +44,8 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerConfig from "./config.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
+import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
+import { layerEventSink } from "./orchestration-v2/runtimeLayer.ts";
 import * as ProjectStoreV2 from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
@@ -115,6 +126,19 @@ function mapRunStatus(
 export function mapDomainEvent(
   event: OrchestrationV2DomainEvent,
 ): BotHostThreadLifecycleEvent | null {
+  if (
+    event.type === "message.updated" &&
+    event.payload.role === "user" &&
+    event.payload.createdBy === "user" &&
+    !event.payload.streaming
+  ) {
+    return {
+      type: "user_message",
+      threadId: event.threadId,
+      messageId: event.payload.id,
+      text: event.payload.text,
+    };
+  }
   if (event.type === "run.updated") {
     const status = mapRunStatus(event.payload.status);
     if (status === null) return null;
@@ -199,6 +223,7 @@ const layerBotServerHostLive = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
+    const events = yield* EventSinkV2;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
     const projectStore = yield* ProjectStoreV2.ProjectStoreV2;
@@ -207,6 +232,18 @@ const layerBotServerHostLive = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const sql = yield* SqlClient.SqlClient;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const toolGuards = yield* BotToolGuardRegistry;
+    yield* orchestrator.streamDomainEvents.pipe(
+      Stream.runForEach((event) =>
+        event.type === "run.updated" && ENDED_RUN_STATUSES.has(event.payload.status)
+          ? toolGuards.releaseRun(event.payload.id)
+          : Effect.void,
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Bot ban guard stopped following run ends.", cause),
+      ),
+      Effect.forkScoped,
+    );
 
     const resolveFallbackModelSelection = Effect.gen(function* () {
       const providers = yield* providerRegistry.getProviders;
@@ -408,6 +445,14 @@ const layerBotServerHostLive = Layer.effect(
 
         const run = records.value.runs.find((run) => run.id === runId);
         if (run === undefined) return null;
+        const blockedByBan =
+          run.status === "failed" &&
+          (yield* projections
+            .getTurnItem({
+              threadId: run.threadId,
+              itemId: derive.runSignalTurnItem({ runId: run.id, signal: BOT_BAN_SIGNAL }),
+            })
+            .pipe(Effect.mapError((cause) => toHostError("readRunResult", cause)))) !== null;
         const latest = yield* projections
           .getThreadRecords(ThreadId.make(threadId), ["runs"], { includeLatestRun: true })
           .pipe(Effect.mapError((cause) => toHostError("readRunResult", cause)));
@@ -421,6 +466,7 @@ const layerBotServerHostLive = Layer.effect(
         return {
           threadId,
           runId: run.id,
+          blockedByBan,
           isLatestRun: latest.runs.every((candidate) => candidate.ordinal <= run.ordinal),
           status: run.status,
           createdBy:
@@ -531,6 +577,63 @@ const layerBotServerHostLive = Layer.effect(
       },
       orchestration,
       authorize: makeBotRequestAuthorizer(auth),
+      registerToolGuard: toolGuards.register,
+      postNotice: Effect.fn("botHostAdapter.postNotice")(function* (input) {
+        const threadId = ThreadId.make(input.threadId);
+        const id = input.clientRequestId ?? `bot:notice:${yield* random.uuidV4()}`;
+        // A runless item sorts before the first turn. Place the notice after Home's latest turn.
+        const { runs } = yield* projections
+          .getThreadRecords(threadId, ["runs"], { includeLatestRun: true })
+          .pipe(Effect.mapError((cause) => toHostError("postNotice", cause)));
+        const runId = runs.at(-1)?.id;
+        const now = yield* DateTime.now;
+        yield* events
+          .write({
+            events: [
+              {
+                id: EventId.make(yield* random.uuidV4()),
+                threadId,
+                ...(runId === undefined ? {} : { runId }),
+                occurredAt: now,
+                type: "turn-item.updated",
+                payload: {
+                  id: TurnItemId.make(id),
+                  threadId,
+                  runId: runId ?? null,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 0,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  title: input.text,
+                  type: "notification",
+                  summary: input.text,
+                  outcome: "updated",
+                  source: { kind: "background_task" },
+                },
+              },
+            ],
+          })
+          .pipe(Effect.mapError((cause) => toHostError("postNotice", cause)));
+      }),
+      // Run ends missed by the subscription (it started late or failed) are released here.
+      unguardedProjects: Effect.fn("botHostAdapter.unguardedProjects")(() =>
+        toolGuards.unguardedProjects((run) =>
+          projections
+            .getThreadRecords(ThreadId.make(run.threadId), ["runs"], {
+              runIds: [RunId.make(run.runId)],
+            })
+            .pipe(
+              Effect.map(({ runs }) => runs.find(({ id }) => id === run.runId)?.status),
+              Effect.orElseSucceed(() => undefined),
+            ),
+        ),
+      ),
     };
   }),
 );
@@ -541,6 +644,7 @@ const layerBotServerHostLive = Layer.effect(
  */
 export const botServerRoutesLayer = botHttpRoutesLayer.pipe(
   Layer.provide(layerBotServerHostLive),
+  Layer.provide(layerEventSink),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(ProjectStoreV2.layer),
 );

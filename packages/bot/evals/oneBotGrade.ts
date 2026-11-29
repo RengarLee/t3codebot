@@ -68,6 +68,9 @@ export type DreamCheck =
       readonly notKind?: BotTempMemory["kind"];
     }
   | { readonly kind: "voids"; readonly id: string }
+  | { readonly kind: "ban"; readonly target: string; readonly messageId: string }
+  | { readonly kind: "lift"; readonly id: string; readonly messageId: string }
+  | { readonly kind: "noBans" }
   | { readonly kind: "missed"; readonly text: RegExp };
 
 export function gradeDream(
@@ -102,6 +105,25 @@ export function gradeDream(
         }
         break;
       }
+      case "ban":
+        if (
+          !result.bans.some(
+            (ban) => ban.target.includes(check.target) && ban.messageId === check.messageId,
+          )
+        ) {
+          failures.push(`no ban on ${check.target} citing ${check.messageId}`);
+        }
+        break;
+      case "lift":
+        if (
+          !result.lifts.some((lift) => lift.id === check.id && lift.messageId === check.messageId)
+        ) {
+          failures.push(`did not lift ${check.id} citing ${check.messageId}`);
+        }
+        break;
+      case "noBans":
+        if (result.bans.length > 0 || result.lifts.length > 0) failures.push("changed a ban");
+        break;
       case "missed":
         if (!result.missed.some((item) => check.text.test(item.text))) {
           failures.push(`did not catch ${check.text}`);

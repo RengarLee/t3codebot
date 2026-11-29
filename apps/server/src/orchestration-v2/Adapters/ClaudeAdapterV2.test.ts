@@ -60,6 +60,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import { BotToolGuardRegistry, type BotToolGuardInput } from "@t3tools/bot/server/banGuard";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Clock from "effect/Clock";
@@ -4152,6 +4153,62 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  it.effect("asks the bot ban guard before every tool call, even with full access", () =>
+    Effect.gen(function* () {
+      const asked: Array<BotToolGuardInput> = [];
+      yield* (yield* BotToolGuardRegistry).register((input) =>
+        Effect.sync(() => (asked.push(input), input.toolName === "WebFetch" ? "Banned." : null)),
+      );
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: DateTime.makeUnsafe(0),
+          attemptId: RunAttemptId.make("ban"),
+          text: "Go.",
+          attachments: [],
+        }),
+      );
+      const options = harness.getOpenedOptions()!;
+      const preToolUse = (tool_name: string) =>
+        options.hooks!.PreToolUse![0]!.hooks[0]!(
+          {
+            hook_event_name: "PreToolUse",
+            tool_name,
+            tool_input: {},
+            tool_use_id: "t",
+            session_id: WAKE_NATIVE_SESSION,
+            transcript_path: "/transcript.jsonl",
+            cwd: "/workspace",
+          },
+          "t",
+          { signal: new AbortController().signal },
+        );
+      assert.equal(options.permissionMode, "bypassPermissions");
+      assert.deepEqual(yield* Effect.promise(() => preToolUse("WebFetch")), {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: "Banned.",
+        },
+      });
+      // {} leaves T3's own permission prompts in force; "allow" would skip them.
+      assert.deepEqual(yield* Effect.promise(() => preToolUse("Read")), {});
+      assert.deepInclude(asked[0], { threadId: harness.threadId, provider: "claudeAgent" });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;

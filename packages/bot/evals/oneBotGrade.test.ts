@@ -49,6 +49,7 @@ const dream = (overrides: Partial<BotDreamResult>): BotDreamResult => ({
   missed: [],
   domains: [],
   bans: [],
+  lifts: [],
   questions: [],
   receipt: "",
   ...overrides,
@@ -83,6 +84,19 @@ it("grades the dream's decisions, voids and catches", () => {
       { kind: "missed", text: /周五/ },
     ]),
   ).toEqual([]);
+});
+
+it("grades the dream's bans and lifts by the message they cite", () => {
+  const banned = dream({ bans: [{ target: "example.com", threadId: "home", messageId: "u1" }] });
+  expect(gradeDream(banned, [{ kind: "ban", target: "example.com", messageId: "u1" }])).toEqual([]);
+  expect(
+    gradeDream(banned, [{ kind: "ban", target: "example.com", messageId: "u2" }]),
+  ).toHaveLength(1);
+  expect(gradeDream(banned, [{ kind: "noBans" }])).toHaveLength(1);
+  expect(gradeDream(dream({}), [{ kind: "noBans" }])).toEqual([]);
+  const lifted = dream({ lifts: [{ id: "b1", threadId: "home", messageId: "u3" }] });
+  expect(gradeDream(lifted, [{ kind: "lift", id: "b1", messageId: "u3" }])).toEqual([]);
+  expect(gradeDream(dream({}), [{ kind: "lift", id: "b1", messageId: "u3" }])).toHaveLength(1);
 });
 
 it("grades skill files for their shape and their content", () => {
