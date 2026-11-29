@@ -553,6 +553,9 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 
+/** A session Home starts only to write the user's "remember this" down; it never wakes Home. */
+export const REMEMBER_TITLE_PREFIX = "Remember: ";
+
 export const BOT_MEMORY_OP_TEXT_MAX_LENGTH = 400;
 
 /**

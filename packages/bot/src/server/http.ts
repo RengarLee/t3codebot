@@ -38,6 +38,7 @@ import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
 import { updateBotProfile } from "./profile.ts";
+import { prepareMainBotMemory } from "./memoryImport.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import { makeSkillReview } from "./skillReview.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
@@ -131,6 +132,15 @@ export const botHttpRoutesLayer = Layer.unwrap(
     for (const bot of (yield* listStateDirBots(stateDir)).bots) {
       yield* migrateLegacyMemory(bot.path, bot.id, store);
     }
+    const { orchestration } = host;
+    yield* prepareMainBotMemory(store, paths.directory, (threadId) =>
+      orchestration === undefined
+        ? Effect.succeed(null)
+        : orchestration.getThread(threadId).pipe(
+            Effect.map((thread) => thread?.title ?? null),
+            Effect.orElseSucceed(() => null),
+          ),
+    ).pipe(Effect.catchCause((cause) => Effect.logWarning("bot memory startup failed", { cause })));
     yield* ensureMainBot;
 
     const botFiles = yield* makeBotFileService(

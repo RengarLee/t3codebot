@@ -8,6 +8,7 @@ import {
   BotSubBotSpecSchema,
   BotWorkingFoldersUpdateSchema,
   MAIN_BOT_ID,
+  REMEMBER_TITLE_PREFIX,
   SKILL_REVIEW_TITLE_PREFIX,
   type BotSessionReceipt,
 } from "../contracts.ts";
@@ -183,6 +184,11 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
             Effect.logWarning("bot handback memory skipped", { threadId: event.threadId, cause }),
           ),
         );
+      }
+      // Home already told the user it will remember; the write itself is not news.
+      if (session.thread.title.startsWith(REMEMBER_TITLE_PREFIX)) {
+        yield* trySettleThread(deps, event.threadId, event.runId);
+        return true;
       }
       if (receipt.value.status === "waiting_user") return true;
       yield* deps.orchestration.sendMessage({

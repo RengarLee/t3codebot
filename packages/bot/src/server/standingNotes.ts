@@ -27,6 +27,8 @@ export const readStandingNotes = Effect.fn("bot.memory.readStandingNotes")(funct
       ),
     );
   return {
+    /** The main bot's top layer, rendered from its memory store; "" for sub-bots. */
+    top: yield* read(path.join(folder, "TOP.md")),
     instructions: yield* read(path.join(folder, "INSTRUCTIONS.md")),
     memory: boundedMemory(yield* read(path.join(folder, "MEMORY.md"))),
     user: boundedMemory(

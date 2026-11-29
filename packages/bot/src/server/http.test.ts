@@ -179,7 +179,8 @@ describe("bot server module", () => {
       expect(yield* fs.readFileString(path.join(main.path, "workspace", "CLAUDE.md"))).toBe(
         "@AGENTS.md\n",
       );
-      expect(initialInstructions).toContain("No sub-bots yet.");
+      expect(initialInstructions).toContain("## Existing sub-bots");
+      expect(initialInstructions).not.toContain("Create sub-bot");
 
       // Bot routes only to active sub-bots that already have their own project.
       const again = yield* ensureMainBotInStateDir(
