@@ -1,1 +1,1 @@
-{ "extends": "../tsconfig.json", "include": ["./run.ts"] }
+{ "extends": "../tsconfig.json", "include": ["./run.ts", "./oneBot.ts"] }

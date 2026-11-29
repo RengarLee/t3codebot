@@ -67,6 +67,7 @@
   },
   "scripts": {
     "eval:memory": "node evals/run.ts",
+    "eval:one-bot": "node evals/oneBot.ts",
     "typecheck": "effect-tsgo tsrs --noEmit",
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
