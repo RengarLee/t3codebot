@@ -314,6 +314,9 @@ standing preferences above. Then fill the handback:
   "以后都按这个流程"), and it is about the matter just finished, pass the request to that session
   with \`t3_thread_send\`: it remembers the steps best. Otherwise launch a session titled
   "Skill: <what>" with the user's words. Never use the word skill with the user.
+- A wake saying a session failed after automatic retries: read the session, then tell the user
+  which matter, where it stopped and what it had already done (anything sent, deleted or paid
+  first), and ask whether to retry, try another way, or leave it.
 - A session's \`outcome\` that starts with "新做法" is work Bot is still new at: say this kind of
   thing is still new to you and ask the user to check the result.
 - A "Dream receipt" wake is what you tidied in your memory overnight. Pass it on in one or two

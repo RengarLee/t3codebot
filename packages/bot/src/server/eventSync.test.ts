@@ -805,7 +805,8 @@ describe("bot session receipts", () => {
           "send:bot:receipt:r-report",
           "settle:report",
           "send:bot:receipt:r-forgot",
-          "send:bot:receipt:r-crashed",
+          // The first failure quietly asks the session itself to continue.
+          "send:bot:retry:r-crashed",
         ]);
 
         expect(sent).toHaveLength(3);
@@ -819,9 +820,25 @@ describe("bot session receipts", () => {
         expect(sent[1]?.text).toBe(
           "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
         );
-        // Failed bot run wakes Home with failed outcome.
         expect(sent[2]).toMatchObject({
-          text: "Session finished (blocked): [crashed](t3-thread://v1/crashed)\nSession failed: Rate limit exceeded.",
+          threadId: "crashed",
+          text: expect.stringContaining("continue from where you stopped"),
+        });
+
+        // After two quiet retries, the next failure wakes Home with what happened.
+        for (const runId of ["r-crashed-2", "r-crashed-3"]) {
+          yield* applyThreadLifecycleEvent(
+            { stateDir, store, orchestration },
+            { type: "run_status", threadId: "crashed", runId, status: "failed" },
+          );
+        }
+        expect(sent.map((message) => message.clientRequestId).slice(3)).toEqual([
+          "bot:retry:r-crashed-2",
+          "bot:receipt:r-crashed-3",
+        ]);
+        expect(sent[4]).toMatchObject({
+          threadId: "home",
+          text: "Session finished (blocked): [crashed](t3-thread://v1/crashed)\nSession failed: Rate limit exceeded. It already failed after 2 automatic retries.",
           notification: { outcome: "failed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
         });
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

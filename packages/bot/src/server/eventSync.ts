@@ -26,6 +26,12 @@ const decodeSubBotSpec = Schema.decodeUnknownOption(BotSubBotSpecSchema);
 const decodeWorkingFoldersUpdate = Schema.decodeUnknownOption(BotWorkingFoldersUpdateSchema);
 
 const MAX_HOME_RECEIPT_OUTCOME_CHARS = 240;
+
+/** A failed session is asked to continue this many times before Home hears about it. */
+export const MAX_SESSION_RETRIES = 2;
+const SESSION_RETRY_KEY_PREFIX = "session_retry:";
+const SESSION_RETRY_TEXT =
+  "[Bot session] The last run stopped with an error. Check what you already did, continue from where you stopped, and finish with the handback.";
 const MAX_HOME_RECEIPT_ARTIFACTS = 3;
 
 function formatSessionLink(threadId: string, title: string): string {
@@ -183,6 +189,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
+      yield* deps.store.memory.setSetting(`${SESSION_RETRY_KEY_PREFIX}${event.threadId}`, null);
       if (session.ownerId === MAIN_BOT_ID) {
         yield* ingestHandback(deps, event.threadId, receipt.value).pipe(
           Effect.andThen(refreshDaytimeFiles(deps)),
@@ -359,13 +366,30 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return true;
   }
 
+  // A failure is often a passing glitch: let the session pick up where it stopped, quietly, before
+  // bothering the user (第 42 条). A stop the user asked for (interrupted) is never retried.
+  const retryKey = `${SESSION_RETRY_KEY_PREFIX}${event.threadId}`;
+  const retries = Number((yield* deps.store.memory.getSetting(retryKey)) ?? "0");
+  if (event.status === "failed" && latest.scheduledTaskId === undefined) {
+    if (retries < MAX_SESSION_RETRIES) {
+      yield* deps.store.memory.setSetting(retryKey, String(retries + 1));
+      yield* deps.orchestration.sendMessage({
+        threadId: event.threadId,
+        text: SESSION_RETRY_TEXT,
+        clientRequestId: `bot:retry:${event.runId}`,
+      });
+      return true;
+    }
+  }
+
+  const retried = retries > 0 ? ` It already failed after ${retries} automatic retries.` : "";
   yield* deps.orchestration.sendMessage({
     threadId: session.homeThreadId,
     text: formatReceiptForHome(event.threadId, session.thread.title, {
       status: "blocked",
       outcome: assistantDetail
-        ? `Session ${event.status}: ${assistantDetail}`
-        : `Session ended (${event.status}).`,
+        ? `Session ${event.status}: ${assistantDetail}${retried}`
+        : `Session ended (${event.status}).${retried}`,
       artifacts: [],
     }),
     notification: {
