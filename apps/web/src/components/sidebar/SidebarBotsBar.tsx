@@ -7,7 +7,7 @@ import {
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { useBotClientPreferences } from "@t3tools/bot/web/preferences";
 import { SidebarMainBotEntry } from "@t3tools/bot/web/SidebarMainBotEntry";
-import { MAIN_BOT_ID, type BotSummary } from "@t3tools/bot/contracts";
+import { MAIN_BOT_ID, isBotBackgroundThreadTitle, type BotSummary } from "@t3tools/bot/contracts";
 import { ProjectId, ThreadId, type EnvironmentId } from "@t3tools/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useSyncExternalStore } from "react";
@@ -132,6 +132,7 @@ function BotSidebarStatusPills({
     (thread) =>
       thread.archivedAt === null &&
       thread.id !== bot.homeThreadId &&
+      !isBotBackgroundThreadTitle(thread.title) &&
       thread.settledOverride !== "settled",
   );
   const { attentionCount, runningCount, doneCount } = countBotActiveSessionStatuses(

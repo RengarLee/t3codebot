@@ -28,7 +28,12 @@ import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { HttpServerRequest } from "effect/http";
-import type { BotScheduleUpdate, BotSessionsRequest } from "@t3tools/bot/contracts";
+import {
+  DREAM_TITLE_PREFIX,
+  SKILL_REVIEW_TITLE_PREFIX,
+  type BotScheduleUpdate,
+  type BotSessionsRequest,
+} from "@t3tools/bot/contracts";
 
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 
@@ -73,6 +78,8 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
           ) END) AS parent_id
       FROM orchestration_v2_projection_threads t
       WHERE t.deleted_at IS NULL
+        AND t.title NOT GLOB ${DREAM_TITLE_PREFIX + "*"}
+        AND t.title NOT GLOB ${SKILL_REVIEW_TITLE_PREFIX + "*"}
         AND t.project_id IN ${sql.in(input.projectIds)}
     ), descendants(thread_id) AS (
       SELECT thread_id FROM sessions WHERE parent_id = ${input.parentThreadId}

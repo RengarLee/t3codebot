@@ -22,6 +22,8 @@ import {
   BotSessionsResponseSchema,
   BOT_HOME_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORIES_ROUTE,
+  BotMemoriesResponseSchema,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SKILL_COMMANDS,
   BOT_SKILLS_ROUTE_PREFIX,
@@ -97,6 +99,7 @@ const decodeUpdateProfileRequest = Schema.decodeUnknownEffect(BotUpdateProfileRe
 const decodeSessionsRequest = Schema.decodeUnknownEffect(BotSessionsRequestSchema);
 const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
+const encodeMemoriesResponse = Schema.encodeEffect(BotMemoriesResponseSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -243,6 +246,20 @@ export const botHttpRoutesLayer = Layer.unwrap(
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const memoriesRoute = addAuthorizedRoute(
+      "read",
+      "GET",
+      BOT_MEMORIES_ROUTE,
+      Effect.gen(function* () {
+        const memories = yield* store.memory.readVisibleMemories();
+        return jsonOk(yield* encodeMemoriesResponse(memories));
+      }).pipe(
+        Effect.catchTags({
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
         }),
       ),
@@ -458,6 +475,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       scheduleRoute(true),
       healthRoute,
       sessionsRoute,
+      memoriesRoute,
       listBotsRoute,
       homeRoute,
       workingFoldersRoute,

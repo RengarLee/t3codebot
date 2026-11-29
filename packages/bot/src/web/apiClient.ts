@@ -12,6 +12,8 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORIES_ROUTE,
+  BotMemoriesResponseSchema,
   BOT_SESSIONS_ROUTE,
   BotSessionsResponseSchema,
   type BotSessionsRequest,
@@ -146,6 +148,16 @@ export function fetchBotList(options?: BotApiClientOptions): Promise<BotListResp
     HttpClient.get(buildBotUrl(BOT_LIST_ROUTE, options?.httpBaseUrl)).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(BotListResponseSchema)),
+      Effect.provide(botHttpLayer(options?.httpBaseUrl)),
+    ),
+  );
+}
+
+export function fetchBotMemories(options?: BotApiClientOptions) {
+  return Effect.runPromise(
+    HttpClient.get(buildBotUrl(BOT_MEMORIES_ROUTE, options?.httpBaseUrl)).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(BotMemoriesResponseSchema)),
       Effect.provide(botHttpLayer(options?.httpBaseUrl)),
     ),
   );

@@ -22,6 +22,16 @@ export const BotSessionsResponseSchema = Schema.Struct({
 });
 export type BotSessionsResponse = typeof BotSessionsResponseSchema.Type;
 
+/** `GET`: what the main bot remembers, as plain sentences; ids, kinds and domains stay internal. */
+export const BOT_MEMORIES_ROUTE = "/api/bots/memories";
+export const BotMemoriesResponseSchema = Schema.Struct({
+  /** Checked by the nightly dream. Newest first. */
+  formal: Schema.Array(Schema.String),
+  /** Written by a session, not checked yet. Newest first. */
+  temp: Schema.Array(Schema.String),
+});
+export type BotMemoriesResponse = typeof BotMemoriesResponseSchema.Type;
+
 export const BOT_API_PREFIX = "/api/bots";
 export const BOT_HEALTH_ROUTE = `${BOT_API_PREFIX}/health` as const;
 export const BOT_LIST_ROUTE = `${BOT_API_PREFIX}/list` as const;
@@ -555,6 +565,11 @@ export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 
 /** The nightly dream's background sessions; nobody's matter, so they never wake Home as one. */
 export const DREAM_TITLE_PREFIX = "Dream: ";
+
+/** The bot's own upkeep threads (dream, skill review): they sit in its project but are never shown. */
+export function isBotBackgroundThreadTitle(title: string): boolean {
+  return title.startsWith(DREAM_TITLE_PREFIX) || title.startsWith(SKILL_REVIEW_TITLE_PREFIX);
+}
 
 /** What the memory step of the dream hands back. */
 export const BotDreamResultSchema = Schema.Struct({

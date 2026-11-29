@@ -5,6 +5,7 @@ import type * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 
 import type {
+  BotMemoriesResponse,
   BotMemoryKind,
   BotMemorySource,
   BotMemoryStatus,
@@ -75,6 +76,7 @@ export interface BotMemoryStoreShape {
   readonly listMemories: (
     status: BotMemoryStatus,
   ) => Effect.Effect<ReadonlyArray<BotMemoryRecord>, BotStoreError>;
+  readonly readVisibleMemories: () => Effect.Effect<BotMemoriesResponse, BotStoreError>;
   readonly countMemories: () => Effect.Effect<number, BotStoreError>;
   /** Null when the id is unknown. */
   readonly updateMemory: (
@@ -276,6 +278,18 @@ export function makeBotMemoryStore(
             .all(status) as unknown as ReadonlyArray<RawMemoryRow>
         ).map(mapMemoryRow),
       ),
+
+    readVisibleMemories: () =>
+      tryOp("readVisibleMemories", () => {
+        const rows = db
+          .prepare(
+            "SELECT status, text FROM bot_memories WHERE status IN ('formal', 'temp') GROUP BY status, text ORDER BY MAX(updated_at) DESC, text",
+          )
+          .all() as { status: "formal" | "temp"; text: string }[];
+        const memories: { formal: string[]; temp: string[] } = { formal: [], temp: [] };
+        for (const row of rows) memories[row.status].push(row.text);
+        return memories;
+      }),
 
     countMemories: () =>
       tryOp(

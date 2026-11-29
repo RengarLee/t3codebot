@@ -1,6 +1,6 @@
 import { BotOverviewPanel, type BotOverviewDropdownRow } from "@t3tools/bot/web/BotOverviewPanel";
 import { useBotList } from "@t3tools/bot/web/botList";
-import { MAIN_BOT_ID, type BotSummary } from "@t3tools/bot/contracts";
+import { MAIN_BOT_ID, isBotBackgroundThreadTitle, type BotSummary } from "@t3tools/bot/contracts";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -217,7 +217,10 @@ function BotThreadDetails({
       : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
   );
   const sessions = useThreadShellsForProjectRefs(projectRefs).filter(
-    (thread) => thread.archivedAt === null && thread.id !== bot.homeThreadId,
+    (thread) =>
+      thread.archivedAt === null &&
+      thread.id !== bot.homeThreadId &&
+      !isBotBackgroundThreadTitle(thread.title),
   );
   const sessionsById = new Map(sessions.map((thread) => [thread.id as string, thread]));
   const isSettled = (thread: EnvironmentThreadShell) => thread.settledOverride === "settled";

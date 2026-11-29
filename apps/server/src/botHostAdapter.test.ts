@@ -29,16 +29,18 @@ describe("bot host adapter", () => {
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT, title TEXT NOT NULL)`;
         yield* sql`CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER, payload_json TEXT)`;
         yield* sql`CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)`;
         yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
-        ('a','bot-a','01',NULL,'{"createdBy":"agent"}'),
-        ('b','bot-b','02',NULL,'{"createdBy":"agent"}'),
-        ('native','bot-b','03',NULL,'{"lineage":{"parentThreadId":"b"}}'),
-        ('unrelated','other-project','04',NULL,'{"lineage":{"parentThreadId":"home"}}'),
-        ('person','bot-a','05',NULL,'{"createdBy":"user"}'),
-        ('deleted','bot-a','06','07','{"lineage":{"parentThreadId":"home"}}')`;
+        ('a','bot-a','01',NULL,'{"createdBy":"agent"}','Remember: weekly reports'),
+        ('b','bot-b','02',NULL,'{"createdBy":"agent"}','Research'),
+        ('native','bot-b','03',NULL,'{"lineage":{"parentThreadId":"b"}}','Follow up'),
+        ('unrelated','other-project','04',NULL,'{"lineage":{"parentThreadId":"home"}}','Other'),
+        ('dream','bot-a','11',NULL,'{"lineage":{"parentThreadId":"home"}}','Dream: memory'),
+        ('review','bot-a','12',NULL,'{"lineage":{"parentThreadId":"home"}}','Skill review: report'),
+        ('person','bot-a','05',NULL,'{"createdBy":"user"}','User thread'),
+        ('deleted','bot-a','06','07','{"lineage":{"parentThreadId":"home"}}','Deleted')`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES
         ('a',0,'{"userMessageId":"m1"}'),('a',1,'{"userMessageId":"m2"}'),
         ('b',0,'{"userMessageId":"m3"}'),('person',0,'{"userMessageId":"m1"}')`;
@@ -60,11 +62,11 @@ describe("bot host adapter", () => {
           ["b", "a"],
           ["native", "b"],
         ]);
-        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('missing-first','bot-a','08',NULL,'{"createdBy":"agent"}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('missing-first','bot-a','08',NULL,'{"createdBy":"agent"}','Missing')`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES ('missing-first',0,'{"userMessageId":"missing"}'),('missing-first',1,'{"userMessageId":"m1"}')`;
         expect((yield* readBotSessionRows(input)).rows.map((row) => row.thread_id)).toEqual(["a"]);
         for (let index = 0; index < 42; index++) {
-          yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${`history-${index.toString().padStart(2, "0")}`},'bot-a','10',NULL,'{"lineage":{"parentThreadId":"home"}}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${`history-${index.toString().padStart(2, "0")}`},'bot-a','10',NULL,'{"lineage":{"parentThreadId":"home"}}','History')`;
         }
         const first = yield* readBotSessionRows(input);
         expect(first.hasMore).toBe(true);
