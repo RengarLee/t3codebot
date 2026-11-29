@@ -1,13 +1,14 @@
 // @effect-diagnostics globalTimers:off - React store outside an Effect runtime; its retry timer ends with the last subscriber.
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
-import type { BotSummary } from "../contracts.ts";
+import { HttpClientError } from "effect/http";
+import { isBotBackgroundThreadTitle, type BotSummary } from "../contracts.ts";
 import { fetchBotList, subscribeBotsServerStateChanged } from "./apiClient.ts";
 
 const EMPTY_BOTS: ReadonlyArray<BotSummary> = [];
 
 interface BotListEntry {
-  bots: ReadonlyArray<BotSummary>;
+  bots: ReadonlyArray<BotSummary> | null;
   readonly listeners: Set<() => void>;
   stop: (() => void) | null;
   reload: (() => void) | null;
@@ -21,7 +22,7 @@ function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () =
   const key = httpBaseUrl ?? "";
   let entry = entries.get(key);
   if (entry === undefined) {
-    entry = { bots: EMPTY_BOTS, listeners: new Set(), stop: null, reload: null, generation: 0 };
+    entry = { bots: null, listeners: new Set(), stop: null, reload: null, generation: 0 };
     entries.set(key, entry);
   }
   const current = entry;
@@ -37,9 +38,15 @@ function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () =
           current.bots = result.bots;
           for (const notify of current.listeners) notify();
         },
-        () => {
+        (error: unknown) => {
+          if (generation !== current.generation) return;
+          if (HttpClientError.isHttpClientError(error) && error.response?.status === 404) {
+            current.bots = EMPTY_BOTS;
+            for (const notify of current.listeners) notify();
+            return;
+          }
           // A server restart or reconnect drops the request; the sidebar filter needs the list back.
-          if (generation === current.generation) retryTimer = setTimeout(load, 5_000);
+          retryTimer = setTimeout(load, 5_000);
         },
       );
     };
@@ -61,19 +68,35 @@ function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () =
   };
 }
 
-export function useBotList(httpBaseUrl: string | null | undefined): ReadonlyArray<BotSummary> {
+function useBotListSnapshot(httpBaseUrl: string | null | undefined) {
   const subscribe = useCallback(
     (listener: () => void) => subscribeBotList(httpBaseUrl, listener),
     [httpBaseUrl],
   );
-  return useSyncExternalStore(subscribe, () => entries.get(httpBaseUrl ?? "")?.bots ?? EMPTY_BOTS);
+  return useSyncExternalStore(subscribe, () => entries.get(httpBaseUrl ?? "")?.bots ?? null);
+}
+
+export function useBotList(httpBaseUrl: string | null | undefined): ReadonlyArray<BotSummary> {
+  return useBotListSnapshot(httpBaseUrl) ?? EMPTY_BOTS;
+}
+
+export function isThreadOutsideBotProjects(
+  projectIds: ReadonlySet<string> | null,
+  thread: { readonly title: string; readonly projectId: string },
+): boolean {
+  return projectIds === null
+    ? !isBotBackgroundThreadTitle(thread.title)
+    : !projectIds.has(thread.projectId);
 }
 
 /** Project ids that belong to bots; their threads are bot sessions, reached from the Bots section. */
-export function useBotProjectIds(httpBaseUrl: string | null | undefined): ReadonlySet<string> {
-  const bots = useBotList(httpBaseUrl);
+export function useBotProjectIds(httpBaseUrl: string | null | undefined) {
+  const bots = useBotListSnapshot(httpBaseUrl);
   return useMemo(
-    () => new Set(bots.flatMap((bot) => (bot.projectId === null ? [] : [bot.projectId]))),
+    () =>
+      bots === null
+        ? null
+        : new Set(bots.flatMap((bot) => (bot.projectId === null ? [] : [bot.projectId]))),
     [bots],
   );
 }

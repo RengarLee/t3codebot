@@ -1,5 +1,6 @@
 import { configureBotHttpAuthorization } from "@t3tools/bot/web/apiClient";
 import {
+  isThreadOutsideBotProjects,
   useBotList,
   useBotProjectIds,
   useReloadBotListOnNewProjects,
@@ -75,7 +76,7 @@ export function SidebarBotsBar() {
           activeProjectId={
             routeThread !== null &&
             routeThread.environmentId === environmentId &&
-            botProjectIds.has(routeThread.projectId)
+            botProjectIds?.has(routeThread.projectId)
               ? (mainBot?.projectId ?? routeThread.projectId)
               : null
           }
@@ -232,7 +233,7 @@ function BotHoverCard({
 
 /** Bot sessions are opened from the Bots section, so the thread list leaves them out. */
 export function useThreadsWithoutBotSessions<
-  T extends { readonly environmentId: string; readonly projectId: string },
+  T extends { readonly environmentId: string; readonly projectId: string; readonly title: string },
 >(threads: readonly T[]): readonly T[] {
   const environmentId = usePrimaryEnvironmentId();
   const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
@@ -241,8 +242,9 @@ export function useThreadsWithoutBotSessions<
     httpBaseUrl,
     threads.map((thread) => thread.projectId),
   );
-  if (botProjectIds.size === 0) return threads;
+  if (botProjectIds?.size === 0) return threads;
   return threads.filter(
-    (thread) => thread.environmentId !== environmentId || !botProjectIds.has(thread.projectId),
+    (thread) =>
+      thread.environmentId !== environmentId || isThreadOutsideBotProjects(botProjectIds, thread),
   );
 }
