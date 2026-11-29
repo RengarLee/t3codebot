@@ -1,5 +1,4 @@
 import * as Effect from "effect/Effect";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -13,13 +12,11 @@ import {
   type BotSessionReceipt,
 } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
+import { ingestHandback, refreshDaytimeFiles } from "./handback.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
-import { writeFileIfChanged } from "./registry.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
 import type { SkillReviewService } from "./skillReview.ts";
-import { resolveBotStoragePaths } from "./storage.ts";
 import { createSubBot } from "./subBots.ts";
-import { renderSessionLog } from "./template.ts";
 import { applyBotWorkingFoldersUpdate } from "./workingFolders.ts";
 
 const decodeReceipt = Schema.decodeUnknownOption(BotSessionReceiptSchema);
@@ -66,24 +63,6 @@ function formatReceiptForHome(threadId: string, title: string, receipt: BotSessi
   }
   return lines.join("\n");
 }
-
-const SESSION_LOG_LIMIT = 30;
-
-/** Rewrites the main bot's `SESSIONS.md` from its receipts, with titles read live from T3. */
-const writeSessionLog = Effect.fn("bot.eventSync.writeSessionLog")(function* (deps: BotHomeDeps) {
-  const path = yield* Path.Path;
-  const receipts = (yield* deps.store.listSessionReceipts(MAIN_BOT_ID)).slice(0, SESSION_LOG_LIMIT);
-  const entries = yield* Effect.forEach(receipts, (receipt) =>
-    deps.orchestration
-      .getThread(receipt.threadId)
-      .pipe(Effect.map((thread) => ({ ...receipt, title: thread?.title ?? "(deleted)" }))),
-  );
-  const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
-  yield* writeFileIfChanged(
-    path.join(directory, MAIN_BOT_ID, "workspace", "SESSIONS.md"),
-    renderSessionLog(entries),
-  );
-});
 
 /** The bot whose project holds the thread, Home included; null for any other thread. */
 const resolveThreadOwner = Effect.fn("bot.eventSync.resolveThreadOwner")(function* (
@@ -197,7 +176,14 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
-      if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
+      if (session.ownerId === MAIN_BOT_ID) {
+        yield* ingestHandback(deps, event.threadId, receipt.value).pipe(
+          Effect.andThen(refreshDaytimeFiles(deps)),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("bot handback memory skipped", { threadId: event.threadId, cause }),
+          ),
+        );
+      }
       if (receipt.value.status === "waiting_user") return true;
       yield* deps.orchestration.sendMessage({
         threadId: session.homeThreadId,

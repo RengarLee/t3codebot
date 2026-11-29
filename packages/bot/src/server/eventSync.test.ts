@@ -310,11 +310,11 @@ describe("bot session receipts", () => {
         expect((yield* store.listSessionReceipts(researcher.id)).map((r) => r.threadId)).toEqual([
           "survey",
         ]);
-        // Only Bot's own one-off sessions count toward spotting recurring work.
+        // Only Bot's own sessions go into the work log the dream and later sessions read.
         const log = yield* fs.readFileString(
-          path.join(stateDir, "bots", "main", "workspace", "SESSIONS.md"),
+          path.join(stateDir, "bots", "main", "workspace", "WORKLOG.md"),
         );
-        expect(log).toContain("| Title of fix | done | Fixed the parser. |");
+        expect(log).toContain("| Title of fix `fix` |  | Fixed the parser. |  |");
         expect(log).not.toContain("survey");
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );

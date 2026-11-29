@@ -1,9 +1,9 @@
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import type { BotSessionReceiptRecord, BotStoreShape } from "./db.ts";
 import type { BotDomainRecord, BotMemoryRecord } from "./memoryStore.ts";
-import { writeFileIfChanged } from "./registry.ts";
 
 /** Each block a session reads at the start stays under this many lines (第 20、33 条). */
 export const LAYER_MAX_LINES = 50;
@@ -194,6 +194,19 @@ export function renderWorkLog(
         ].join("\n");
   return `# 办事记录\n\n每个办完的会话一行，最新的在上面。开工前可以在这里找做过的类似的事来参考。不要改这个文件。\n\n${rows}\n`;
 }
+
+/** Writes only when the content changed, so an unchanged file keeps its cache-friendly bytes. */
+const writeFileIfChanged = Effect.fn("bot.memoryFiles.write")(function* (
+  filePath: string,
+  content: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const current = yield* fs.readFileString(filePath).pipe(Effect.option);
+  if (current._tag === "Some" && current.value === content) return;
+  yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
+  yield* fs.writeFileString(filePath, content);
+});
 
 export interface MemoryFilesDeps {
   readonly store: BotStoreShape;

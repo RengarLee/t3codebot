@@ -1,6 +1,7 @@
 import { BOT_MEMORY_MAX_BYTES, type BotMemoryOp } from "../contracts.ts";
 
-const sensitive =
+/** Secrets and credentials that must never be remembered. */
+export const SENSITIVE_MEMORY_PATTERN =
   /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{8,}|\bBearer\s+\S+|(?:password|passwd|token|api[_ -]?key|secret|密码|口令|验证码)\s*[:=：]\s*\S+)/i;
 
 export function applyMemoryOperations(
@@ -20,7 +21,8 @@ export function applyMemoryOperations(
     ) {
       throw new Error("Invalid memory operation fields.");
     }
-    if (sensitive.test(text)) throw new Error("Sensitive content cannot be remembered.");
+    if (SENSITIVE_MEMORY_PATTERN.test(text))
+      throw new Error("Sensitive content cannot be remembered.");
     const lines = result.split("\n");
     const matches = lines.flatMap((line, index) =>
       line.replace(/\r$/, "") === `- ${old}` ? [index] : [],

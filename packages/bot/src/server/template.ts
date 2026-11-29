@@ -353,35 +353,6 @@ ${renderSkillsSection(skills, SKILL_APPROVAL_IN_HOME)}
 `;
 }
 
-export interface BotSessionLogEntry {
-  readonly title: string;
-  readonly status: string;
-  readonly outcome: string;
-  readonly receivedAt: string;
-}
-
-/** Bot's one-off sessions, newest first, so Home can spot work that keeps coming back. */
-export function renderSessionLog(entries: ReadonlyArray<BotSessionLogEntry>): string {
-  const rows =
-    entries.length === 0
-      ? "None yet."
-      : [
-          "| Date | Session | Status | Outcome |",
-          "| --- | --- | --- | --- |",
-          ...entries.map(
-            (entry) =>
-              `| ${entry.receivedAt.slice(0, 10)} | ${tableCell(entry.title)} | ${entry.status} | ${tableCell(entry.outcome)} |`,
-          ),
-        ].join("\n");
-  return `# Recent one-off sessions
-
-Sessions that ran in Bot's own project and handed back a receipt, newest first. The bot server
-rewrites this file; do not edit it.
-
-${rows}
-`;
-}
-
 export interface BotCodeProject {
   readonly folder: string;
   readonly projectId: string;
