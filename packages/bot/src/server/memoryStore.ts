@@ -104,6 +104,10 @@ export interface BotMemoryStoreShape {
     input: Omit<BotBanRecord, "id" | "createdAt">,
   ) => Effect.Effect<BotBanRecord, BotStoreError>;
   readonly listBans: () => Effect.Effect<ReadonlyArray<BotBanRecord>, BotStoreError>;
+  /** A small value kept across restarts (the dream's bookkeeping); null when unset. */
+  readonly getSetting: (key: string) => Effect.Effect<string | null, BotStoreError>;
+  /** Null removes the key. */
+  readonly setSetting: (key: string, value: string | null) => Effect.Effect<void, BotStoreError>;
 }
 
 /** Run inside `runMigrations` (version 9): memories, domains, temporary skills and bans. */
@@ -440,6 +444,26 @@ export function makeBotMemoryStore(
         return record;
       });
     }),
+
+    getSetting: (key) =>
+      tryOp("getSetting", () => {
+        const row = db.prepare("SELECT value FROM bot_settings WHERE key = ?").get(key) as
+          | { readonly value: string }
+          | undefined;
+        return row?.value ?? null;
+      }),
+
+    setSetting: (key, value) =>
+      tryOp("setSetting", () => {
+        if (value === null) {
+          db.prepare("DELETE FROM bot_settings WHERE key = ?").run(key);
+          return;
+        }
+        db.prepare(
+          `INSERT INTO bot_settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        ).run(key, value);
+      }),
 
     listBans: () =>
       tryOp(

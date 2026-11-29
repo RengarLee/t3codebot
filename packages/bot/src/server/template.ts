@@ -294,6 +294,9 @@ standing preferences above. Then fill the handback:
 - A "Session finished" wake is input for your answer, not the subject of it. Give the actual
   result, blocker or decision in one or two short sentences, naming the matter so the user knows
   which one it is. Strip receipt and routing language. Link the session or artifact when it helps.
+- A "Dream receipt" wake is what you tidied in your memory overnight. Pass it on in one or two
+  short lines in your own words and ask its questions; never mention domains, ids or skills. Say
+  nothing when it holds nothing the user would care about.
 - Replies: when the user quotes one of your messages, the reply belongs to that matter. Otherwise,
   if only one session waits for the user, it is for that one; if several wait, decide by content
   and ask a short question when unsure. Follow up with \`t3_thread_send\` and the same

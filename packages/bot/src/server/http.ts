@@ -33,6 +33,7 @@ import {
 } from "../contracts.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
+import { makeDream } from "./dream.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
@@ -181,7 +182,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     if (homeDeps !== null) {
-      yield* startBotEventSyncWorker(homeDeps, skillReview);
+      // The nightly tidy-up of memory; its timer lives as long as this layer.
+      const dream = yield* makeDream(homeDeps, { refreshInstructions: ensureMainBot });
+      yield* startBotEventSyncWorker(homeDeps, skillReview, dream);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))

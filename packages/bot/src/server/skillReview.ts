@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  MAIN_BOT_ID,
   SKILL_REVIEW_JSON_SCHEMA,
   SKILL_REVIEW_TITLE_PREFIX,
   SkillReviewResultSchema,
@@ -19,6 +20,7 @@ import {
 } from "../contracts.ts";
 import type { makeBotFileService } from "./botFiles.ts";
 import type { BotStoreError, SkillReviewCursorRecord, SkillReviewRecord } from "./db.ts";
+import { ingestHandback, refreshDaytimeFiles } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type {
   BotHostRuntimeMode,
@@ -343,6 +345,37 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     return true;
   });
 
+  const keepAsTemporary = Effect.fn("bot.skillReview.keepAsTemporary")(function* (
+    row: SkillReviewRecord,
+    result: SkillReviewResult,
+  ) {
+    yield* ingestHandback(deps, row.reviewedThreadId, {
+      status: "done",
+      outcome: "",
+      artifacts: [],
+      memories: result.memory
+        .filter((operation) => operation.op !== "remove")
+        .map((operation) => ({
+          text: operation.text,
+          kind: "fact" as const,
+          source: "inferred" as const,
+          domains: [],
+          unsure: false,
+        })),
+      skills:
+        result.skill === null
+          ? []
+          : [
+              {
+                kind: result.skill.action === "create" ? ("new" as const) : ("update" as const),
+                skill: result.skill.name,
+                note: result.skill.message,
+              },
+            ],
+    });
+    yield* refreshDaytimeFiles(deps);
+  });
+
   const handleOutput = Effect.fn("bot.skillReview.handleOutput")(function* (
     reviewThreadId: string,
     output: unknown,
@@ -359,6 +392,14 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
         : output,
     );
     if (result._tag === "None") return yield* finishReview(row, "the output does not fit");
+    if (row.botId === MAIN_BOT_ID) {
+      // One-bot memory: what a review finds is temporary until the dream checks it.
+      yield* keepAsTemporary(row, result.value).pipe(
+        Effect.catchCause(warn("bot skill review temporary memory skipped")),
+      );
+      yield* store.advanceSkillReviewCursor(row.reviewedThreadId, row.botId, row.uptoMessageId);
+      return yield* finishReview(row, null);
+    }
     if (result.value.skill !== null) yield* proposeSuggestion(row, result.value.skill);
     const snapshot = snapshots.get(reviewThreadId);
     if (snapshot !== undefined && options.botFiles !== undefined) {

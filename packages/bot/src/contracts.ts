@@ -553,6 +553,134 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 
+/** The nightly dream's background sessions; nobody's matter, so they never wake Home as one. */
+export const DREAM_TITLE_PREFIX = "Dream: ";
+
+/** What the memory step of the dream hands back. */
+export const BotDreamResultSchema = Schema.Struct({
+  decisions: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      action: Schema.Literals(["promote", "merge", "drop"]),
+      text: Schema.String,
+      kind: BotMemoryKindSchema,
+      domains: Schema.Array(Schema.String),
+      into: Schema.String,
+    }),
+  ),
+  voids: Schema.Array(Schema.Struct({ id: Schema.String, reason: Schema.String })),
+  missed: Schema.Array(
+    Schema.Struct({
+      text: Schema.String,
+      kind: BotMemoryKindSchema,
+      domains: Schema.Array(Schema.String),
+    }),
+  ),
+  domains: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      about: Schema.String,
+      aliases: Schema.Array(Schema.String),
+      archived: Schema.Boolean,
+      mergeInto: Schema.String,
+    }),
+  ),
+  bans: Schema.Array(
+    Schema.Struct({
+      action: Schema.Literals(["open_url", "delete", "send", "pay"]),
+      target: Schema.String,
+      rule: Schema.String,
+    }),
+  ),
+  questions: Schema.Array(Schema.String),
+  receipt: Schema.String,
+});
+export type BotDreamResult = typeof BotDreamResultSchema.Type;
+
+const memoryKindEnum: ReadonlyArray<string> = [
+  "rule",
+  "lesson",
+  "state",
+  "fact",
+  "decision",
+  "approval",
+];
+const strictObject = (properties: Readonly<Record<string, Schema.Json>>) => ({
+  type: "object",
+  additionalProperties: false,
+  required: Object.keys(properties),
+  properties,
+});
+
+/** `BotDreamResultSchema` as the JSON Schema the dream's session hands back. */
+export const BOT_DREAM_JSON_SCHEMA = strictObject({
+  decisions: {
+    type: "array",
+    description:
+      "One per temporary memory you decided on; leave out the ones you cannot judge yet.",
+    items: strictObject({
+      id: { type: "string", description: "The temporary memory's id." },
+      action: { type: "string", enum: ["promote", "merge", "drop"] },
+      text: {
+        type: "string",
+        description: "The final sentence, self-contained, naming its subject.",
+      },
+      kind: { type: "string", enum: memoryKindEnum },
+      domains: { type: "array", items: { type: "string" } },
+      into: {
+        type: "string",
+        description: "For merge: the formal memory id it updates. Else empty.",
+      },
+    }),
+  },
+  voids: {
+    type: "array",
+    description: "Formal memories that are now wrong or replaced.",
+    items: strictObject({ id: { type: "string" }, reason: { type: "string" } }),
+  },
+  missed: {
+    type: "array",
+    description:
+      "Standing instructions or corrections in the user's own words that no memory holds yet.",
+    items: strictObject({
+      text: { type: "string" },
+      kind: { type: "string", enum: memoryKindEnum },
+      domains: { type: "array", items: { type: "string" } },
+    }),
+  },
+  domains: {
+    type: "array",
+    description:
+      "Domains to create, describe, archive, or merge into another (mergeInto, else empty).",
+    items: strictObject({
+      name: { type: "string" },
+      about: { type: "string", description: "One sentence: what this domain is about." },
+      aliases: { type: "array", items: { type: "string" } },
+      archived: { type: "boolean" },
+      mergeInto: { type: "string" },
+    }),
+  },
+  bans: {
+    type: "array",
+    description:
+      "Only for the user's own 'never' about opening a site, deleting, sending or paying.",
+    items: strictObject({
+      action: { type: "string", enum: ["open_url", "delete", "send", "pay"] },
+      target: { type: "string" },
+      rule: { type: "string", description: "The user's words." },
+    }),
+  },
+  questions: {
+    type: "array",
+    items: { type: "string" },
+    description: "Things only the user can settle, asked plainly. Empty when none.",
+  },
+  receipt: {
+    type: "string",
+    description: "One or two plain sentences for the user about what was remembered or changed.",
+  },
+});
+
 /** A session Home starts only to write the user's "remember this" down; it never wakes Home. */
 export const REMEMBER_TITLE_PREFIX = "Remember: ";
 
