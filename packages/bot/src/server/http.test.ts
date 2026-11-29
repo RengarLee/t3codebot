@@ -35,6 +35,21 @@ import { resolveBotStoragePaths } from "./storage.ts";
 const decodeHealthResponse = Schema.decodeSync(BotHealthResponseSchema);
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 
+function testRoutes(stateDir: string, authorize: BotServerHostShape["authorize"]) {
+  return botHttpRoutesLayer.pipe(
+    Layer.provide(
+      Layer.succeed(BotServerHost, {
+        stateDir,
+        authorize,
+        registerToolGuard: () => Effect.void,
+        postNotice: () => Effect.void,
+        unguardedProjects: () => Effect.succeed(new Set<string>()),
+      }),
+    ),
+    Layer.provide(nodeLayer),
+  );
+}
+
 describe("bot server module", () => {
   it("builds a schema-valid health payload on /api/bots/health", () => {
     expect(BOT_HEALTH_ROUTE).toBe("/api/bots/health");
@@ -216,10 +231,7 @@ describe("bot server module", () => {
           ? Effect.fail(new BotHostAuthError({ status: 403, detail: "Read-only session." }))
           : Effect.void;
       };
-      const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize })),
-        Layer.provide(nodeLayer),
-      );
+      const routes = testRoutes(stateDir, authorize);
       const send = (path: string, init: { method?: string; token?: string; body?: unknown }) =>
         new Request(`http://localhost${path}`, {
           method: init.method ?? "POST",
@@ -305,10 +317,7 @@ describe("bot server module", () => {
           yield* memory.updateMemory(dropped.id, { status: "void" });
         }),
       );
-      const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize: () => Effect.void })),
-        Layer.provide(nodeLayer),
-      );
+      const routes = testRoutes(stateDir, () => Effect.void);
       const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
       const body = yield* Effect.acquireUseRelease(
         Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),

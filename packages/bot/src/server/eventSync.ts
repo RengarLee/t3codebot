@@ -18,6 +18,7 @@ import {
 } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { DreamService } from "./dream.ts";
+import { speaksToBans } from "./banEvidence.ts";
 import { ingestHandback, refreshDaytimeFiles } from "./handback.ts";
 import type { BotHostThreadLifecycleEvent, BotHostThreadRunResult } from "./host.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
@@ -161,6 +162,11 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   review?: SkillReviewService,
   dream?: DreamService,
 ) {
+  if (event.type === "user_message") {
+    if (dream !== undefined && speaksToBans(event.text))
+      yield* dream.handleHomeMessage(event.threadId, event.messageId);
+    return false;
+  }
   // A background review's or dream's own thread sits in the bot's project but is nobody's
   // session: it never reaches the receipt logic below, so it cannot wake Home or be settled.
   if (isReviewRelevant(event)) {
@@ -173,7 +179,9 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       if (yield* dream.handleThreadEvent(event, thread.title)) return false;
     }
   }
-  if (dream !== undefined) yield* dream.noteActivity;
+  if (dream !== undefined) {
+    yield* dream.noteActivity;
+  }
 
   if (event.type === "run_output") {
     const receipt = decodeReceipt(event.output);
@@ -342,7 +350,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   if (session === null) return false;
 
   const latest = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
-  if (latest === null) return false;
+  if (latest === null || latest.blockedByBan) return false;
   if (latest.createdBy !== "agent" && latest.scheduledTaskId === undefined) return false;
 
   const receipt = decodeReceipt(latest.output);
@@ -538,6 +546,7 @@ const checkSilentSessions = Effect.fn("bot.eventSync.checkSilentSessions")(funct
       const session = yield* resolveBotSession(deps, stop.threadId);
       if (
         latest?.isLatestRun &&
+        !latest.blockedByBan &&
         session &&
         !(yield* alreadyHandled(deps, stop.threadId, stop.runId))
       ) {

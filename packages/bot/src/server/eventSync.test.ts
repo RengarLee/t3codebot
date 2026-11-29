@@ -51,6 +51,12 @@ describe("bot session receipts", () => {
         const events = yield* Queue.unbounded<BotHostThreadLifecycleEvent>();
         const stopped: string[] = [];
         const started = yield* Clock.currentTimeMillis;
+        yield* store.memory.setSetting(
+          "pending_silence_stops",
+          JSON.stringify([
+            { threadId: "denied", runId: "r-denied", lastStep: null, requestedAt: started },
+          ]),
+        );
         let progressAt = started;
         let ordinal = 1;
         const orchestration: BotHostOrchestrationShape = {
@@ -100,7 +106,13 @@ describe("bot session receipts", () => {
               threadId,
               runId,
               isLatestRun: true,
-              status: stopped.includes(runId) ? "interrupted" : "running",
+              status:
+                threadId === "denied"
+                  ? "failed"
+                  : stopped.includes(runId)
+                    ? "interrupted"
+                    : "running",
+              blockedByBan: threadId === "denied",
               createdBy: threadId === "human" ? "user" : "agent",
               output: null,
               assistantText: null,
@@ -115,6 +127,7 @@ describe("bot session receipts", () => {
         yield* startBotEventSyncWorker({ stateDir, store, orchestration });
         // A tool has just reported progress during a lengthy build.
         yield* TestClock.adjust(SESSION_SILENCE_MS / 2);
+        expect(yield* store.memory.getSetting("pending_silence_stops")).toBeNull();
         progressAt = yield* Clock.currentTimeMillis;
         yield* TestClock.adjust(SESSION_SILENCE_MS / 2);
         expect(yield* Queue.size(sent)).toBe(0);
@@ -891,6 +904,16 @@ describe("bot session receipts", () => {
           ],
         ]);
 
+        resultsByThread.set("policy-stop", {
+          threadId: "policy-stop",
+          runId: "r-stop",
+          isLatestRun: true,
+          status: "failed",
+          createdBy: "agent",
+          assistantText: null,
+          output: null,
+          blockedByBan: true,
+        });
         const eventsOrder: Array<string> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const orchestration: BotHostOrchestrationShape = {
@@ -932,6 +955,7 @@ describe("bot session receipts", () => {
                 status: "completed",
               },
               { type: "run_status", threadId: "crashed", runId: "r-crashed", status: "failed" },
+              { type: "run_status", threadId: "policy-stop", runId: "r-stop", status: "failed" },
               output("english-practice", "r-user-turn", {
                 status: "done",
                 outcome: "Direct answer",

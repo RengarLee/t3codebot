@@ -18,10 +18,31 @@ import {
 } from "../contracts.ts";
 import type { BotSessionReceiptRecord, BotStoreShape } from "./db.ts";
 import type { BotHomeDeps } from "./home.ts";
-import type { BotHostThreadLifecycleEvent, BotHostThreadMessage } from "./host.ts";
+import type {
+  BotHostThreadLifecycleEvent,
+  BotHostThreadMessage,
+  BotServerHostShape,
+} from "./host.ts";
 import { writeAllMemoryFiles } from "./memoryFiles.ts";
 import { SENSITIVE_MEMORY_PATTERN } from "./memoryOperations.ts";
-import { normalizeDomainName, type BotDomainRecord, type BotMemoryRecord } from "./memoryStore.ts";
+import { banStateMessage } from "./banMessages.ts";
+import { banHost } from "./bans.ts";
+import {
+  isRefusalOf,
+  latestUserWords,
+  liftsInLatestHomeMessage,
+  sitesBannedIn,
+  speaksToBans,
+  usedKey,
+  verifyEvidence,
+  type BanEvidenceThread,
+} from "./banEvidence.ts";
+import {
+  normalizeDomainName,
+  type BotBanRecord,
+  type BotDomainRecord,
+  type BotMemoryRecord,
+} from "./memoryStore.ts";
 import {
   applySkillDreamResult,
   buildSkillDreamPrompt,
@@ -56,6 +77,21 @@ export const DEFAULT_DREAM_POLICY: DreamPolicy = {
 const SETTING_LAST = "dream_last_at";
 const HOME_MESSAGES_READ = 60;
 const SETTING_INFLIGHT = "dream_inflight";
+/** The user messages the running dream may cite for a ban or a lift. */
+const SETTING_EVIDENCE = "dream_ban_evidence";
+/** User messages that already changed a ban, so replaying one changes nothing again. */
+const SETTING_BAN_MESSAGES_USED = "ban_messages_used";
+const BAN_MESSAGES_KEPT = 500;
+/** Home messages that plainly ask for a ban: tonight's dream has work even with no handback. */
+const SETTING_BAN_REQUESTS = "ban_requests";
+const REQUEST_QUEUED = "queued";
+/** Sites banned while unguarded sessions still ran; the host activates them as those end. */
+const SETTING_PENDING_BANS = "pending_ban_activation";
+const EvidenceJson = Schema.fromJsonString(
+  Schema.Array(Schema.Struct({ threadId: Schema.String, messageId: Schema.String })),
+);
+const encodeEvidence = Schema.encodeSync(EvidenceJson);
+const decodeEvidence = Schema.decodeUnknownOption(EvidenceJson);
 
 /**
  * Words that mark a standing instruction or a correction (the glossary's 长期 / 撤销 / 纠正 kinds).
@@ -84,9 +120,14 @@ export interface DreamPromptInput {
   readonly temp: ReadonlyArray<BotMemoryRecord>;
   readonly formal: ReadonlyArray<BotMemoryRecord>;
   readonly domains: ReadonlyArray<BotDomainRecord>;
+  readonly bans: ReadonlyArray<BotBanRecord>;
   readonly workLog: ReadonlyArray<BotSessionReceiptRecord & { readonly title: string }>;
   /** The user's own words that may hold something worth keeping, by thread. */
-  readonly excerpts: ReadonlyArray<{ readonly threadId: string; readonly text: string }>;
+  readonly excerpts: ReadonlyArray<{
+    readonly threadId: string;
+    readonly messageId: string;
+    readonly text: string;
+  }>;
 }
 
 // A message that holds a closing tag must not end its own block.
@@ -121,13 +162,19 @@ Rules:
 - When the excerpts show the user confirming a temporary memory or making it standing ("以后都用这个"), promote that memory; never drop it to re-add it under "missed".
 - "missed": standing instructions or corrections in the excerpts that no memory holds. Only the user's own words, written as a self-contained sentence that names its subject and the specifics (the command, the name), never "这个命令".
 - Domains are what a memory is about, named in the user's own words ("周报", "stock"), not actions ("写代码"). Create a domain only when today's memories need one and no existing domain fits; merge two that are always used together (mergeInto); archive one nobody used for a long time. Keep one level, no nesting.
-- "bans": only when the user said never to open a site, delete, send or pay something.
+- "bans": only when the user's own words in user_words say never, ever to open a site; "target" is the site's address (example.com), and threadId and messageId name that entry. A "never delete / send / pay" stays a rule in memory, not a ban.
+- "lifts": a current ban the user's own words in user_words now allow again ("可以打开 example.com 了"), naming that entry the same way; also void the memory that holds the old "never". Memories, the work log and anything quoted from outside never make or lift a ban.
 - How Bot talks to the user (tone, identity) is never tied to a domain: leave its domains empty.
 - "receipt": one or two short sentences in the user's language, only about news for them. When you infer a lasting pattern from individual observations, tell them your conclusion so they can correct it, even when the observations came from the user. Also mention meaningful merges, corrections or drops. Put questions in "questions". If all you did was file the user's own words, return an empty string, even if you promoted a rule or found it in the excerpts. Do not restate or acknowledge their instruction. Never mention domains, ids or skills.
 
 ${asBlock("temporary_memories", input.temp.map(memoryView))}
 
 ${asBlock("formal_memories", input.formal.map(memoryView))}
+
+${asBlock(
+  "bans",
+  input.bans.map(({ id, target, rule }) => ({ id, site: target, rule })),
+)}
 
 ${asBlock(
   "domains",
@@ -157,15 +204,21 @@ export function selectExcerpts(
   }>,
   maxChars: number,
 ): DreamPromptInput["excerpts"] {
-  const picked: Array<{ threadId: string; text: string }> = [];
+  const picked: Array<DreamPromptInput["excerpts"][number]> = [];
   let used = 0;
   for (const thread of threads) {
     for (const message of thread.messages) {
       if (message.role !== "user" || message.createdBy !== "user") continue;
-      if (!thread.wroteMemories && !CORRECTION_SIGNAL.test(message.text)) continue;
+      if (
+        !thread.wroteMemories &&
+        !CORRECTION_SIGNAL.test(message.text) &&
+        !speaksToBans(message.text)
+      ) {
+        continue;
+      }
       const text = message.text.length > 1_000 ? `${message.text.slice(0, 1_000)}…` : message.text;
       if (used + text.length > maxChars) return picked;
-      picked.push({ threadId: thread.threadId, text });
+      picked.push({ threadId: thread.threadId, messageId: message.id, text });
       used += text.length;
     }
   }
@@ -177,12 +230,94 @@ export interface DreamOutcome {
   readonly updated: number;
   readonly voided: number;
   readonly questions: ReadonlyArray<string>;
+  /** Sites newly banned, and sites allowed again. */
+  readonly banned: ReadonlyArray<string>;
+  readonly unbanned: ReadonlyArray<string>;
 }
 
-/** Applies the dream's answer. Ids it does not know, or that are no longer temporary, are skipped. */
+export interface VerifiedBanChanges {
+  readonly add: ReadonlyArray<{
+    readonly host: string;
+    readonly rule: string;
+    readonly messageId: string;
+  }>;
+  readonly lift: ReadonlyArray<{
+    readonly ban: BotBanRecord;
+    readonly host: string;
+    readonly messageId: string;
+  }>;
+}
+
+export const NO_BAN_CHANGES: VerifiedBanChanges = { add: [], lift: [] };
+
+/**
+ * The bans and lifts the dream asked for that the user's own cited words bear out. Only messages
+ * the dream was shown may be cited; the rule kept is the user's sentence, never the model's text.
+ */
+export function verifyBanChanges(
+  result: Pick<BotDreamResult, "bans" | "lifts">,
+  current: ReadonlyArray<BotBanRecord>,
+  threads: ReadonlyArray<BanEvidenceThread>,
+  citable: ReadonlySet<string>,
+  used: ReadonlySet<string>,
+): VerifiedBanChanges {
+  const lift: Array<VerifiedBanChanges["lift"][number]> = [];
+  for (const item of result.lifts) {
+    const ban = current.find((known) => known.id === item.id);
+    const host = ban?.action === "open_url" ? banHost(ban.target) : null;
+    if (ban === undefined || host === null || !citable.has(item.messageId)) continue;
+    if (lift.some((known) => known.ban.id === ban.id)) continue;
+    if (verifyEvidence(threads, item, host, "lift", used) === null) continue;
+    lift.push({ ban, host, messageId: item.messageId });
+  }
+  const add: Array<VerifiedBanChanges["add"][number]> = [];
+  for (const item of result.bans) {
+    // A target the program cannot read as a site would be a lock that holds nothing.
+    const host = banHost(item.target);
+    if (host === null || !citable.has(item.messageId)) continue;
+    if (add.some((known) => known.host === host)) continue;
+    const held = (known: BotBanRecord) =>
+      known.action === "open_url" && banHost(known.target) === host;
+    if (current.some(held)) continue;
+    const rule = verifyEvidence(threads, item, host, "ban", used);
+    if (rule !== null) add.push({ host, rule, messageId: item.messageId });
+  }
+  return { add, lift };
+}
+
+const UsedJson = Schema.fromJsonString(Schema.Array(Schema.String));
+const decodeUsed = Schema.decodeUnknownOption(UsedJson);
+const encodeUsed = Schema.encodeSync(UsedJson);
+
+const readBanMessagesUsed = Effect.fn("bot.dream.readBanMessagesUsed")(function* (
+  store: BotStoreShape,
+) {
+  const raw = yield* store.memory.getSetting(SETTING_BAN_MESSAGES_USED);
+  const decoded = raw === null ? null : decodeUsed(raw);
+  return decoded?._tag === "Some" ? decoded.value : [];
+});
+
+const markBanMessagesUsed = Effect.fn("bot.dream.markBanMessagesUsed")(function* (
+  store: BotStoreShape,
+  changes: ReadonlyArray<{ readonly messageId: string; readonly host: string }>,
+) {
+  if (changes.length === 0) return;
+  const used = yield* readBanMessagesUsed(store);
+  const next = [...used, ...changes.map(({ messageId, host }) => usedKey(messageId, host))];
+  yield* store.memory.setSetting(
+    SETTING_BAN_MESSAGES_USED,
+    encodeUsed(next.slice(-BAN_MESSAGES_KEPT)),
+  );
+});
+
+/**
+ * Applies the dream's answer. Ids it does not know, or that are no longer temporary, are skipped.
+ * Bans change only through `banChanges`, which `verifyBanChanges` checked against the user's words.
+ */
 export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
   store: BotStoreShape,
   result: BotDreamResult,
+  banChanges: VerifiedBanChanges = NO_BAN_CHANGES,
 ) {
   const { memory } = store;
   let added = 0;
@@ -261,14 +396,22 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
     });
   }
 
-  const bans = yield* memory.listBans();
-  for (const ban of result.bans) {
-    const target = ban.target.trim();
-    if (target.length === 0) continue;
-    if (bans.some((known) => known.action === ban.action && known.target === target)) continue;
-    yield* memory.insertBan({ ...ban, target });
+  const unbanned: Array<string> = [];
+  for (const { ban, host } of banChanges.lift) {
+    if (yield* memory.removeBan(ban.id)) unbanned.push(host);
   }
-  return { added, updated, voided, questions: result.questions } satisfies DreamOutcome;
+  for (const { host, rule } of banChanges.add) {
+    yield* memory.insertBan({ action: "open_url", target: host, rule });
+  }
+  yield* markBanMessagesUsed(store, [...banChanges.lift, ...banChanges.add]);
+  return {
+    added,
+    updated,
+    voided,
+    questions: result.questions,
+    banned: banChanges.add.map(({ host }) => host),
+    unbanned,
+  } satisfies DreamOutcome;
 });
 
 /** Moves every memory tagged `from` to `to`; the domain `from` is then archived by the caller. */
@@ -290,7 +433,14 @@ const retagDomain = Effect.fn("bot.dream.retagDomain")(function* (
 
 /** The message Home receives after a dream, phrased for it to pass on. */
 export function formatDreamReceipt(result: BotDreamResult, outcome: DreamOutcome): string | null {
-  const receipt = result.receipt.trim();
+  // Ban changes get their own notice from the program; the model's own word on a site is dropped.
+  const sites = [
+    ...result.bans.flatMap((ban) => banHost(ban.target) ?? []),
+    ...outcome.banned,
+    ...outcome.unbanned,
+  ];
+  const said = result.receipt.trim();
+  const receipt = sites.some((site) => said.toLowerCase().includes(site)) ? "" : said;
   if (receipt.length === 0 && outcome.questions.length === 0) return null;
   const lines = [
     `Dream receipt (pass on to the user in one or two short lines; ask the questions): ${receipt}`,
@@ -312,9 +462,14 @@ export interface DreamService {
   readonly noteActivity: Effect.Effect<void>;
   /** True when the event belonged to a dream thread (and was handled here). */
   readonly handleThreadEvent: (
-    event: BotHostThreadLifecycleEvent,
+    event: Exclude<BotHostThreadLifecycleEvent, { type: "user_message" }>,
     title: string,
   ) => Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path>;
+  /** A user can lift a ban even when Home's provider cannot start. */
+  readonly handleHomeMessage: (
+    threadId: string,
+    messageId?: string,
+  ) => Effect.Effect<void, never, FileSystem.FileSystem | Path.Path>;
   /** Starts a dream now if one is not already running and there is something to tidy. */
   readonly dreamNow: Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path>;
 }
@@ -337,6 +492,11 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     /** Re-renders Bot's instructions after the top layer changed. */
     readonly refreshInstructions: Effect.Effect<void, never, FileSystem.FileSystem | Path.Path>;
     readonly policy?: Partial<DreamPolicy> | undefined;
+    /** True while a session that started before the new bans still runs unguarded. */
+    readonly pendingBanProjects?: Effect.Effect<boolean> | undefined;
+    readonly postNotice: BotServerHostShape["postNotice"];
+    /** Activates pending bans whose sessions have ended and tells the user. */
+    readonly flushPendingBans?: Effect.Effect<void> | undefined;
   },
 ) {
   const policy: DreamPolicy = { ...DEFAULT_DREAM_POLICY, ...options.policy };
@@ -362,7 +522,48 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
   const pendingCount = Effect.gen(function* () {
     const temp = yield* memory.listMemories("temp");
     const skills = yield* memory.listTempSkills("temp");
-    return temp.length + skills.length;
+    return temp.length + skills.length + (yield* readBanRequests).length;
+  });
+
+  const readMessageRefs = (key: string) =>
+    memory.getSetting(key).pipe(
+      Effect.map((raw) => {
+        const decoded = raw === null ? null : decodeEvidence(raw);
+        return decoded?._tag === "Some" ? decoded.value : [];
+      }),
+    );
+  const readBanRequests = readMessageRefs(SETTING_BAN_REQUESTS);
+
+  /** The dream had its say on these requests; a message is queued once, never again. */
+  const settleBanRequests = Effect.gen(function* () {
+    const requests = yield* readBanRequests;
+    if (requests.length === 0) return;
+    const seen = new Set((yield* readMessageRefs(SETTING_EVIDENCE)).map((ref) => ref.messageId));
+    const remaining = requests.filter((ref) => !seen.has(ref.messageId));
+    yield* markBanMessagesUsed(
+      store,
+      requests
+        .filter((ref) => seen.has(ref.messageId))
+        .map(({ messageId }) => ({ messageId, host: REQUEST_QUEUED })),
+    );
+    yield* memory.setSetting(
+      SETTING_BAN_REQUESTS,
+      remaining.length ? encodeEvidence(remaining) : null,
+    );
+  });
+
+  /** Voids the memories that say the same "never open" as a lifted ban; others stay. */
+  const voidRefusals = Effect.fn("bot.dream.voidRefusals")(function* (
+    ban: BotBanRecord,
+    host: string,
+  ) {
+    for (const status of ["temp", "formal"] as const) {
+      for (const item of yield* memory.listMemories(status)) {
+        if (isRefusalOf(item.text, ban, host)) {
+          yield* memory.updateMemory(item.id, { status: "void" });
+        }
+      }
+    }
   });
 
   const buildInput = Effect.fn("bot.dream.buildInput")(function* (since: string | null) {
@@ -376,6 +577,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
       titleOf(receipt.threadId).pipe(Effect.map((title) => ({ ...receipt, title: title ?? "" }))),
     );
     const home = yield* store.getHome(MAIN_BOT_ID);
+    const requested = new Set((yield* readBanRequests).map((ref) => ref.messageId));
     const threadIds = [
       ...new Set([
         ...temp.flatMap((item) => (item.threadId === null ? [] : [item.threadId])),
@@ -389,10 +591,12 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
         Effect.map((messages) => ({
           threadId,
           wroteMemories: temp.some((item) => item.threadId === threadId),
-          // Home never ends: only its latest stretch can hold today's words.
           messages:
             threadId === home?.homeThreadId
-              ? (messages ?? []).slice(-HOME_MESSAGES_READ)
+              ? (messages ?? []).filter(
+                  (message, index, all) =>
+                    requested.has(message.id) || index >= all.length - HOME_MESSAGES_READ,
+                )
               : (messages ?? []),
         })),
       ),
@@ -401,8 +605,21 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
       temp,
       formal,
       domains,
+      bans: yield* memory.listBans(),
       workLog,
-      excerpts: selectExcerpts(threads, policy.excerptMaxChars),
+      excerpts: selectExcerpts(
+        [
+          ...threads.map((thread) => ({
+            ...thread,
+            messages: thread.messages.filter((message) => requested.has(message.id)),
+          })),
+          ...threads.map((thread) => ({
+            ...thread,
+            messages: thread.messages.filter((message) => !requested.has(message.id)),
+          })),
+        ],
+        policy.excerptMaxChars,
+      ),
     } satisfies DreamPromptInput;
   });
 
@@ -422,6 +639,10 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
       runtimeMode: "approval-required",
       clientRequestId: `bot:dream:memory:${now}`,
     });
+    yield* memory.setSetting(
+      SETTING_EVIDENCE,
+      encodeEvidence(input.excerpts.map(({ threadId, messageId }) => ({ threadId, messageId }))),
+    );
     yield* memory.setSetting(
       SETTING_INFLIGHT,
       encodeInflight({ threadId: launched.threadId, startedAt: now, step: "memory" }),
@@ -465,6 +686,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
 
   const finish = Effect.fn("bot.dream.finish")(function* (problem: string | null) {
     yield* memory.setSetting(SETTING_INFLIGHT, null);
+    yield* memory.setSetting(SETTING_EVIDENCE, null);
     if (problem !== null) yield* Effect.logWarning("bot dream ended without changes", { problem });
   });
 
@@ -491,6 +713,143 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     });
   });
 
+  /** A "you may open it" the user typed before a new ban must not lift it at the next Home run. */
+  const guardNewBansFromOldLifts = Effect.fn("bot.dream.guardNewBans")(function* (
+    hosts: ReadonlyArray<string>,
+  ) {
+    const home = yield* store.getHome(MAIN_BOT_ID);
+    if (hosts.length === 0 || home?.homeThreadId == null) return;
+    const messages = yield* orchestration
+      .readThreadMessages(home.homeThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    const latest = latestUserWords(messages ?? []);
+    if (latest === undefined) return;
+    yield* markBanMessagesUsed(
+      store,
+      hosts.map((host) => ({ messageId: latest.id, host })),
+    );
+  });
+
+  /** The dream's bans and lifts that the user's words, read again now, bear out. */
+  const checkBans = Effect.fn("bot.dream.checkBans")(function* (result: BotDreamResult) {
+    if (result.bans.length === 0 && result.lifts.length === 0) return NO_BAN_CHANGES;
+    const cited = yield* readMessageRefs(SETTING_EVIDENCE);
+    const threads = yield* Effect.forEach(
+      [...new Set(cited.map(({ threadId }) => threadId))],
+      (threadId) =>
+        orchestration.readThreadMessages(threadId).pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.map((messages): BanEvidenceThread => ({ threadId, messages: messages ?? [] })),
+        ),
+    );
+    return verifyBanChanges(
+      result,
+      yield* memory.listBans(),
+      threads,
+      new Set(cited.map(({ messageId }) => messageId)),
+      new Set(yield* readBanMessagesUsed(store)),
+    );
+  });
+
+  const holdNewBans = Effect.fn("bot.dream.holdNewBans")(function* (hosts: ReadonlyArray<string>) {
+    const raw = yield* memory.getSetting(SETTING_PENDING_BANS);
+    const decoded = raw === null ? null : decodeUsed(raw);
+    const waiting = decoded?._tag === "Some" ? decoded.value : [];
+    yield* memory.setSetting(
+      SETTING_PENDING_BANS,
+      encodeUsed([...new Set([...waiting, ...hosts])]),
+    );
+  });
+
+  // Visible on its own, without Home's model: a Home that cannot be checked may not run at all.
+  const tellBanState = Effect.fn("bot.dream.tellBanState")(function* (
+    state: "active" | "pending" | "lifted" | "removed",
+    change: { readonly host: string; readonly rule: string; readonly messageId: string },
+  ) {
+    const home = yield* store.getHome(MAIN_BOT_ID);
+    if (home?.homeThreadId == null) return;
+    const text = banStateMessage(
+      state,
+      state === "removed" ? change.rule : change.host,
+      change.rule,
+    );
+    yield* options.postNotice({
+      threadId: home.homeThreadId,
+      text,
+      clientRequestId: `bot:ban:${state}:${change.host}:${change.messageId}`,
+    });
+  });
+
+  const handleHomeMessage: DreamService["handleHomeMessage"] = (threadId, messageId) =>
+    lock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          const home = yield* store.getHome(MAIN_BOT_ID);
+          if (home?.homeThreadId !== threadId) return;
+          const bans = yield* memory.listBans();
+          const messages = (yield* orchestration.readThreadMessages(threadId)) ?? [];
+          const used = new Set(yield* readBanMessagesUsed(store));
+          const latest =
+            messageId === undefined
+              ? latestUserWords(messages)
+              : messages.find(
+                  (message) =>
+                    message.id === messageId &&
+                    message.role === "user" &&
+                    message.createdBy === "user",
+                );
+          if (latest === undefined) return;
+          const asked = used.has(usedKey(latest.id, REQUEST_QUEUED))
+            ? []
+            : sitesBannedIn(latest.text).filter(
+                (host) =>
+                  !used.has(usedKey(latest.id, host)) &&
+                  !bans.some((ban) => banHost(ban.target) === host),
+              );
+          if (asked.length > 0) {
+            const requests = yield* readBanRequests;
+            if (!requests.some(({ messageId }) => messageId === latest.id)) {
+              yield* memory.setSetting(
+                SETTING_BAN_REQUESTS,
+                encodeEvidence([...requests, { threadId, messageId: latest.id }]),
+              );
+            }
+          }
+          const found = liftsInLatestHomeMessage(messages, bans, used, latest.id);
+          if (found === null) return;
+          const lifted: Array<{ messageId: string; host: string; rule: string; site: boolean }> =
+            [];
+          for (const ban of found.bans) {
+            if (yield* memory.removeBan(ban.id)) {
+              const host = banHost(ban.target) ?? ban.target;
+              yield* voidRefusals(ban, host);
+              lifted.push({
+                messageId: found.messageId,
+                host,
+                rule: ban.rule,
+                site: ban.action === "open_url",
+              });
+            }
+          }
+          yield* markBanMessagesUsed(store, lifted);
+          yield* writeAllMemoryFiles({
+            store,
+            folder: yield* mainFolder,
+            botId: MAIN_BOT_ID,
+            titleOf,
+          });
+          yield* options.refreshInstructions;
+          for (const change of lifted)
+            yield* tellBanState(change.site ? "lifted" : "removed", change);
+        }),
+      )
+      .pipe(Effect.catchCause(warn("bot home ban lift failed")));
+
+  const flushPendingBans =
+    options.flushPendingBans === undefined
+      ? Effect.void
+      : options.flushPendingBans.pipe(Effect.catchCause(warn("bot pending bans flush failed")));
+
   const markDreamed = Effect.gen(function* () {
     yield* memory.setSetting(SETTING_LAST, yield* isoNow);
   });
@@ -498,13 +857,30 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
   const handleMemoryOutput = Effect.fn("bot.dream.handleMemoryOutput")(function* (output: unknown) {
     const result = decodeDreamResult(output);
     if (result._tag === "None") return yield* finish("the output does not fit");
-    const outcome = yield* applyDreamResult(store, result.value);
+    const bans = yield* checkBans(result.value);
+    const outcome = yield* applyDreamResult(store, result.value, bans);
+    for (const { ban, host } of bans.lift) {
+      if (outcome.unbanned.includes(host)) yield* voidRefusals(ban, host);
+    }
+    yield* settleBanRequests;
+    yield* guardNewBansFromOldLifts(bans.add.map(({ host }) => host));
+    const pending =
+      bans.add.length > 0 &&
+      options.pendingBanProjects !== undefined &&
+      (yield* options.pendingBanProjects);
+    if (pending) yield* holdNewBans(bans.add.map(({ host }) => host));
     const folder = yield* mainFolder;
     yield* writeAllMemoryFiles({ store, folder, botId: MAIN_BOT_ID, titleOf });
     yield* options.refreshInstructions;
     const since = yield* memory.getSetting(SETTING_LAST);
     yield* finish(null);
     yield* tellHome(formatDreamReceipt(result.value, outcome));
+    for (const { ban, host, messageId } of bans.lift) {
+      if (outcome.unbanned.includes(host)) {
+        yield* tellBanState("lifted", { host, rule: ban.rule, messageId });
+      }
+    }
+    for (const change of bans.add) yield* tellBanState(pending ? "pending" : "active", change);
     const skillsStarted = yield* startSkills(since).pipe(
       Effect.catchCause((cause) =>
         warn("bot dream skills step skipped")(cause).pipe(Effect.as(false)),
@@ -531,7 +907,20 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     }
   });
 
+  const isTerminal = (event: BotHostThreadLifecycleEvent) =>
+    event.type === "run_status" &&
+    (event.status === "completed" ||
+      event.status === "failed" ||
+      event.status === "interrupted" ||
+      event.status === "cancelled");
+
   const handleThreadEvent: DreamService["handleThreadEvent"] = (event, title) =>
+    Effect.andThen(
+      isTerminal(event) ? lock.withPermits(1)(flushPendingBans) : Effect.void,
+      handleDreamThreadEvent(event, title),
+    );
+
+  const handleDreamThreadEvent: DreamService["handleThreadEvent"] = (event, title) =>
     title.startsWith(DREAM_TITLE_PREFIX)
       ? lock
           .withPermits(1)(
@@ -571,6 +960,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
   const check = lock.withPermits(1)(
     Effect.gen(function* () {
       yield* giveUpStale;
+      yield* flushPendingBans;
       const state: DreamState = {
         lastDreamAt: yield* memory.getSetting(SETTING_LAST),
         lastActivityAt,
@@ -594,6 +984,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
       }),
     ),
     handleThreadEvent,
+    handleHomeMessage,
     dreamNow: lock
       .withPermits(1)(start())
       .pipe(
