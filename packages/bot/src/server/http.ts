@@ -263,7 +263,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     const memoriesRoute = addAuthorizedRoute(
-      "read",
+      "operate",
       "GET",
       BOT_MEMORIES_ROUTE,
       Effect.gen(function* () {

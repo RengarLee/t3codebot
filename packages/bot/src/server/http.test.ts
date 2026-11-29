@@ -269,6 +269,13 @@ describe("bot server module", () => {
             expect(
               (await handler(send(BOT_LIST_ROUTE, { method: "GET", token: "reader" }))).status,
             ).toBe(200);
+            expect(
+              (await handler(send(BOT_MEMORIES_ROUTE, { method: "GET", token: "reader" }))).status,
+            ).toBe(403);
+            expect(
+              (await handler(send(BOT_MEMORIES_ROUTE, { method: "GET", token: "operator" })))
+                .status,
+            ).toBe(200);
 
             const read = await handler(
               send(`${BOT_FILES_ROUTE_PREFIX}/read`, {

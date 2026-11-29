@@ -163,8 +163,9 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   dream?: DreamService,
 ) {
   if (event.type === "user_message") {
-    if (dream !== undefined && speaksToBans(event.text))
-      yield* dream.handleHomeMessage(event.threadId, event.messageId);
+    if (dream === undefined) return false;
+    yield* dream.noteActivity;
+    if (speaksToBans(event.text)) yield* dream.handleHomeMessage(event.threadId, event.messageId);
     return false;
   }
   // A background review's or dream's own thread sits in the bot's project but is nobody's

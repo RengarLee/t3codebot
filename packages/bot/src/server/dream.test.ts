@@ -7,9 +7,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import type { BotDreamResult } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
+import { applyThreadLifecycleEvent } from "./eventSync.ts";
 import { ensureMainBotInStateDir } from "./registry.ts";
 import {
   DEFAULT_DREAM_POLICY,
@@ -383,14 +385,19 @@ describe("a whole dream", () => {
           refreshInstructions: Effect.sync(() => {
             refreshed += 1;
           }),
-          // The background check is not what this test is about.
-          policy: { checkEveryMs: 24 * hour, minIntervalMs: 24 * hour },
+          policy: { checkEveryMs: hour / 6, minIntervalMs: 24 * hour },
         },
       );
-      // A server start counts as activity, so the worker's first check waits for the user to go idle.
-      yield* Effect.yieldNow;
+      yield* TestClock.adjust(hour / 3);
+      yield* applyThreadLifecycleEvent(
+        { stateDir, store, orchestration },
+        { type: "user_message", threadId: "home", messageId: "2", text: "周报写好了吗？" },
+        undefined,
+        dream,
+      );
+      yield* TestClock.adjust(hour / 6);
       expect(launched).toHaveLength(0);
-      expect(yield* dream.dreamNow).toBe(true);
+      yield* TestClock.adjust(hour / 3);
       expect(yield* dream.dreamNow).toBe(false);
       expect(launched).toHaveLength(1);
       expect(launched[0]?.title).toMatch(/^Dream: memory \d{4}-\d{2}-\d{2}$/);
