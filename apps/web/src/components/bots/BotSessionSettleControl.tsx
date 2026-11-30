@@ -112,20 +112,18 @@ export function ThreadSettleButton({
 }
 
 export function BotSessionChipActions({
-  enabled,
   threadRef,
   children,
 }: {
-  readonly enabled: boolean;
   readonly threadRef: ScopedThreadRef;
   readonly children: ReactNode;
 }) {
-  const shell = useThreadShell(enabled ? threadRef : null);
+  const shell = useThreadShell(threadRef);
   const receipts = useBotReceipts(
     useEnvironmentHttpBaseUrl(threadRef.environmentId),
-    enabled && shell !== null,
+    shell !== null,
   );
-  if (!enabled || shell === null) return children;
+  if (shell === null) return children;
   const status = resolveBotTicketStatus(shell, receipts.get(threadRef.threadId));
   if (status !== "done" && status !== "settled") return children;
   const settled = status === "settled";

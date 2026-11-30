@@ -92,12 +92,9 @@ export function ThreadContextChip(props: {
       </ThreadHoverCardPopup>
     </Tooltip>
   );
-  return (
-    <BotSessionChipActions
-      enabled={!!botSession && !props.unreadable && !!props.copyMarkdown}
-      threadRef={{ environmentId, threadId }}
-    >
-      {chip}
-    </BotSessionChipActions>
+  return botSession && !props.unreadable && props.copyMarkdown ? (
+    <BotSessionChipActions threadRef={{ environmentId, threadId }}>{chip}</BotSessionChipActions>
+  ) : (
+    chip
   );
 }
