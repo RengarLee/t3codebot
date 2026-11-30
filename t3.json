@@ -15,6 +15,11 @@
       "stopOnSettle": true
     },
     {
+      "name": "Publish Local Desktop",
+      "command": "node scripts/local-desktop.ts publish-background",
+      "icon": "play"
+    },
+    {
       "name": "Setup Worktree",
       "command": "node scripts/setup-worktree.ts",
       "icon": "configure",
