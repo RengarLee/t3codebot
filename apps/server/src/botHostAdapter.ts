@@ -130,11 +130,20 @@ export function mapDomainEvent(
         type: "thread_changed",
         threadId: event.threadId,
         projectId: event.payload.projectId,
-        change: event.type === "thread.snoozed" ? "snoozed" :
-          event.type === "thread.unsnoozed" ? "unsnoozed" :
-          event.type === "thread.created" ? "created" :
-          event.type === "thread.metadata-updated" ? "metadata" : "disposition",
-        snoozedUntil: event.payload.snoozedUntil == null ? null : DateTime.formatIso(event.payload.snoozedUntil),
+        change:
+          event.type === "thread.snoozed"
+            ? "snoozed"
+            : event.type === "thread.unsnoozed"
+              ? "unsnoozed"
+              : event.type === "thread.created"
+                ? "created"
+                : event.type === "thread.metadata-updated"
+                  ? "metadata"
+                  : "disposition",
+        snoozedUntil:
+          event.payload.snoozedUntil == null
+            ? null
+            : DateTime.formatIso(event.payload.snoozedUntil),
         occurredAt: DateTime.formatIso(event.occurredAt),
       };
   }

@@ -39,7 +39,7 @@ import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
-import { readOpenBotReceipts } from "./openSessions.ts";
+import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
 import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
@@ -176,6 +176,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     if (homeDeps !== null) {
+      yield* writeOpenSessionLedger(homeDeps).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("bot ledger startup failed", { cause })),
+      );
       yield* startBotEventSyncWorker(homeDeps, skillReview);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock

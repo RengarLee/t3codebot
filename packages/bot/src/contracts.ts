@@ -165,12 +165,12 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
     outcome: {
       type: "string",
       description:
-        "Concise 1-2 sentence takeaway (under 200 chars): what happened or what is needed. Keep full details in the session thread or files.",
+        "About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
     },
     artifacts: {
       type: "array",
       items: { type: "string" },
-      description: "Paths or links to what the session produced. Empty when none.",
+      description: "Absolute file paths or URLs for what the session produced. Empty when none.",
     },
   },
 } as const;

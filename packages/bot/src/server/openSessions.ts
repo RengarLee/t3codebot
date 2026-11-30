@@ -1,7 +1,10 @@
 import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
 
-import { SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
+import { MAIN_BOT_ID, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
+import { writeFileIfChanged } from "./registry.ts";
+import { resolveBotStoragePaths } from "./storage.ts";
 
 export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (deps: BotHomeDeps) {
   const homes = yield* deps.store.getHomesByBot();
@@ -13,13 +16,50 @@ export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (
   );
 });
 
-export const readOpenBotReceipts = Effect.fn("bot.readOpenReceipts")(function* (deps: BotHomeDeps) {
+const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (deps: BotHomeDeps) {
   const threads = yield* readOpenBotSessions(deps);
-  if (threads.length === 0) return [];
+  if (threads.length === 0) return { threads, receipts: [] };
   const ids = threads.map((thread) => thread.threadId);
   const homes = yield* deps.store.getHomesByBot();
   const receipts = yield* Effect.forEach([...homes.keys()], (botId) =>
     deps.store.listSessionReceipts(botId, ids),
   );
-  return receipts.flat();
+  return { threads, receipts: receipts.flat() };
+});
+
+export const readOpenBotReceipts = (deps: BotHomeDeps) =>
+  readOpenSnapshot(deps).pipe(Effect.map(({ receipts }) => receipts));
+
+export function formatSessionLink(threadId: string, title: string) {
+  const safeTitle = title.replaceAll(/\r?\n/g, " ").replaceAll("[", "(").replaceAll("]", ")");
+  return `[${safeTitle}](t3-thread://v1/${threadId})`;
+}
+
+export const writeOpenSessionLedger = Effect.fn("bot.writeOpenSessionLedger")(function* (
+  deps: BotHomeDeps,
+) {
+  const path = yield* Path.Path;
+  const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
+  const { threads, receipts } = yield* readOpenSnapshot(deps);
+  const byThread = new Map(receipts.map((receipt) => [receipt.threadId, receipt]));
+  const rows = [...threads]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .map((thread) => {
+      const receipt = byThread.get(thread.threadId);
+      const runStatus = thread.runStatus ?? "idle";
+      const isLive = ["preparing", "queued", "starting", "running", "waiting"].includes(runStatus);
+      const status = isLive || runStatus === "failed" ? runStatus : (receipt?.status ?? runStatus);
+      const details = receipt?.outcome.trim().replaceAll(/\s+/g, " ").slice(0, 800);
+      return [
+        `- ${formatSessionLink(thread.threadId, thread.title)}`,
+        status,
+        `updated ${thread.updatedAt}`,
+        ...(thread.snoozedUntil === null ? [] : [`snoozed until ${thread.snoozedUntil}`]),
+        ...(details ? [details] : []),
+      ].join(" · ");
+    });
+  yield* writeFileIfChanged(
+    path.join(directory, MAIN_BOT_ID, "workspace", "OPEN_SESSIONS.md"),
+    ["# Open sessions", "", ...(rows.length === 0 ? ["None."] : rows), ""].join("\n"),
+  );
 });

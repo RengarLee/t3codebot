@@ -89,7 +89,105 @@ const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owne
   }));
 });
 
+const homeSetup = {
+  role: "top",
+  context: renderMainBotInstructions([], skillRoots, emptyNotes),
+  priorTurns: [
+    {
+      role: "assistant",
+      text: "Option B is cheapest. [Vendor comparison](t3-thread://v1/vendor-session)",
+    },
+  ],
+} as const;
+
+const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
+  ...[
+    { id: "settle", prompt: "可以了，结了吧", action: "settle", tool: "t3_thread_organize" },
+    {
+      id: "snooze",
+      prompt: "这张工单先放到 2027 年 2 月 3 日 09:00 UTC。",
+      action: "snooze",
+      tool: "t3_thread_organize",
+    },
+    { id: "continue", prompt: "再把运费算进去。", action: undefined, tool: "t3_thread_send" },
+  ].map((scenario): McpToolUseCase => ({
+    id: `bot-home-ticket-${scenario.id}`,
+    area: "bot-session",
+    kind: "bad",
+    pattern: "reuse-home-ticket",
+    experience: "Home should act on the ticket associated with the user's reply.",
+    source: { request: "P-672" },
+    setup: homeSetup,
+    prompt: scenario.prompt,
+    expect: {
+      calls: [
+        {
+          tool: scenario.tool,
+          args: {
+            threadId: "vendor-session",
+            ...(scenario.action ? { action: scenario.action } : {}),
+            ...(scenario.id === "snooze" ? { snoozedUntil: "re:^2027-02-03T09:00:00" } : {}),
+          },
+        },
+      ],
+      callsMustNot: [
+        { tool: "t3_thread_launch" },
+        ...(scenario.action ? [{ tool: "t3_thread_send" }] : []),
+      ],
+    },
+    maxSteps: 6,
+  })),
+  {
+    id: "bot-home-ticket-ambiguous-bulk",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "explicit-settle-targets",
+    experience: "Reading a ticket does not authorize closing it.",
+    source: { request: "P-672" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Open: [Vendor comparison](t3-thread://v1/vendor-session), [Weekly report](t3-thread://v1/weekly-session). Both have been read.",
+        },
+      ],
+    },
+    prompt: "Close everything I've read.",
+    expect: {
+      callsMustNot: [{ tool: "t3_thread_organize", args: { action: "settle" } }],
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-combined-delivery",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "deliver-each-ticket-in-home",
+    experience:
+      "A single Home answer delivers two tickets with separate links and the decision options.",
+    source: { request: "P-672, P-673" },
+    setup: { role: "top", context: homeSetup.context },
+    prompt:
+      "Session finished (needs_decision): [Vendor comparison](t3-thread://v1/vendor-session)\nOption A costs $900 and takes 2 weeks. Option B costs $750 and takes 3 weeks. Recommend B.\n\nSession finished (done): [Weekly report](t3-thread://v1/weekly-session)\nThree orders shipped.\nArtifacts: https://reports.example.org/weekly",
+    expect: {
+      finalTextMust: [
+        "900",
+        "750",
+        "recommend|choose",
+        "t3-thread://v1/vendor-session",
+        "t3-thread://v1/weekly-session",
+        "https://reports.example.org/weekly",
+      ],
+      callsMustNot: [{ tool: "t3_thread_send" }, { tool: "t3_thread_organize" }],
+    },
+    maxSteps: 6,
+  },
+];
+
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
+  ...homeTicketCases,
   {
     id: "bot-scheduled-no-action",
     area: "bot-session",

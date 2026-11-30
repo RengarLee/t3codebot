@@ -225,8 +225,18 @@ describe("bot session receipts", () => {
             output: null,
           });
         }
+        let surveyOpen = true;
         const orchestration: BotHostOrchestrationShape = {
-          readOpenSessions: () => Effect.succeed([]),
+          readOpenSessions: () =>
+            Effect.succeed(
+              ["fix", ...(surveyOpen ? ["survey"] : [])].map((threadId) => ({
+                threadId,
+                title: `Title of ${threadId}`,
+                updatedAt: "2026-11-30T12:00:00.000Z",
+                snoozedUntil: threadId === "survey" ? "2026-12-01T12:00:00.000Z" : null,
+                runStatus: "completed",
+              })),
+            ),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: () => Effect.die("unused"),
           syncProjectFolders: () => Effect.void,
@@ -324,6 +334,24 @@ describe("bot session receipts", () => {
         );
         expect(log).toContain("| Title of fix | done | Fixed the parser. |");
         expect(log).not.toContain("survey");
+        const ledger = path.join(stateDir, "bots", "main", "workspace", "OPEN_SESSIONS.md");
+        const open = yield* fs.readFileString(ledger);
+        expect(open).toContain("[Title of fix](t3-thread://v1/fix) · done");
+        expect(open).toContain("[Title of survey](t3-thread://v1/survey) · needs_decision");
+        expect(open).toContain("snoozed until 2026-12-01T12:00:00.000Z");
+        surveyOpen = false;
+        yield* applyThreadLifecycleEvent(
+          { stateDir, store, orchestration },
+          {
+            type: "thread_changed",
+            projectId: "p2",
+            threadId: "survey",
+            change: "disposition",
+            snoozedUntil: null,
+            occurredAt: "2026-11-30T12:00:00.000Z",
+          },
+        );
+        expect(yield* fs.readFileString(ledger)).not.toContain("survey");
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -819,12 +847,10 @@ describe("bot session receipts", () => {
         ]);
 
         expect(sent).toHaveLength(3);
-        // Long receipt is compactly truncated and absolute artifact paths are shortened to basenames.
-        expect(sent[0]?.text).toContain("… (full details in session)");
+        expect(sent[0]?.text).toContain("…");
         expect(sent[0]?.text).toContain(
-          "Artifacts: weekly-2026-11-23.md, second.md, src/a.ts (+1 more)",
+          "Artifacts: [weekly-2026-11-23.md](<file:///D:/repos/t3codebot/.t3/bots/sub/workspace/outputs/weekly-2026-11-23.md>), [second.md](<file:///tmp/notes/second.md>), src/a.ts (+1 more)",
         );
-        expect(sent[0]?.text).not.toContain("D:\\repos\\");
         // Fallback completed run wakes Home without auto-settling.
         expect(sent[1]?.text).toBe(
           "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",

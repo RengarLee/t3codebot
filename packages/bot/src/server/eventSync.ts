@@ -14,6 +14,7 @@ import {
 } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
+import { formatSessionLink, writeOpenSessionLedger } from "./openSessions.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
 import type { SkillReviewService } from "./skillReview.ts";
@@ -26,38 +27,35 @@ const decodeReceipt = Schema.decodeUnknownOption(BotSessionReceiptSchema);
 const decodeSubBotSpec = Schema.decodeUnknownOption(BotSubBotSpecSchema);
 const decodeWorkingFoldersUpdate = Schema.decodeUnknownOption(BotWorkingFoldersUpdateSchema);
 
-const MAX_HOME_RECEIPT_OUTCOME_CHARS = 240;
 const MAX_HOME_RECEIPT_ARTIFACTS = 3;
 
-function formatSessionLink(threadId: string, title: string): string {
-  const safeTitle = title.replaceAll(/\r?\n/g, " ").replaceAll("[", "(").replaceAll("]", ")");
-  return `[${safeTitle}](t3-thread://v1/${threadId})`;
-}
-
-function compactTextForHome(raw: string): { readonly text: string; readonly truncated: boolean } {
-  const normalized = raw.replaceAll(/\s+/g, " ").trim();
-  if (normalized.length <= MAX_HOME_RECEIPT_OUTCOME_CHARS) {
-    return { text: normalized, truncated: false };
-  }
-  const clipped = normalized.slice(0, MAX_HOME_RECEIPT_OUTCOME_CHARS - 1).trimEnd();
-  return { text: `${clipped}…`, truncated: true };
+function compactTextForHome(receipt: BotSessionReceipt): string {
+  const text = receipt.outcome.trim();
+  const limit = receipt.status === "needs_decision" || receipt.status === "blocked" ? 800 : 300;
+  return text.length <= limit ? text : `${text.slice(0, limit - 1).trimEnd()}…`;
 }
 
 function formatArtifactLabel(rawArtifact: string): string {
   const artifact = rawArtifact.trim();
-  if (/^https?:\/\//i.test(artifact)) return artifact;
-  const isAbsolutePath = /^(?:[A-Za-z]:[\\/]|\/)/.test(artifact);
-  if (!isAbsolutePath && artifact.length <= 48) return artifact;
-  const segments = artifact.split(/[\\/]+/).filter(Boolean);
-  return segments.at(-1) ?? artifact;
+  const drivePath = /^[A-Za-z]:[\\/]/.test(artifact);
+  if (!drivePath && !artifact.startsWith("/")) return artifact;
+  const normalized = drivePath ? `/${artifact.replaceAll("\\", "/")}` : artifact;
+  const href = `file://${encodeURI(normalized).replaceAll("#", "%23").replaceAll("?", "%3F")}`;
+  const label =
+    artifact
+      .split(/[\\/]+/)
+      .at(-1)
+      ?.replaceAll("[", "(")
+      .replaceAll("]", ")") ?? artifact;
+  return `[${label}](<${href}>)`;
 }
 
 function formatReceiptForHome(threadId: string, title: string, receipt: BotSessionReceipt): string {
   const link = formatSessionLink(threadId, title);
-  const { text: summary, truncated } = compactTextForHome(receipt.outcome);
+  const summary = compactTextForHome(receipt);
   const lines = [`Session finished (${receipt.status}): ${link}`];
   if (summary.length > 0) {
-    lines.push(truncated ? `${summary} (full details in session)` : summary);
+    lines.push(summary);
   }
   if (receipt.artifacts.length > 0) {
     const shown = receipt.artifacts.slice(0, MAX_HOME_RECEIPT_ARTIFACTS).map(formatArtifactLabel);
@@ -169,6 +167,14 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
 ) {
+  if (event.type === "thread_changed") {
+    const homes = yield* deps.store.getHomesByBot();
+    if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
+      yield* writeOpenSessionLedger(deps);
+    }
+    return false;
+  }
+
   // A background review's own thread sits in the bot's project but is nobody's session: it never
   // reaches the receipt logic below, so it cannot wake Home or be settled as a finished task.
   if (isReviewRelevant(event)) {
@@ -199,6 +205,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
       if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
+      yield* writeOpenSessionLedger(deps);
       if (receipt.value.status === "waiting_user") return true;
       yield* deps.orchestration.sendMessage({
         threadId: session.homeThreadId,
@@ -317,6 +324,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
   const receipt = decodeReceipt(latest.output);
   if (receipt._tag === "Some") {
+    yield* writeOpenSessionLedger(deps);
     return false;
   }
 
@@ -351,6 +359,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     } satisfies BotSessionReceipt;
     if (latest.isLatestRun) {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
+      yield* writeOpenSessionLedger(deps);
     }
     yield* deps.orchestration.sendMessage({
       threadId: session.homeThreadId,
@@ -374,6 +383,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   } satisfies BotSessionReceipt;
   if (latest.isLatestRun) {
     yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
+    yield* writeOpenSessionLedger(deps);
   }
   yield* deps.orchestration.sendMessage({
     threadId: session.homeThreadId,
