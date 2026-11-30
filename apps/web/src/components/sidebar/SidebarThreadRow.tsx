@@ -64,6 +64,7 @@ import {
   memo,
   useRef,
   useState,
+  type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -602,6 +603,15 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
 
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
+  embedded?: {
+    status?: (Parameters<typeof TopStatusIcon>[0] & { label: string }) | null | undefined;
+    actions?: ReactNode;
+    tooltip?: ReactNode;
+    events?: Pick<
+      ComponentProps<"div">,
+      "onMouseDown" | "onAuxClick" | "onKeyDown" | "onContextMenu"
+    >;
+  };
   // "folder" is a one-line row inside a boring sidebar project folder;
   // "folder-multiline" adds the card's environment and PR line under it.
   variant: "card" | "slim" | "folder" | "folder-multiline";
@@ -701,7 +711,7 @@ function ThreadRenameInput(props: {
   );
 }
 
-const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
+export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
   const messages = useMessages();
   const {
@@ -809,12 +819,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     thread.settledOverride !== "settled";
   const shouldRecede = shouldRecedeSidebarThread({
     status,
-    isUnread,
+    isUnread: isUnread || props.embedded?.status != null,
     isWoke,
     isActive: props.isActive,
     isSelected,
   });
-  const topStatus =
+  const nativeTopStatus =
     status === "preparing" || status === "working"
       ? {
           label:
@@ -875,6 +885,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                           className: "text-success-foreground",
                         }
                       : null;
+  const topStatus = props.embedded?.status === undefined ? nativeTopStatus : props.embedded.status;
   const isWokeStatus = topStatus?.icon === "woke";
 
   const branchMismatch = resolveLocalCheckoutBranchMismatch({
@@ -1345,7 +1356,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                 ref={rowRef}
                 role="button"
                 tabIndex={0}
-                data-sidebar-row={threadKey}
+                data-sidebar-row={props.embedded ? undefined : threadKey}
                 data-sidebar-parent={props.navigationParent}
                 aria-label={accessibility.label}
                 aria-current={accessibility.current}
@@ -1357,15 +1368,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                     ? "flex flex-col justify-center px-2.5 py-1.5"
                     : "flex h-9 items-center gap-2.5 px-2.5",
                   // Lines titles up with the folder name, past its chevron and icon.
-                  inFolder && "ps-9",
+                  inFolder && !props.embedded && "ps-9",
                 )}
                 onClick={handleClick}
                 onPointerEnter={intentPrefetch.onPointerEnter}
                 onPointerLeave={intentPrefetch.onPointerLeave}
                 onPointerDown={intentPrefetch.onPointerDown}
-                onDoubleClick={handleDoubleClick}
+                onDoubleClick={props.embedded ? undefined : handleDoubleClick}
                 onKeyDown={handleKeyDown}
                 onContextMenu={handleContextMenu}
+                {...props.embedded?.events}
               />
             }
           >
@@ -1408,7 +1420,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                   <span
                     className={cn(
                       "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
-                      !isWoke && "group-any-hover/sidebar-row:opacity-0",
+                      !props.embedded && !isWoke && "group-any-hover/sidebar-row:opacity-0",
                     )}
                   >
                     {pendingSync ? (
@@ -1529,10 +1541,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                 </span>
               )}
               {props.sweepAction !== null ? dragDestination : null}
+              {props.embedded?.actions}
             </div>
             {multiline ? metaLine : null}
           </TooltipTrigger>
-          {detailsTooltip}
+          {props.embedded?.tooltip ?? detailsTooltip}
         </Tooltip>
       </li>
     );
