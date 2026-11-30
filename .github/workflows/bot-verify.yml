@@ -208,7 +208,7 @@ jobs:
           save-pnpm-store: false
 
       - name: Typecheck workspace (excluding mobile)
-        run: vp run -r --cache --parallel --concurrency-limit 4 --filter '!@t3tools/mobile' typecheck
+        run: vp run --cache --parallel --concurrency-limit 4 --filter '!@t3tools/monorepo' --filter '!@t3tools/mobile' typecheck
 
       - name: Run @t3tools/bot unit tests
         run: vp run --filter @t3tools/bot test
