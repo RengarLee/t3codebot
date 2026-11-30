@@ -33,15 +33,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # PRs targeting `dev` run only the test suites affected by the diff (via
-  # `.github/actions/ci-changes`), always skipping `@t3tools/mobile`. PRs to
-  # `main`, nightly upstream syncs, and release calls run all non-mobile suites.
+  # PRs targeting `dev` use `.github/actions/ci-changes` and always skip
+  # `@t3tools/mobile`. Pure bot-scoped PRs run targeted bot unit/web/adapter
+  # suites plus full-stack E2E instead of all 1,200+ upstream server/web tests.
+  # PRs to `main`, nightly upstream syncs, and releases run all non-mobile suites.
   changes:
     name: Detect Affected Checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      bot_only: ${{ steps.resolve.outputs.bot_only }}
       run_typecheck: ${{ steps.resolve.outputs.run_typecheck }}
+      run_bot_web: ${{ steps.resolve.outputs.run_bot_web }}
       run_e2e: ${{ steps.resolve.outputs.run_e2e }}
       run_web: ${{ steps.resolve.outputs.run_web }}
       run_server: ${{ steps.resolve.outputs.run_server }}
@@ -84,10 +87,19 @@ jobs:
         run: |
           set -euo pipefail
 
+          is_bot_scoped_path() {
+            local file="$1"
+            [[ "${file##*/}" != "package.json" ]] || return 1
+            [[ "$file" =~ ^(packages/bot/|apps/web/src/components/bots/|docs/bot/|\.agents/skills/verify-t3code/) ]] && return 0
+            [[ "$file" =~ ^(apps/web/src/components/settings/BotsSettingsPanel\.tsx|apps/web/src/components/sidebar/SidebarBotsBar\.tsx|apps/web/src/routes/_chat\.settings\.bots\.tsx|apps/server/src/botHostAdapter(\.test)?\.ts|scripts/bot-[^/]+\.ts|scripts/scenarios/bot-[^/]+\.e2e\.ts|\.(agents|claude)/rules/bot-[^/]+\.md|evals/mcp-tool-use/botSessionCases\.ts)$ ]] && return 0
+            return 1
+          }
+
+          bot_only="false"
+          run_bot_web="false"
+
           if [[ "$EVENT_NAME" == "pull_request" && "$BASE_REF" == "dev" ]]; then
             run_typecheck="${DETECT_TYPECHECK:-true}"
-            run_web="${DETECT_TEST_WEB:-true}"
-            run_server="${DETECT_TEST_SERVER:-true}"
 
             run_e2e="false"
             if [[ "${DETECT_BUILD:-true}" != "false" ]] \
@@ -96,28 +108,61 @@ jobs:
               run_e2e="true"
             fi
 
-            run_packages="false"
-            test_packages=""
-            needs_desktop_env="false"
-            if [[ "${DETECT_TEST:-true}" != "false" ]]; then
-              if [[ -z "${DETECT_TEST_PACKAGES:-}" ]]; then
+            has_eval_change="false"
+            if [[ -s "$RUNNER_TEMP/changed-paths" ]]; then
+              bot_only="true"
+              while IFS= read -r changed_file; do
+                [[ -z "$changed_file" ]] && continue
+                if [[ "$changed_file" == evals/* ]]; then
+                  has_eval_change="true"
+                fi
+                if ! is_bot_scoped_path "$changed_file"; then
+                  bot_only="false"
+                  break
+                fi
+              done < "$RUNNER_TEMP/changed-paths"
+            fi
+
+            if [[ "$bot_only" == "true" ]]; then
+              run_web="false"
+              run_server="false"
+              if [[ "${DETECT_TEST_WEB:-false}" != "false" ]]; then
+                run_bot_web="true"
+              fi
+              run_packages="false"
+              test_packages=""
+              needs_desktop_env="false"
+              if [[ "$has_eval_change" == "true" ]]; then
                 run_packages="true"
-                needs_desktop_env="true"
-              else
-                filtered=()
-                for pkg in $DETECT_TEST_PACKAGES; do
-                  # Mobile is not maintained in this fork; @t3tools/bot runs in typecheck_and_bot_tests.
-                  if [[ "$pkg" == "@t3tools/mobile" || "$pkg" == "@t3tools/bot" ]]; then
-                    continue
-                  fi
-                  filtered+=("$pkg")
-                  if [[ "$pkg" == "@t3tools/desktop" ]]; then
-                    needs_desktop_env="true"
-                  fi
-                done
-                if [[ ${#filtered[@]} -gt 0 ]]; then
+                test_packages="@t3tools/evals"
+              fi
+            else
+              run_web="${DETECT_TEST_WEB:-true}"
+              run_server="${DETECT_TEST_SERVER:-true}"
+
+              run_packages="false"
+              test_packages=""
+              needs_desktop_env="false"
+              if [[ "${DETECT_TEST:-true}" != "false" ]]; then
+                if [[ -z "${DETECT_TEST_PACKAGES:-}" ]]; then
                   run_packages="true"
-                  test_packages="${filtered[*]}"
+                  needs_desktop_env="true"
+                else
+                  filtered=()
+                  for pkg in $DETECT_TEST_PACKAGES; do
+                    # Mobile is not maintained in this fork; @t3tools/bot runs in typecheck_and_bot_tests.
+                    if [[ "$pkg" == "@t3tools/mobile" || "$pkg" == "@t3tools/bot" ]]; then
+                      continue
+                    fi
+                    filtered+=("$pkg")
+                    if [[ "$pkg" == "@t3tools/desktop" ]]; then
+                      needs_desktop_env="true"
+                    fi
+                  done
+                  if [[ ${#filtered[@]} -gt 0 ]]; then
+                    run_packages="true"
+                    test_packages="${filtered[*]}"
+                  fi
                 fi
               fi
             fi
@@ -136,7 +181,9 @@ jobs:
           fi
 
           {
+            echo "bot_only=$bot_only"
             echo "run_typecheck=$run_typecheck"
+            echo "run_bot_web=$run_bot_web"
             echo "run_e2e=$run_e2e"
             echo "run_web=$run_web"
             echo "run_server=$run_server"
@@ -216,11 +263,60 @@ jobs:
       - name: Run bot automation & glue unit tests
         run: |
           vp test run \
+            apps/server/src/botHostAdapter.test.ts \
             scripts/bot-check-footprint.test.ts \
             scripts/bot-release-version.test.ts \
             scripts/bot-upstream-sync.test.ts \
             packages/shared/src/cliRelease.test.ts \
             apps/web/src/components/settings/settingsSearch.test.ts
+
+  bot_web_tests:
+    name: Bot Web Tests
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_bot_web == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref || '' }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium for bot web browser tests
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
+
+      - name: Run bot web unit & browser tests
+        run: vp run --filter @t3tools/web test src/components/bots
 
   e2e_scenarios:
     name: Full-Stack E2E Scenarios
@@ -485,6 +581,7 @@ jobs:
         changes,
         footprint_and_quality,
         typecheck_and_bot_tests,
+        bot_web_tests,
         e2e_scenarios,
         web_tests,
         server_tests,
@@ -507,6 +604,7 @@ jobs:
             and (.changes.outputs as $g |
               {
                 typecheck_and_bot_tests: $g.run_typecheck,
+                bot_web_tests: $g.run_bot_web,
                 e2e_scenarios: $g.run_e2e,
                 web_tests: $g.run_web,
                 server_tests: $g.run_server,
