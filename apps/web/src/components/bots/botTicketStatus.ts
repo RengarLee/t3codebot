@@ -1,5 +1,4 @@
 import { SKILL_REVIEW_TITLE_PREFIX, type BotSessionReceipt } from "@t3tools/bot/contracts";
-import type { BotMessageKey } from "@t3tools/bot/web/i18n";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
 import { resolveSidebarThreadStatus } from "../Sidebar.logic";
@@ -31,13 +30,6 @@ export function isBotTicketSnoozed(
 ) {
   return thread.snoozedUntil != null && Date.parse(thread.snoozedUntil) > now;
 }
-
-export const BOT_TICKET_LABELS = {
-  blocked: "bots.ticket.blocked",
-  needs_decision: "bots.ticket.needsDecision",
-  done: "bots.overview.done",
-  settled: "bots.overview.settled",
-} satisfies Partial<Record<BotTicketStatus, BotMessageKey>>;
 
 export function resolveBotTicketStatus(
   thread: Parameters<typeof resolveSidebarThreadStatus>[0] &

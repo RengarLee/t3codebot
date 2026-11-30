@@ -1,4 +1,3 @@
-import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { BotOverviewPanel, type BotOverviewDropdownRow } from "@t3tools/bot/web/BotOverviewPanel";
 import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
 import { MAIN_BOT_ID, type BotSessionReceiptView, type BotSummary } from "@t3tools/bot/contracts";
@@ -37,8 +36,12 @@ import { openSideThread } from "../../lib/sideChatPane";
 import { cn } from "../../lib/utils";
 import { requestWorkspaceFocus, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
-import { useThreadShellsForProjectRefs } from "../../state/entities";
-import { useEnvironmentHttpBaseUrl } from "../../state/environments";
+import { useProject, useThreadShellsForProjectRefs } from "../../state/entities";
+import {
+  useEnvironmentHttpBaseUrl,
+  useEnvironmentIdentities,
+  useEnvironmentMachines,
+} from "../../state/environments";
 import { useChatCanvas } from "../chat/ChatCanvasContext";
 import type { ThreadDetailsCard } from "../chat/ThreadDetailsCard";
 import { THREAD_DETAILS_CARD_GAP } from "../chat/threadDetailsCardLayout";
@@ -48,20 +51,18 @@ import {
 } from "../chat/threadDetailsPanelStyles";
 import { sortThreadsForSidebar, useSnoozeWakeClock } from "../Sidebar.logic";
 import { SidebarThreadRow } from "../sidebar/SidebarThreadRow";
-import { InlineButton } from "../ui/button";
 import { Popover, PopoverPopup } from "../ui/popover";
 import { ScrollArea } from "../ui/scroll-area";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { TooltipPopup } from "../ui/tooltip";
 
 import {
-  BOT_TICKET_LABELS,
   BOT_TICKET_PRIORITY,
   isBotTicketThread,
   isBotTicketSnoozed,
   resolveBotTicketStatus,
   type BotTicketStatus,
 } from "./botTicketStatus";
-import { ThreadSettleButton } from "./BotSessionSettleControl";
+import { useThreadSettleAction } from "./BotSessionSettleControl";
 import { botTicketActions } from "./botTicketActions";
 import { botDetailsPanelTitle } from "./botDetailsSurface";
 
@@ -256,7 +257,6 @@ function BotThreadDetails({
               outcome={receipts.get(thread.id)?.outcome}
               snoozed={isBotTicketSnoozed(thread, now)}
               current={thread.id === threadId}
-              onView={() => actions.open(thread)}
               onOpen={(targetId, intent) => {
                 onSelect();
                 if (intent === "primary") actions.select(thread, statuses.get(thread.id) ?? null);
@@ -272,6 +272,7 @@ function BotThreadDetails({
 }
 
 function BotSessionDropdownRow({ row }: { readonly row: BotOverviewDropdownRow }) {
+  const gt = useGT();
   return (
     <div className="flex flex-col">
       <button
@@ -285,7 +286,11 @@ function BotSessionDropdownRow({ row }: { readonly row: BotOverviewDropdownRow }
           row.open && "bg-black/[0.035] dark:bg-white/[0.08]",
         )}
       >
-        <span className="min-w-0 flex-1 truncate">{row.label}</span>
+        <span className="min-w-0 flex-1 truncate">
+          {row.kind === "working"
+            ? gt("Working", { $context: "sidebar section" })
+            : gt("Settled", { $context: "sidebar section" })}
+        </span>
         <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
           <BotSessionStatusPills
             attentionCount={0}
@@ -401,12 +406,13 @@ function BotDetailsCard({
           {...detailsArea}
           data-workspace-focus-key={`details:${environmentId}:${threadId}`}
           className={cn(
-            "absolute z-20 w-92",
+            "absolute z-20",
             topInset > 0 && "transition-[top] duration-150 ease-out motion-reduce:transition-none",
           )}
           style={{
             right: placement.right,
             top: placement.y,
+            width: placement.width,
             maxHeight: height,
           }}
           data-density="full"
@@ -445,11 +451,8 @@ function BotDetailsCard({
 
 const ignoreSidebarAction = () => {};
 const sessionRowDefaults = {
-  variant: "folder",
-  settlementSupported: false,
   snoozeSupported: false,
   pinningSupported: false,
-  isPinned: false,
   dropVerb: null,
   dragOverPinned: false,
   sweepAction: null,
@@ -457,10 +460,6 @@ const sessionRowDefaults = {
   wokeAt: null,
   readOpensPullRequestsInRightPanel: () => false,
   jumpLabel: null,
-  environmentLabel: null,
-  environmentMachine: "server",
-  project: null,
-  projectDisplayName: null,
   providerEntryByInstanceId: new Map(),
   onStartRename: ignoreSidebarAction,
   onRenameTitleChange: ignoreSidebarAction,
@@ -469,14 +468,25 @@ const sessionRowDefaults = {
   isRenaming: false,
   renamingTitle: "",
   onContextMenu: ignoreSidebarAction,
-  onSettle: ignoreSidebarAction,
   onActionSweepStart: ignoreSidebarAction,
-  onUnsettle: ignoreSidebarAction,
   onSnooze: ignoreSidebarAction,
   onUnsnooze: ignoreSidebarAction,
   onUnpin: ignoreSidebarAction,
   onAcknowledgeWoke: ignoreSidebarAction,
 } satisfies Partial<ComponentProps<typeof SidebarThreadRow>>;
+
+const SIDEBAR_TICKET_STATUS: Partial<
+  Record<
+    BotTicketStatus,
+    NonNullable<ComponentProps<typeof SidebarThreadRow>["embedded"]>["status"]
+  >
+> = {
+  blocked: "waiting",
+  needs_decision: "input",
+  done: "done",
+  failed: "failed",
+  settled: "ready",
+};
 
 function BotSessionRow({
   thread,
@@ -484,56 +494,56 @@ function BotSessionRow({
   outcome,
   snoozed,
   current,
-  onView,
   onOpen,
 }: {
   readonly thread: EnvironmentThreadShell;
   readonly status: BotTicketStatus | null;
   readonly current: boolean;
   readonly onOpen: (threadId: ThreadId, intent: SideThreadOpenIntent) => void;
-  readonly onView: () => void;
   readonly outcome: string | undefined;
   readonly snoozed: boolean;
 }) {
-  const gt = useGT();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
-  const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
-  const t = createBotTranslator(locale);
+  const folderRows = useClientSettings((settings) => settings.boringSidebarEnabled);
+  const multiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
+  const project = useProject({ environmentId: thread.environmentId, projectId: thread.projectId });
+  const environmentLabel =
+    useEnvironmentIdentities().find(
+      (environment) => environment.environmentId === thread.environmentId,
+    )?.label ?? null;
+  const environmentMachine = useEnvironmentMachines().get(thread.environmentId) ?? "server";
   const trigger = useSideThreadTrigger();
   const { onClick, onKeyDown, ...events } = trigger((intent) => onOpen(thread.id, intent), {
     panel: true,
   });
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const settled = status === "settled";
-  const showView = status !== "approval" && status !== "input";
-  const showSettle = status === "done" || settled;
-  const statusOverride: NonNullable<ComponentProps<typeof SidebarThreadRow>["embedded"]>["status"] =
-    snoozed
-      ? { label: t("bots.ticket.snoozed"), icon: "waiting", className: "text-muted-foreground" }
-      : status === "blocked" || status === "needs_decision"
-        ? {
-            label: t(BOT_TICKET_LABELS[status]),
-            icon: "input",
-            className: "text-warning-foreground",
-          }
-        : status === "done"
-          ? { label: t(BOT_TICKET_LABELS.done), icon: "done", className: "text-success-foreground" }
-          : status === "failed"
-            ? {
-                label: gt("Failed", { $context: "thread status" }),
-                icon: "failed",
-                className: "text-error-foreground",
-              }
-            : settled
-              ? null
-              : undefined;
+  const { canOperate, pending, toggle } = useThreadSettleAction(threadRef, settled);
+  const statusOverride = snoozed || status === null ? undefined : SIDEBAR_TICKET_STATUS[status];
 
   return (
     <SidebarThreadRow
       {...sessionRowDefaults}
       thread={thread}
+      variant={
+        folderRows
+          ? multiline
+            ? "folder-multiline"
+            : "folder"
+          : settled || snoozed
+            ? "slim"
+            : "card"
+      }
+      project={project}
+      projectDisplayName={project?.title ?? null}
+      environmentLabel={environmentLabel}
+      environmentMachine={environmentMachine}
+      isPinned={thread.pinnedAt != null}
       timestampFormat={timestampFormat}
       variantAction={settled ? "unsettle" : "settle"}
+      settlementSupported={canOperate && !pending && (status === "done" || settled)}
+      onSettle={toggle}
+      onUnsettle={toggle}
       isActive={current}
       isRouteThread={current}
       onThreadClick={(event) => onClick?.(event)}
@@ -553,32 +563,6 @@ function BotSessionRow({
             onOpen(thread.id, "primary");
           },
         },
-        actions:
-          showView || showSettle ? (
-            <span className="flex shrink-0 items-center gap-1">
-              {showView ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <InlineButton
-                        aria-label={t("bots.ticket.open", { title: thread.title })}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onView();
-                        }}
-                      />
-                    }
-                  >
-                    <PanelRightOpenIcon aria-hidden className="size-3.5" />
-                  </TooltipTrigger>
-                  <TooltipPopup>{t("bots.ticket.view")}</TooltipPopup>
-                </Tooltip>
-              ) : null}
-              {showSettle ? (
-                <ThreadSettleButton threadRef={threadRef} settled={settled} compact />
-              ) : null}
-            </span>
-          ) : null,
       }}
     />
   );

@@ -604,8 +604,7 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   embedded?: {
-    status?: (Parameters<typeof TopStatusIcon>[0] & { label: string }) | null | undefined;
-    actions?: ReactNode;
+    status?: ReturnType<typeof resolveSidebarRowStatus> | "done" | undefined;
     tooltip?: ReactNode;
     events?: Pick<
       ComponentProps<"div">,
@@ -809,8 +808,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
     : null;
 
-  const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
+  const statusOverride = props.embedded?.status;
+  const isUnread =
+    statusOverride === "done" ||
+    (statusOverride !== "ready" && hasUnseenCompletion({ ...thread, lastVisitedAt }));
+  const status =
+    statusOverride === "done"
+      ? "ready"
+      : (statusOverride ?? resolveSidebarRowStatus({ ...thread, lastVisitedAt }));
+  const hideStatusOnHover = !props.embedded || props.settlementSupported;
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
   const wokeAtDate = props.wokeAt === null ? null : parseTimestampDate(props.wokeAt);
   const isWoke =
@@ -819,12 +825,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     thread.settledOverride !== "settled";
   const shouldRecede = shouldRecedeSidebarThread({
     status,
-    isUnread: isUnread || props.embedded?.status != null,
+    isUnread,
     isWoke,
     isActive: props.isActive,
     isSelected,
   });
-  const nativeTopStatus =
+  const topStatus =
     status === "preparing" || status === "working"
       ? {
           label:
@@ -885,7 +891,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                           className: "text-success-foreground",
                         }
                       : null;
-  const topStatus = props.embedded?.status === undefined ? nativeTopStatus : props.embedded.status;
   const isWokeStatus = topStatus?.icon === "woke";
 
   const branchMismatch = resolveLocalCheckoutBranchMismatch({
@@ -1420,7 +1425,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   <span
                     className={cn(
                       "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
-                      !props.embedded && !isWoke && "group-any-hover/sidebar-row:opacity-0",
+                      hideStatusOnHover && !isWoke && "group-any-hover/sidebar-row:opacity-0",
                     )}
                   >
                     {pendingSync ? (
@@ -1541,7 +1546,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 </span>
               )}
               {props.sweepAction !== null ? dragDestination : null}
-              {props.embedded?.actions}
             </div>
             {multiline ? metaLine : null}
           </TooltipTrigger>
@@ -1571,7 +1575,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               ref={rowRef}
               role="button"
               tabIndex={0}
-              data-sidebar-row={threadKey}
+              data-sidebar-row={props.embedded ? undefined : threadKey}
               data-sidebar-parent={props.navigationParent}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
@@ -1582,9 +1586,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               onPointerEnter={intentPrefetch.onPointerEnter}
               onPointerLeave={intentPrefetch.onPointerLeave}
               onPointerDown={intentPrefetch.onPointerDown}
-              onDoubleClick={handleDoubleClick}
+              onDoubleClick={props.embedded ? undefined : handleDoubleClick}
               onKeyDown={handleKeyDown}
               onContextMenu={handleContextMenu}
+              {...props.embedded?.events}
             />
           }
         >
@@ -1625,7 +1630,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     className={cn(
                       isWokeStatus
                         ? "pointer-events-auto"
-                        : "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0",
+                        : hideStatusOnHover &&
+                            "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0",
                       "flex items-center self-center justify-self-end tabular-nums text-secondary-label",
                       snoozeMenuOpen && "pointer-events-none absolute right-0 opacity-0",
                     )}
@@ -1739,7 +1745,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                             }
                           >
                             <CheckIcon className="size-3.5" />
-                            <T>Settle</T>
+                            {props.embedded ? null : <T>Settle</T>}
                           </TooltipTrigger>
                           <TooltipPopup>
                             <T>Settle thread</T>
@@ -1765,7 +1771,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {metaLine}
           </div>
         </TooltipTrigger>
-        {detailsTooltip}
+        {props.embedded?.tooltip ?? detailsTooltip}
       </Tooltip>
     </li>
   );

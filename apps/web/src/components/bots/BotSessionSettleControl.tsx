@@ -37,18 +37,8 @@ export function BotSessionFooterSettle({ threadRef }: { readonly threadRef: Scop
   );
 }
 
-export function ThreadSettleButton({
-  threadRef,
-  settled,
-  compact = false,
-}: {
-  readonly threadRef: ScopedThreadRef;
-  readonly settled: boolean;
-  readonly compact?: boolean;
-}) {
+export function useThreadSettleAction(threadRef: ScopedThreadRef, settled: boolean) {
   const gt = useGT();
-  const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
-  const t = createBotTranslator(locale);
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const settleThreadMutation = useOrchestrationCommand(threadEnvironment.settle, {
     reportFailure: false,
@@ -57,10 +47,8 @@ export function ThreadSettleButton({
     reportFailure: false,
   });
   const [pending, setPending] = useState(false);
-  if (!canOperate) return null;
-  const label = t(settled ? "bots.ticket.reopen" : "bots.ticket.confirm");
   const toggle = async () => {
-    if (pending) return;
+    if (pending || !canOperate) return;
     setPending(true);
     const key = scopedThreadKey(threadRef);
     ThreadUndo.invalidate("settle", key);
@@ -87,6 +75,23 @@ export function ThreadSettleButton({
       });
     }
   };
+  return { canOperate, pending, toggle };
+}
+
+export function ThreadSettleButton({
+  threadRef,
+  settled,
+  compact = false,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly settled: boolean;
+  readonly compact?: boolean;
+}) {
+  const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
+  const t = createBotTranslator(locale);
+  const { canOperate, pending, toggle } = useThreadSettleAction(threadRef, settled);
+  if (!canOperate) return null;
+  const label = t(settled ? "bots.ticket.reopen" : "bots.ticket.confirm");
   return (
     <Tooltip>
       <TooltipTrigger
