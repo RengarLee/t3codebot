@@ -113,6 +113,19 @@ export interface BotSessionReceiptRecord extends BotSessionReceipt {
   readonly receivedAt: string;
 }
 
+const HomeNoticeRow = Schema.Struct({
+  id: Schema.String,
+  threadId: Schema.String,
+  kind: Schema.Literals(["delivery", "urgent", "reminder"]),
+  title: Schema.String,
+  text: Schema.String,
+  outcome: Schema.Literals(["completed", "failed", "updated"]),
+  availableAt: Schema.Number,
+  batchId: Schema.NullOr(Schema.String),
+});
+const decodeHomeNotices = Schema.decodeUnknownSync(Schema.Array(HomeNoticeRow));
+export type BotHomeNotice = typeof HomeNoticeRow.Type;
+
 export class BotStoreError extends Schema.TaggedError<
   BotStoreError,
   { readonly brand: unique symbol }
@@ -140,7 +153,24 @@ export interface BotStoreShape {
   ) => Effect.Effect<void, BotStoreError>;
   readonly listSessionReceipts: (
     botId: string,
+    threadIds?: readonly string[],
   ) => Effect.Effect<ReadonlyArray<BotSessionReceiptRecord>, BotStoreError>;
+  readonly queueHomeNotice: (
+    notice: Omit<BotHomeNotice, "batchId">,
+  ) => Effect.Effect<void, BotStoreError>;
+  readonly readyHomeNotices: (
+    now: number,
+  ) => Effect.Effect<readonly BotHomeNotice[], BotStoreError>;
+  readonly reserveHomeNotices: (
+    batchId: string,
+    ids: readonly string[],
+  ) => Effect.Effect<void, BotStoreError>;
+  readonly finishHomeNotices: (ids: readonly string[]) => Effect.Effect<void, BotStoreError>;
+  readonly cancelHomeReminders: (
+    threadId: string,
+    availableAfter: number,
+    keepId?: string,
+  ) => Effect.Effect<void, BotStoreError>;
   /** Fails when `(scopeKey, skill, revision)` already exists, so two writers cannot both claim a number. */
   readonly insertSkillRevision: (
     input: NewSkillRevision,
@@ -419,6 +449,26 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
         created_at TEXT NOT NULL,
         PRIMARY KEY (scope_key, revision)
       );
+    `,
+  },
+  {
+    version: 9,
+    name: "home_notices",
+    sql: `
+      CREATE TABLE bot_home_notices (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('delivery', 'urgent', 'reminder')),
+        title TEXT NOT NULL,
+        text TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        available_at INTEGER NOT NULL,
+        batch_id TEXT,
+        finished INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX idx_bot_home_notices_pending ON bot_home_notices (available_at)
+        WHERE finished = 0;
+      CREATE INDEX idx_bot_home_notices_thread ON bot_home_notices (thread_id);
     `,
   },
 ];
@@ -753,16 +803,20 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       },
     ),
 
-    listSessionReceipts: (botId) =>
+    listSessionReceipts: (botId, threadIds) =>
       tryOp("listSessionReceipts", () => {
         const rows = db
           .prepare(
             `SELECT thread_id, status, outcome, artifacts_json, received_at
                FROM bot_session_receipts
               WHERE bot_id = ?
+                ${threadIds === undefined ? "" : "AND thread_id IN (SELECT value FROM json_each(?))"}
               ORDER BY received_at DESC`,
           )
-          .all(botId) as unknown as ReadonlyArray<{
+          .all(
+            botId,
+            ...(threadIds === undefined ? [] : [JSON.stringify(threadIds)]),
+          ) as unknown as ReadonlyArray<{
           thread_id: string;
           status: BotSessionReceipt["status"];
           outcome: string;
@@ -776,6 +830,72 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           artifacts: decodeArtifacts(row.artifacts_json),
           receivedAt: row.received_at,
         }));
+      }),
+
+    queueHomeNotice: (notice) =>
+      tryOp("queueHomeNotice", () => {
+        db.prepare(`
+          INSERT OR IGNORE INTO bot_home_notices
+            (id, thread_id, kind, title, text, outcome, available_at)
+          SELECT ?, ?, ?, ?, ?, ?, ?
+          WHERE ? = 'reminder' OR COALESCE((
+            SELECT text = ? AND outcome = ?
+            FROM bot_home_notices WHERE thread_id = ? AND kind != 'reminder'
+            ORDER BY rowid DESC LIMIT 1
+          ), 0) = 0
+        `).run(
+          notice.id,
+          notice.threadId,
+          notice.kind,
+          notice.title,
+          notice.text,
+          notice.outcome,
+          notice.availableAt,
+          notice.kind,
+          notice.text,
+          notice.outcome,
+          notice.threadId,
+        );
+      }),
+
+    readyHomeNotices: (now) =>
+      tryOp("readyHomeNotices", () =>
+        decodeHomeNotices(
+          db
+            .prepare(`
+          SELECT id, thread_id AS "threadId", kind, title, text, outcome,
+            available_at AS "availableAt", batch_id AS "batchId"
+          FROM bot_home_notices
+          WHERE finished = 0 AND (available_at <= ? OR kind = 'delivery')
+          ORDER BY available_at, rowid
+        `)
+            .all(now),
+        ),
+      ),
+
+    reserveHomeNotices: (batchId, ids) =>
+      tryOp("reserveHomeNotices", () => {
+        db.prepare(`
+          UPDATE bot_home_notices SET batch_id = ?
+          WHERE finished = 0 AND batch_id IS NULL AND id IN (SELECT value FROM json_each(?))
+        `).run(batchId, JSON.stringify(ids));
+      }),
+
+    finishHomeNotices: (ids) =>
+      tryOp("finishHomeNotices", () => {
+        db.prepare(`
+          UPDATE bot_home_notices SET finished = 1
+          WHERE id IN (SELECT value FROM json_each(?))
+        `).run(JSON.stringify(ids));
+      }),
+
+    cancelHomeReminders: (threadId, availableAfter, keepId) =>
+      tryOp("cancelHomeReminders", () => {
+        db.prepare(`
+          UPDATE bot_home_notices SET finished = 1
+          WHERE thread_id = ? AND kind = 'reminder' AND finished = 0
+            AND available_at > ? AND id IS NOT ?
+        `).run(threadId, availableAfter, keepId ?? null);
       }),
 
     insertSkillRevision: Effect.fn("bot.db.insertSkillRevision")(function* (input) {

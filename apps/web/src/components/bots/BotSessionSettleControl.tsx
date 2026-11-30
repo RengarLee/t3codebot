@@ -1,4 +1,5 @@
-import { useBotList } from "@t3tools/bot/web/botList";
+import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
+import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import {
@@ -9,10 +10,12 @@ import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import * as Option from "effect/Option";
 import { useGT } from "gt-react";
 import { CheckIcon, CheckCircle2Icon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 
+import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { cn } from "../../lib/utils";
 import { useThreadShell } from "../../state/entities";
+import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
@@ -20,6 +23,7 @@ import { InlineButton } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { isBotSessionThread } from "./useBotSessionChip";
+import { resolveBotTicketStatus } from "./botTicketStatus";
 
 export function BotSessionFooterSettle({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const shell = useThreadShell(threadRef);
@@ -33,15 +37,7 @@ export function BotSessionFooterSettle({ threadRef }: { readonly threadRef: Scop
   );
 }
 
-export function ThreadSettleButton({
-  threadRef,
-  settled,
-  compact = false,
-}: {
-  readonly threadRef: ScopedThreadRef;
-  readonly settled: boolean;
-  readonly compact?: boolean;
-}) {
+export function useThreadSettleAction(threadRef: ScopedThreadRef, settled: boolean) {
   const gt = useGT();
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const settleThreadMutation = useOrchestrationCommand(threadEnvironment.settle, {
@@ -51,10 +47,8 @@ export function ThreadSettleButton({
     reportFailure: false,
   });
   const [pending, setPending] = useState(false);
-  if (!canOperate) return null;
-  const label = settled ? gt("Un-settle thread") : gt("Settle thread");
   const toggle = async () => {
-    if (pending) return;
+    if (pending || !canOperate) return;
     setPending(true);
     const key = scopedThreadKey(threadRef);
     ThreadUndo.invalidate("settle", key);
@@ -81,6 +75,23 @@ export function ThreadSettleButton({
       });
     }
   };
+  return { canOperate, pending, toggle };
+}
+
+export function ThreadSettleButton({
+  threadRef,
+  settled,
+  compact = false,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly settled: boolean;
+  readonly compact?: boolean;
+}) {
+  const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
+  const t = createBotTranslator(locale);
+  const { canOperate, pending, toggle } = useThreadSettleAction(threadRef, settled);
+  if (!canOperate) return null;
+  const label = t(settled ? "bots.ticket.reopen" : "bots.ticket.confirm");
   return (
     <Tooltip>
       <TooltipTrigger
@@ -98,7 +109,7 @@ export function ThreadSettleButton({
         }
       >
         {settled ? <CheckCircle2Icon className="size-3.5" /> : <CheckIcon className="size-3.5" />}
-        {compact ? null : settled ? gt("Un-settle") : gt("Settle thread")}
+        {compact ? null : label}
       </TooltipTrigger>
       <TooltipPopup>{label}</TooltipPopup>
     </Tooltip>
@@ -106,25 +117,28 @@ export function ThreadSettleButton({
 }
 
 export function BotSessionChipActions({
-  enabled,
   threadRef,
   children,
 }: {
-  readonly enabled: boolean;
   readonly threadRef: ScopedThreadRef;
   readonly children: ReactNode;
 }) {
   const shell = useThreadShell(threadRef);
-  if (!enabled || !shell) return children;
-  const settled = shell.settledOverride === "settled";
+  const receipts = useBotReceipts(
+    useEnvironmentHttpBaseUrl(threadRef.environmentId),
+    shell !== null,
+  );
+  if (shell === null) return children;
+  const status = resolveBotTicketStatus(shell, receipts.get(threadRef.threadId));
+  if (status !== "done" && status !== "settled") return children;
+  const settled = status === "settled";
   return (
     <span className="group/bot-session inline-flex max-w-full items-center gap-1 align-baseline">
       {children}
       <span
         className={cn(
           "inline-flex shrink-0 text-muted-foreground",
-          !settled &&
-            "pointer-events-none opacity-0 group-hover/bot-session:pointer-events-auto group-hover/bot-session:opacity-100 group-focus-within/bot-session:pointer-events-auto group-focus-within/bot-session:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
+          settled && "opacity-55 hover:opacity-100 focus-within:opacity-100",
         )}
       >
         <ThreadSettleButton

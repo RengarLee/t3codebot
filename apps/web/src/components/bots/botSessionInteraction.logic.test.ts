@@ -3,6 +3,7 @@ import { MessageId, RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { deriveMessagesTimelineRows } from "../chat/MessagesTimeline.logic";
+import { isBotTicketSnoozed } from "./botTicketStatus";
 import { isBotSessionThread } from "./useBotSessionChip";
 
 type TimelineEntry = Parameters<typeof deriveMessagesTimelineRows>[0]["timelineEntries"][number];
@@ -10,6 +11,12 @@ type TimelineEntry = Parameters<typeof deriveMessagesTimelineRows>[0]["timelineE
 const at = (seconds: number) => `2026-11-23T00:00:${String(seconds).padStart(2, "0")}.000Z`;
 
 describe("bot session interaction", () => {
+  it("returns a snoozed ticket to the action list when its stored deadline passes", () => {
+    const thread = { snoozedUntil: at(20) };
+    expect(isBotTicketSnoozed(thread, Date.parse(at(19)))).toBe(true);
+    expect(isBotTicketSnoozed(thread, Date.parse(at(20)))).toBe(false);
+  });
+
   it("identifies one-off and sub-bot sessions while excluding Home", () => {
     const bots = [
       { projectId: "proj-main", homeThreadId: "thread-home" },

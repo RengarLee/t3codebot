@@ -17,6 +17,8 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
+  BOT_SESSION_RECEIPTS_ROUTE,
+  BotSessionReceiptsResponseSchema,
   BOT_SESSIONS_ROUTE,
   BotSessionsRequestSchema,
   BotSessionsResponseSchema,
@@ -35,8 +37,11 @@ import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
+import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
+import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
+import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import { makeSkillReview } from "./skillReview.ts";
@@ -94,6 +99,7 @@ const decodeUpdateWorkingFoldersRequest = Schema.decodeUnknownEffect(
 const decodeUpdateProfileRequest = Schema.decodeUnknownEffect(BotUpdateProfileRequestSchema);
 const decodeSessionsRequest = Schema.decodeUnknownEffect(BotSessionsRequestSchema);
 const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
+const encodeReceiptsResponse = Schema.encodeEffect(BotSessionReceiptsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
 
 /**
@@ -171,7 +177,12 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     if (homeDeps !== null) {
-      yield* startBotEventSyncWorker(homeDeps, skillReview);
+      yield* writeOpenSessionLedger(homeDeps).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("bot ledger startup failed", { cause })),
+      );
+      const notices = yield* makeHomeNoticeDelivery(homeDeps);
+      yield* notices.start;
+      yield* startBotEventSyncWorker(homeDeps, skillReview, notices);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))
@@ -227,6 +238,30 @@ export const botHttpRoutesLayer = Layer.unwrap(
           return jsonError("Session not found.", 404);
         const result = yield* homeDeps.orchestration.readSessions({ ...input.value, projectIds });
         return jsonOk(yield* encodeSessionsResponse(result));
+      }).pipe(
+        Effect.catchTags({
+          BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const receiptsRoute = addAuthorizedRoute(
+      "read",
+      "GET",
+      BOT_SESSION_RECEIPTS_ROUTE,
+      Effect.gen(function* () {
+        if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
+        const receipts = yield* readOpenBotReceipts(homeDeps);
+        return jsonOk(
+          yield* encodeReceiptsResponse(
+            receipts.map(({ receivedAt, ...receipt }) => ({
+              ...receipt,
+              threadId: ThreadId.make(receipt.threadId),
+              updatedAt: receivedAt,
+            })),
+          ),
+        );
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
@@ -445,6 +480,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       scheduleRoute(true),
       healthRoute,
       sessionsRoute,
+      receiptsRoute,
       listBotsRoute,
       homeRoute,
       workingFoldersRoute,

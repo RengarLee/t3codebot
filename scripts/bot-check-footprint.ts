@@ -102,6 +102,8 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/web/src/components/chat/MessagesTimeline.logic.ts": 10,
   "apps/web/src/components/chat/ThreadDetailsPanel.tsx": 6,
   "apps/web/src/components/Sidebar.tsx": 10,
+  // Hosts native sidebar rows in the Bot overview with receipt status and actions.
+  "apps/web/src/components/sidebar/SidebarThreadRow.tsx": 45,
   // Tailwind must scan packages/bot/src/web; a second utilities sheet would override app variants.
   "apps/web/src/index.css": 2,
   // Native panel registration, tab chrome, and reopening; Bot content stays in its adapter.
@@ -113,6 +115,8 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/web/src/components/ThreadContextChip.tsx": 20,
   // Header and side-pane slots render the shared bot identity; lookup stays in components/bots.
   "apps/web/src/components/chat/ChatHeader.tsx": 8,
+  // The Home ticket list must sit inside the measured composer, outside the scrollable timeline.
+  "apps/web/src/components/ChatView.tsx": 4,
   "apps/web/src/components/chat/SideThreadPane.tsx": 10,
   // The existing lifecycle footer supplies a settle action alongside its unsettle state.
   "apps/web/src/components/chat/useThreadLifecycle.tsx": 13,

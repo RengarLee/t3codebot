@@ -1,3 +1,4 @@
+import { BotHomeActionBar } from "./bots/BotHomeTickets";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -3818,6 +3819,9 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
+                    {activeThreadRef && canOperateThread ? (
+                      <BotHomeActionBar threadRef={activeThreadRef} />
+                    ) : null}
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>

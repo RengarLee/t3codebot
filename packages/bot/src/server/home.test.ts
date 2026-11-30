@@ -24,6 +24,8 @@ function makeHost() {
   }> = [];
   const launches: Array<{ readonly projectId: string; readonly title: string }> = [];
   const orchestration: BotHostOrchestrationShape = {
+    isThreadBusy: () => Effect.succeed(false),
+    readOpenSessions: () => Effect.succeed([]),
     readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
     ensureProject: ({ workspaceRoot }) =>
       Effect.sync(() => {

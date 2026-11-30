@@ -146,6 +146,15 @@ export const BotSessionReceiptSchema = Schema.Struct({
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
+export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
+export const BotSessionReceiptViewSchema = Schema.Struct({
+  ...BotSessionReceiptSchema.fields,
+  threadId: ThreadId,
+  updatedAt: Schema.String,
+});
+export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
+export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
+
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",
@@ -156,12 +165,12 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
     outcome: {
       type: "string",
       description:
-        "Concise 1-2 sentence takeaway (under 200 chars): what happened or what is needed. Keep full details in the session thread or files.",
+        "About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
     },
     artifacts: {
       type: "array",
       items: { type: "string" },
-      description: "Paths or links to what the session produced. Empty when none.",
+      description: "Absolute file paths or URLs for what the session produced. Empty when none.",
     },
   },
 } as const;

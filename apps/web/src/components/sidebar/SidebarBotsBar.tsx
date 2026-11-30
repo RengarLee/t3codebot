@@ -1,6 +1,7 @@
 import { configureBotHttpAuthorization } from "@t3tools/bot/web/apiClient";
 import {
   useBotList,
+  useBotReceipts,
   useBotProjectIds,
   useReloadBotListOnNewProjects,
 } from "@t3tools/bot/web/botList";
@@ -34,7 +35,7 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { resolveThreadRouteTarget } from "../../threadRoutes";
-import { useUiStateStore } from "../../uiStateStore";
+import { useSnoozeWakeClock } from "../Sidebar.logic";
 import { BotSessionStatusPills, countBotActiveSessionStatuses } from "../bots/BotThreadDetails";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
@@ -122,7 +123,6 @@ function BotSidebarStatusPills({
   readonly locale: string | undefined;
 }) {
   const t = createBotTranslator(locale);
-  const threadLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const projectRefs = bots.flatMap((candidate) =>
     candidate.projectId === null
       ? []
@@ -134,9 +134,15 @@ function BotSidebarStatusPills({
       thread.id !== bot.homeThreadId &&
       thread.settledOverride !== "settled",
   );
+  const receipts = useBotReceipts(
+    useEnvironmentHttpBaseUrl(environmentId),
+    activeSessions.length > 0,
+  );
+  const now = useSnoozeWakeClock(activeSessions);
   const { attentionCount, runningCount, doneCount } = countBotActiveSessionStatuses(
     activeSessions,
-    threadLastVisitedAtById,
+    receipts,
+    now,
   );
   if (attentionCount === 0 && runningCount === 0 && doneCount === 0) return null;
   return (

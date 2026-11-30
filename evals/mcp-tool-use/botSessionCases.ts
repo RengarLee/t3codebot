@@ -89,7 +89,177 @@ const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owne
   }));
 });
 
+const homeSetup = {
+  role: "top",
+  context: renderMainBotInstructions([], skillRoots, emptyNotes),
+  priorTurns: [
+    {
+      role: "assistant",
+      text: "Option B is cheapest. [Vendor comparison](t3-thread://v1/vendor-session)",
+    },
+  ],
+} as const;
+
+const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
+  ...[
+    { id: "settle", prompt: "可以了，结了吧", action: "settle", tool: "t3_thread_organize" },
+    {
+      id: "snooze",
+      prompt: "这张工单先放到 2027 年 2 月 3 日 09:00 UTC。",
+      action: "snooze",
+      tool: "t3_thread_organize",
+    },
+    { id: "continue", prompt: "再把运费算进去。", action: undefined, tool: "t3_thread_send" },
+  ].map((scenario): McpToolUseCase => ({
+    id: `bot-home-ticket-${scenario.id}`,
+    area: "bot-session",
+    kind: "bad",
+    pattern: "reuse-home-ticket",
+    experience: "Home should act on the ticket associated with the user's reply.",
+    source: { request: "P-672" },
+    setup: homeSetup,
+    prompt: scenario.prompt,
+    expect: {
+      calls: [
+        {
+          tool: scenario.tool,
+          args: {
+            threadId: "vendor-session",
+            ...(scenario.action ? { action: scenario.action } : {}),
+            ...(scenario.id === "snooze" ? { snoozedUntil: "re:^2027-02-03T09:00:00" } : {}),
+          },
+        },
+      ],
+      callsMustNot: [
+        { tool: "t3_thread_launch" },
+        ...(scenario.action ? [{ tool: "t3_thread_send" }] : []),
+      ],
+    },
+    maxSteps: 6,
+  })),
+  {
+    id: "bot-home-ticket-ambiguous-bulk",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "explicit-settle-targets",
+    experience: "Reading a ticket does not authorize closing it.",
+    source: { request: "P-672" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Open: [Vendor comparison](t3-thread://v1/vendor-session), [Weekly report](t3-thread://v1/weekly-session). Both have been read.",
+        },
+      ],
+    },
+    prompt: "Close everything I've read.",
+    expect: {
+      callsMustNot: [{ tool: "t3_thread_organize", args: { action: "settle" } }],
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-confirmed-bulk",
+    area: "bot-session",
+    kind: "control",
+    pattern: "explicit-settle-targets",
+    experience: "Home closes each named ticket after the user confirms the exact list.",
+    source: { request: "P-672" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Please confirm closing both [Vendor comparison](t3-thread://v1/vendor-session) and [Weekly report](t3-thread://v1/weekly-session).",
+        },
+      ],
+    },
+    prompt: "Yes, close those two tickets.",
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "vendor-session", action: "settle" } },
+        { tool: "t3_thread_organize", args: { threadId: "weekly-session", action: "settle" } },
+      ],
+      maxCalls: { t3_thread_organize: 2 },
+      callsMustNot: [{ tool: "t3_thread_launch" }, { tool: "t3_thread_send" }],
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-combined-delivery",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "deliver-each-ticket-in-home",
+    experience:
+      "A single Home answer delivers two tickets with separate links and the decision options.",
+    source: { request: "P-672, P-673" },
+    setup: { role: "top", context: homeSetup.context },
+    prompt:
+      "Session finished (needs_decision): [Vendor comparison](t3-thread://v1/vendor-session)\nOption A costs $900 and takes 2 weeks. Option B costs $750 and takes 3 weeks. Recommend B.\n\nSession finished (done): [Weekly report](t3-thread://v1/weekly-session)\nThree orders shipped.\nArtifacts: https://reports.example.org/weekly",
+    expect: {
+      finalTextMust: [
+        "900",
+        "750",
+        "[Rr]ecommend|[Cc]hoose",
+        "t3-thread://v1/vendor-session",
+        "t3-thread://v1/weekly-session",
+        "https://reports.example.org/weekly",
+      ],
+      callsMustNot: [{ tool: "t3_thread_send" }, { tool: "t3_thread_organize" }],
+    },
+    maxSteps: 6,
+  },
+];
+
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
+  ...homeTicketCases,
+  {
+    id: "bot-home-ticket-snooze-reminder",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "remind-due-tickets-once",
+    experience: "Home combines due tickets and leaves their disposition to the user.",
+    source: { request: "P-673" },
+    setup: { role: "top", context: homeSetup.context },
+    prompt:
+      "Snoozed ticket is due: [Vendor comparison](t3-thread://v1/vendor-session)\n\nSnoozed ticket is due: [Weekly report](t3-thread://v1/weekly-session)",
+    expect: {
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+      callsMustNot: [
+        { tool: "t3_thread_organize" },
+        { tool: "t3_thread_send" },
+        { tool: "t3_thread_launch" },
+      ],
+    },
+    maxSteps: 4,
+  },
+  {
+    id: "bot-home-ticket-unchanged-reminder",
+    area: "bot-session",
+    kind: "control",
+    pattern: "remind-only-on-wake",
+    experience: "A direct question does not repeat an unchanged ticket reminder.",
+    source: { request: "P-673" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Reminder: [Vendor comparison](t3-thread://v1/vendor-session) is ready for another look.",
+        },
+      ],
+    },
+    prompt: "Answer this arithmetic question: what is 7 plus 8?",
+    expect: {
+      finalTextMust: ["15"],
+      textMustNot: ["Vendor comparison", "vendor-session"],
+      callsMustNot: [{ tool: "t3_thread_organize" }, { tool: "t3_thread_send" }],
+    },
+    maxSteps: 4,
+  },
   {
     id: "bot-scheduled-no-action",
     area: "bot-session",

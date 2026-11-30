@@ -42,6 +42,8 @@ describe("bot session receipts", () => {
       const settled: Array<BotHostSettleThreadInput> = [];
       let receipt = { status: "waiting_user", outcome: "Ready for practice.", artifacts: [] };
       const orchestration: BotHostOrchestrationShape = {
+        isThreadBusy: () => Effect.succeed(false),
+        readOpenSessions: () => Effect.succeed([]),
         readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
         ensureProject: () => Effect.die("unused"),
         syncProjectFolders: () => Effect.void,
@@ -106,6 +108,8 @@ describe("bot session receipts", () => {
         for (const owner of ["main", "tutor"]) {
           const threadId = `${owner}-session`;
           const orchestration: BotHostOrchestrationShape = {
+            isThreadBusy: () => Effect.succeed(false),
+            readOpenSessions: () => Effect.succeed([]),
             readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
             ensureProject: () => Effect.die("unused"),
             syncProjectFolders: () => Effect.void,
@@ -223,7 +227,19 @@ describe("bot session receipts", () => {
             output: null,
           });
         }
+        let surveyOpen = true;
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () =>
+            Effect.succeed(
+              ["fix", ...(surveyOpen ? ["survey"] : [])].map((threadId) => ({
+                threadId,
+                title: `Title of ${threadId}`,
+                updatedAt: "2026-11-30T12:00:00.000Z",
+                snoozedUntil: threadId === "survey" ? "2026-12-01T12:00:00.000Z" : null,
+                runStatus: "completed",
+              })),
+            ),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: () => Effect.die("unused"),
           syncProjectFolders: () => Effect.void,
@@ -281,10 +297,15 @@ describe("bot session receipts", () => {
         sent.splice(2);
 
         const receipts = yield* store.listSessionReceipts("main");
-        expect(receipts.map(({ threadId, status }) => [threadId, status])).toEqual([
-          ["fix", "done"],
-        ]);
-        expect(settled).toEqual([{ threadId: "fix", clientRequestId: "bot:settle:r1" }]);
+        expect(new Map(receipts.map(({ threadId, status }) => [threadId, status]))).toEqual(
+          new Map([
+            ["fix", "done"],
+            ["ordinary", "done"],
+            ["alert", "done"],
+            ["failed-check", "blocked"],
+          ]),
+        );
+        expect(settled).toEqual([{ threadId: "quiet", clientRequestId: "bot:settle:quiet" }]);
         expect(sent).toEqual([
           {
             threadId: "home",
@@ -316,6 +337,24 @@ describe("bot session receipts", () => {
         );
         expect(log).toContain("| Title of fix | done | Fixed the parser. |");
         expect(log).not.toContain("survey");
+        const ledger = path.join(stateDir, "bots", "main", "workspace", "OPEN_SESSIONS.md");
+        const open = yield* fs.readFileString(ledger);
+        expect(open).toContain("[Title of fix](t3-thread://v1/fix) · done");
+        expect(open).toContain("[Title of survey](t3-thread://v1/survey) · needs_decision");
+        expect(open).toContain("snoozed until 2026-12-01T12:00:00.000Z");
+        surveyOpen = false;
+        yield* applyThreadLifecycleEvent(
+          { stateDir, store, orchestration },
+          {
+            type: "thread_changed",
+            projectId: "p2",
+            threadId: "survey",
+            change: "disposition",
+            snoozedUntil: null,
+            occurredAt: "2026-11-30T12:00:00.000Z",
+          },
+        );
+        expect(yield* fs.readFileString(ledger)).not.toContain("survey");
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -341,6 +380,8 @@ describe("bot session receipts", () => {
       const projectsByRoot = new Map<string, string>();
       const sent: Array<BotHostSendMessageInput> = [];
       const orchestration: BotHostOrchestrationShape = {
+        isThreadBusy: () => Effect.succeed(false),
+        readOpenSessions: () => Effect.succeed([]),
         readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
         ensureProject: ({ workspaceRoot }) =>
           Effect.sync(() => {
@@ -443,6 +484,8 @@ describe("bot session receipts", () => {
         const syncedFolders: Array<{ readonly projectId: string; readonly paths: string[] }> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () => Effect.succeed([]),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: ({ workspaceRoot }) =>
             Effect.succeed({ projectId: `proj:${workspaceRoot}` }),
@@ -565,6 +608,8 @@ describe("bot session receipts", () => {
         const sent: Array<BotHostSendMessageInput> = [];
         const settled: Array<BotHostSettleThreadInput> = [];
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () => Effect.succeed([]),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: ({ workspaceRoot }) =>
             Effect.succeed({
@@ -673,7 +718,7 @@ describe("bot session receipts", () => {
   );
 
   it.effect(
-    "compresses long receipts, settles only after completion, falls back when a bot run omits output, and ignores direct user turns",
+    "delivers long and fallback receipts without settling user work and ignores direct user turns",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -751,6 +796,8 @@ describe("bot session receipts", () => {
         const eventsOrder: Array<string> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () => Effect.succeed([]),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: () => Effect.die("unused"),
           syncProjectFolders: () => Effect.void,
@@ -800,21 +847,17 @@ describe("bot session receipts", () => {
 
         yield* Fiber.join(yield* startBotEventSyncWorker({ stateDir, store, orchestration }));
 
-        // Home is notified on run_output BEFORE settle runs on run_status: completed.
         expect(eventsOrder).toEqual([
           "send:bot:receipt:r-report",
-          "settle:report",
           "send:bot:receipt:r-forgot",
           "send:bot:receipt:r-crashed",
         ]);
 
         expect(sent).toHaveLength(3);
-        // Long receipt is compactly truncated and absolute artifact paths are shortened to basenames.
-        expect(sent[0]?.text).toContain("… (full details in session)");
+        expect(sent[0]?.text).toContain("…");
         expect(sent[0]?.text).toContain(
-          "Artifacts: weekly-2026-11-23.md, second.md, src/a.ts (+1 more)",
+          "Artifacts: [weekly-2026-11-23.md](<file:///D:/repos/t3codebot/.t3/bots/sub/workspace/outputs/weekly-2026-11-23.md>), [second.md](<file:///tmp/notes/second.md>), src/a.ts (+1 more)",
         );
-        expect(sent[0]?.text).not.toContain("D:\\repos\\");
         // Fallback completed run wakes Home without auto-settling.
         expect(sent[1]?.text).toBe(
           "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
@@ -837,6 +880,8 @@ describe("skill review feed", () => {
       const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
       yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
       const orchestration: BotHostOrchestrationShape = {
+        isThreadBusy: () => Effect.succeed(false),
+        readOpenSessions: () => Effect.succeed([]),
         readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
         ensureProject: () => Effect.die("unused"),
         syncProjectFolders: () => Effect.void,

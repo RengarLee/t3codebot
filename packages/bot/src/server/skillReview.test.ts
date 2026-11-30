@@ -83,6 +83,8 @@ const setup = Effect.fn("test.setup")(function* (
   for (const threadId of options.chats ?? ["t1"]) addChat(threadId);
 
   const orchestration: BotHostOrchestrationShape = {
+    isThreadBusy: () => Effect.succeed(false),
+    readOpenSessions: () => Effect.succeed([]),
     readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
     ensureProject: () => Effect.die("unused"),
     syncProjectFolders: () => Effect.void,
@@ -651,6 +653,57 @@ describe("background skill review isolation", () => {
       expect(fixture.sent).toEqual([]);
       expect(fixture.settled).toEqual([]);
       expect(yield* fixture.store.listSessionReceipts("helper")).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("settles a server-owned review only when its current run finishes", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const deps = {
+        ...fixture.deps,
+        orchestration: {
+          ...fixture.deps.orchestration,
+          getThread: (threadId: string) =>
+            Effect.succeed({
+              threadId,
+              projectId: "p-helper",
+              title: `${SKILL_REVIEW_TITLE_PREFIX}Chat`,
+              createdByServer: true,
+            }),
+          readRunResult: (threadId: string, runId: string) =>
+            Effect.succeed({
+              threadId,
+              runId,
+              isLatestRun: runId === "current",
+              status: "completed",
+              assistantText: null,
+              output: null,
+            }),
+        },
+      };
+      yield* applyThreadLifecycleEvent(deps, {
+        type: "run_output",
+        threadId: "system-review",
+        runId: "current",
+        output: {},
+      });
+      yield* applyThreadLifecycleEvent(deps, {
+        type: "run_status",
+        threadId: "system-review",
+        runId: "old",
+        status: "completed",
+      });
+      expect(fixture.settled).toEqual([]);
+      yield* applyThreadLifecycleEvent(deps, {
+        type: "run_status",
+        threadId: "system-review",
+        runId: "current",
+        status: "completed",
+      });
+      expect(fixture.settled).toEqual([
+        { threadId: "system-review", clientRequestId: "bot:skill-review-settle:system-review" },
+      ]);
+      expect(fixture.sent).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 

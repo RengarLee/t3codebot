@@ -50,6 +50,7 @@ export interface BotHostThreadInfo {
   readonly threadId: string;
   readonly projectId: string;
   readonly title: string;
+  readonly createdByServer?: boolean;
 }
 
 export interface BotHostLaunchThreadInput {
@@ -121,6 +122,14 @@ export interface BotHostThreadMessage {
 
 export type BotHostThreadLifecycleEvent =
   | {
+      readonly type: "thread_changed";
+      readonly threadId: string;
+      readonly projectId: string;
+      readonly change: "created" | "metadata" | "snoozed" | "unsnoozed" | "disposition";
+      readonly snoozedUntil: string | null;
+      readonly occurredAt: string;
+    }
+  | {
       readonly type: "run_status";
       readonly threadId: string;
       readonly runId: string;
@@ -145,9 +154,20 @@ export type BotHostThreadLifecycleEvent =
  * T3's native plugin host only swaps `apps/server/src/botHostAdapter.ts`.
  */
 export interface BotHostOrchestrationShape {
+  readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readSessions: (
     input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
   ) => Effect.Effect<BotSessionsResponse, BotHostError>;
+  readonly readOpenSessions: (projectIds: ReadonlyArray<string>) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly title: string;
+      readonly updatedAt: string;
+      readonly snoozedUntil: string | null;
+      readonly runStatus: string | null;
+    }>,
+    BotHostError
+  >;
   /** Returns the live project rooted at `workspaceRoot`, creating it (and the folder) when missing. */
   readonly ensureProject: (
     input: BotHostEnsureProjectInput,

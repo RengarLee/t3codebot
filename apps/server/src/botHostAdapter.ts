@@ -20,6 +20,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -115,6 +116,37 @@ function mapRunStatus(
 export function mapDomainEvent(
   event: OrchestrationV2DomainEvent,
 ): BotHostThreadLifecycleEvent | null {
+  switch (event.type) {
+    case "thread.created":
+    case "thread.metadata-updated":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.deleted":
+    case "thread.snoozed":
+    case "thread.unsnoozed":
+      return {
+        type: "thread_changed",
+        threadId: event.threadId,
+        projectId: event.payload.projectId,
+        change:
+          event.type === "thread.snoozed"
+            ? "snoozed"
+            : event.type === "thread.unsnoozed"
+              ? "unsnoozed"
+              : event.type === "thread.created"
+                ? "created"
+                : event.type === "thread.metadata-updated"
+                  ? "metadata"
+                  : "disposition",
+        snoozedUntil:
+          event.payload.snoozedUntil == null
+            ? null
+            : DateTime.formatIso(event.payload.snoozedUntil),
+        occurredAt: DateTime.formatIso(event.occurredAt),
+      };
+  }
   if (event.type === "run.updated") {
     const status = mapRunStatus(event.payload.status);
     if (status === null) return null;
@@ -227,6 +259,37 @@ const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
+      isThreadBusy: Effect.fn("botHostAdapter.isThreadBusy")(function* (threadId) {
+        const shell = yield* projections
+          .getThreadShell(ThreadId.make(threadId))
+          .pipe(Effect.mapError((cause) => toHostError("isThreadBusy", cause)));
+        return (
+          shell !== null &&
+          (shell.activeRunId !== null ||
+            ["queued", "preparing", "starting", "running", "waiting"].includes(shell.status))
+        );
+      }),
+      readOpenSessions: Effect.fn("botHostAdapter.readOpenSessions")(function* (projectIds) {
+        if (projectIds.length === 0) return [];
+        return yield* sql<{
+          readonly threadId: string;
+          readonly title: string;
+          readonly updatedAt: string;
+          readonly snoozedUntil: string | null;
+          readonly runStatus: string | null;
+        }>`
+          SELECT t.thread_id AS "threadId", json_extract(t.payload_json, '$.title') AS title,
+            json_extract(t.payload_json, '$.updatedAt') AS "updatedAt",
+            json_extract(t.payload_json, '$.snoozedUntil') AS "snoozedUntil",
+            (SELECT json_extract(r.payload_json, '$.status')
+              FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
+              ORDER BY r.ordinal DESC LIMIT 1) AS "runStatus"
+          FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL AND t.project_id IN ${sql.in(projectIds)}
+            AND json_extract(t.payload_json, '$.archivedAt') IS NULL
+            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+        `.pipe(Effect.mapError((cause) => toHostError("readOpenSessions", cause)));
+      }),
       readSessions: Effect.fn("botHostAdapter.readSessions")(function* (input) {
         const { rows, hasMore } = yield* readBotSessionRows(input).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
@@ -284,6 +347,9 @@ const layerBotServerHostLive = Layer.effect(
           threadId,
           projectId: records.value.thread.projectId,
           title: records.value.thread.title,
+          createdByServer:
+            records.value.thread.createdBy === "agent" &&
+            records.value.thread.creationSource === "server",
         };
       }),
 
