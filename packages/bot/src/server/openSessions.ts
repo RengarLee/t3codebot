@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
@@ -41,6 +42,7 @@ export const writeOpenSessionLedger = Effect.fn("bot.writeOpenSessionLedger")(fu
   const path = yield* Path.Path;
   const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
   const { threads, receipts } = yield* readOpenSnapshot(deps);
+  const now = yield* Clock.currentTimeMillis;
   const byThread = new Map(receipts.map((receipt) => [receipt.threadId, receipt]));
   const rows = [...threads]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -54,7 +56,9 @@ export const writeOpenSessionLedger = Effect.fn("bot.writeOpenSessionLedger")(fu
         `- ${formatSessionLink(thread.threadId, thread.title)}`,
         status,
         `updated ${thread.updatedAt}`,
-        ...(thread.snoozedUntil === null ? [] : [`snoozed until ${thread.snoozedUntil}`]),
+        ...(thread.snoozedUntil !== null && Date.parse(thread.snoozedUntil) > now
+          ? [`snoozed until ${thread.snoozedUntil}`]
+          : []),
         ...(details ? [details] : []),
       ].join(" · ");
     });

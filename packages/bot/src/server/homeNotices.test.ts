@@ -1,5 +1,10 @@
 import { expect, it } from "@effect/vitest";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -12,11 +17,13 @@ import {
 } from "./host.ts";
 
 const now = Date.parse("2026-11-30T10:00:00Z");
+const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 
 function fixture() {
   return Effect.gen(function* () {
     yield* TestClock.setTime(now);
     const store = yield* openBotStore(":memory:");
+    const stateDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     yield* store.upsertHome("main", { projectId: "bot", homeThreadId: "home" });
     const state = { busy: false, interrupt: false, snoozedUntil: null as string | null };
     const sent: BotHostSendMessageInput[] = [];
@@ -54,7 +61,7 @@ function fixture() {
       readThreadMessages: () => Effect.die("unused"),
       subscribeThreadEvents: () => Stream.empty,
     };
-    const deps = { stateDir: "", store, orchestration };
+    const deps = { stateDir, store, orchestration };
     const delivery = yield* makeHomeNoticeDelivery(deps);
     return { delivery, deps, state, sent };
   });
@@ -94,7 +101,7 @@ it.effect("groups parallel receipts after Home is idle and only reports a new re
 
     yield* delivery.publish(receipt("decision", "decision-run", "urgent"));
     expect(sent[1]?.text).toBe("Result for decision");
-  }).pipe(Effect.scoped),
+  }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
 );
 
 it.effect(
@@ -116,10 +123,16 @@ it.effect(
       yield* delivery.flush;
       expect(sent).toHaveLength(0);
       yield* TestClock.adjust(1);
-      state.snoozedUntil = null;
       state.interrupt = true;
       yield* delivery.flush.pipe(Effect.ignore);
       expect(sent[0]?.text).toContain("Snoozed ticket is due: [report]");
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const ledger = yield* fs.readFileString(
+        path.join(deps.stateDir, "bots", "main", "workspace", "OPEN_SESSIONS.md"),
+      );
+      expect(ledger).toContain("[report](t3-thread://v1/report)");
+      expect(ledger).not.toContain("snoozed until");
 
       const restarted = yield* makeHomeNoticeDelivery(deps);
       state.interrupt = false;
@@ -127,5 +140,5 @@ it.effect(
       yield* restarted.flush;
       expect(sent).toHaveLength(2);
       expect(sent[1]?.clientRequestId).toBe(sent[0]?.clientRequestId);
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
 );

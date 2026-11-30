@@ -7,7 +7,7 @@ import { BOT_WAKE_NOTIFICATION_DETAIL, MAIN_BOT_ID } from "../contracts.ts";
 import type { BotHomeNotice } from "./db.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
-import { formatSessionLink, readOpenBotSessions } from "./openSessions.ts";
+import { formatSessionLink, readOpenBotSessions, writeOpenSessionLedger } from "./openSessions.ts";
 
 const DELIVERY_WINDOW_MS = 1_000;
 const MAX_BATCH_SIZE = 5;
@@ -62,6 +62,11 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
         }
       }
       const notices = [...lastByThread.values()];
+      if (selected.some((notice) => notice.kind === "reminder")) {
+        yield* writeOpenSessionLedger(deps).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("bot ledger refresh failed", { cause })),
+        );
+      }
       const text = notices
         .map((notice) =>
           notice.kind === "reminder"
