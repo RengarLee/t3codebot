@@ -146,6 +146,15 @@ export const BotSessionReceiptSchema = Schema.Struct({
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
+export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
+export const BotSessionReceiptViewSchema = Schema.Struct({
+  ...BotSessionReceiptSchema.fields,
+  threadId: ThreadId,
+  updatedAt: Schema.String,
+});
+export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
+export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
+
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",

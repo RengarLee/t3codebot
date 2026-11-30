@@ -227,6 +227,23 @@ const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
+      readOpenSessions: Effect.fn("botHostAdapter.readOpenSessions")(function* (projectIds) {
+        if (projectIds.length === 0) return [];
+        return yield* sql<{
+          readonly threadId: string;
+          readonly title: string;
+          readonly updatedAt: string;
+          readonly snoozedUntil: string | null;
+        }>`
+          SELECT thread_id AS "threadId", json_extract(payload_json, '$.title') AS title,
+            json_extract(payload_json, '$.updatedAt') AS "updatedAt",
+            json_extract(payload_json, '$.snoozedUntil') AS "snoozedUntil"
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL AND project_id IN ${sql.in(projectIds)}
+            AND json_extract(payload_json, '$.archivedAt') IS NULL
+            AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+        `.pipe(Effect.mapError((cause) => toHostError("readOpenSessions", cause)));
+      }),
       readSessions: Effect.fn("botHostAdapter.readSessions")(function* (input) {
         const { rows, hasMore } = yield* readBotSessionRows(input).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

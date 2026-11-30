@@ -148,6 +148,15 @@ export interface BotHostOrchestrationShape {
   readonly readSessions: (
     input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
   ) => Effect.Effect<BotSessionsResponse, BotHostError>;
+  readonly readOpenSessions: (projectIds: ReadonlyArray<string>) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly title: string;
+      readonly updatedAt: string;
+      readonly snoozedUntil: string | null;
+    }>,
+    BotHostError
+  >;
   /** Returns the live project rooted at `workspaceRoot`, creating it (and the folder) when missing. */
   readonly ensureProject: (
     input: BotHostEnsureProjectInput,

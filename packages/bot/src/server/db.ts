@@ -140,6 +140,7 @@ export interface BotStoreShape {
   ) => Effect.Effect<void, BotStoreError>;
   readonly listSessionReceipts: (
     botId: string,
+    threadIds?: readonly string[],
   ) => Effect.Effect<ReadonlyArray<BotSessionReceiptRecord>, BotStoreError>;
   /** Fails when `(scopeKey, skill, revision)` already exists, so two writers cannot both claim a number. */
   readonly insertSkillRevision: (
@@ -753,16 +754,20 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       },
     ),
 
-    listSessionReceipts: (botId) =>
+    listSessionReceipts: (botId, threadIds) =>
       tryOp("listSessionReceipts", () => {
         const rows = db
           .prepare(
             `SELECT thread_id, status, outcome, artifacts_json, received_at
                FROM bot_session_receipts
               WHERE bot_id = ?
+                ${threadIds === undefined ? "" : "AND thread_id IN (SELECT value FROM json_each(?))"}
               ORDER BY received_at DESC`,
           )
-          .all(botId) as unknown as ReadonlyArray<{
+          .all(
+            botId,
+            ...(threadIds === undefined ? [] : [JSON.stringify(threadIds)]),
+          ) as unknown as ReadonlyArray<{
           thread_id: string;
           status: BotSessionReceipt["status"];
           outcome: string;

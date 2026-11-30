@@ -193,7 +193,8 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     const session = yield* resolveBotSession(deps, event.threadId);
     if (session === null) return false;
     const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
-    if (run?.createdBy !== "agent") return false;
+    if (run === null || (run.createdBy !== "agent" && run.scheduledTaskId === undefined))
+      return false;
 
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
@@ -316,10 +317,6 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
   const receipt = decodeReceipt(latest.output);
   if (receipt._tag === "Some") {
-    if (latest.isLatestRun && event.status === "completed" && receipt.value.status === "done") {
-      yield* trySettleThread(deps, event.threadId, event.runId);
-      return true;
-    }
     return false;
   }
 
@@ -343,14 +340,21 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
   const assistantDetail = latest.assistantText?.trim() ?? "";
   if (event.status === "completed") {
-    if (latest.scheduledTaskId !== undefined && assistantDetail === "NO_ACTION") return false;
+    if (latest.scheduledTaskId !== undefined && assistantDetail === "NO_ACTION") {
+      if (latest.isLatestRun) yield* trySettleThread(deps, event.threadId, event.runId);
+      return true;
+    }
+    const fallback = {
+      status: "done",
+      outcome: assistantDetail || "Completed without a structured summary.",
+      artifacts: [],
+    } satisfies BotSessionReceipt;
+    if (latest.isLatestRun) {
+      yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
+    }
     yield* deps.orchestration.sendMessage({
       threadId: session.homeThreadId,
-      text: formatReceiptForHome(event.threadId, session.thread.title, {
-        status: "done",
-        outcome: assistantDetail || "Completed without a structured summary.",
-        artifacts: [],
-      }),
+      text: formatReceiptForHome(event.threadId, session.thread.title, fallback),
       notification: {
         summary: session.thread.title,
         outcome: "completed",
@@ -361,15 +365,19 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return true;
   }
 
+  const fallback = {
+    status: "blocked",
+    outcome: assistantDetail
+      ? `Session ${event.status}: ${assistantDetail}`
+      : `Session ended (${event.status}).`,
+    artifacts: [],
+  } satisfies BotSessionReceipt;
+  if (latest.isLatestRun) {
+    yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
+  }
   yield* deps.orchestration.sendMessage({
     threadId: session.homeThreadId,
-    text: formatReceiptForHome(event.threadId, session.thread.title, {
-      status: "blocked",
-      outcome: assistantDetail
-        ? `Session ${event.status}: ${assistantDetail}`
-        : `Session ended (${event.status}).`,
-      artifacts: [],
-    }),
+    text: formatReceiptForHome(event.threadId, session.thread.title, fallback),
     notification: {
       summary: session.thread.title,
       outcome: "failed",

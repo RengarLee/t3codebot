@@ -13,6 +13,8 @@ import {
   BOT_FILES_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
   BOT_SESSIONS_ROUTE,
+  BOT_SESSION_RECEIPTS_ROUTE,
+  BotSessionReceiptsResponseSchema,
   BotSessionsResponseSchema,
   type BotSessionsRequest,
   BOT_HOME_ROUTE_PREFIX,
@@ -148,6 +150,17 @@ export function fetchBotList(options?: BotApiClientOptions): Promise<BotListResp
       Effect.flatMap(HttpClientResponse.schemaBodyJson(BotListResponseSchema)),
       Effect.provide(botHttpLayer(options?.httpBaseUrl)),
     ),
+  );
+}
+
+export function fetchBotReceipts(httpBaseUrl: string | null | undefined, signal: AbortSignal) {
+  return Effect.runPromise(
+    HttpClient.get(buildBotUrl(BOT_SESSION_RECEIPTS_ROUTE, httpBaseUrl)).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(BotSessionReceiptsResponseSchema)),
+      Effect.provide(botHttpLayer(httpBaseUrl)),
+    ),
+    { signal },
   );
 }
 
