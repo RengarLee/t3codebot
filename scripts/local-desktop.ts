@@ -210,8 +210,36 @@ const publishCommand = Command.make(
     }),
 );
 
+const publishBackgroundCommand = Command.make("publish-background", {}, () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) !== "win32") {
+      return yield* new LocalDesktopError({
+        message: "Local publishing currently supports Windows only.",
+      });
+    }
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* path.fromFileUrl(new URL("../", import.meta.url));
+    const logs = yield* fs.makeTempDirectory({ prefix: "t3-local-publish-" });
+    const stdout = path.join(logs, "publish.log");
+    const stderr = path.join(logs, "publish-errors.log");
+    // The desktop can close this action's terminal while the publisher is replacing the app.
+    yield* run("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `$ErrorActionPreference = 'Stop'
+Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c vp run local:publish' \`
+  -WorkingDirectory ${quotePowerShell(root)} -WindowStyle Hidden \`
+  -RedirectStandardOutput ${quotePowerShell(stdout)} \`
+  -RedirectStandardError ${quotePowerShell(stderr)}`,
+    ]);
+    yield* Console.log(`Local desktop publish started. Logs: ${logs}`);
+  }),
+);
+
 const command = Command.make("local-desktop").pipe(
-  Command.withSubcommands([testCommand, publishCommand]),
+  Command.withSubcommands([testCommand, publishCommand, publishBackgroundCommand]),
 );
 if (import.meta.main) {
   Command.run(command, { version: "0.0.0" }).pipe(

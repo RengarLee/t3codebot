@@ -86,7 +86,7 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   // Fork branch policy must be visible to agents starting at the repository root.
   "AGENTS.md": 4,
   // The fork's update-and-start action must be registered in the root project config.
-  "t3.json": 6,
+  "t3.json": 11,
   // The shared eval runner registers Bot cases; the shared sender helper labels user turns in Bot sessions.
   "evals/mcp-tool-use/README.md": 4,
   "evals/mcp-tool-use/run.ts": 2,
