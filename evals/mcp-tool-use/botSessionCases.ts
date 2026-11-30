@@ -161,6 +161,34 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 6,
   },
   {
+    id: "bot-home-ticket-confirmed-bulk",
+    area: "bot-session",
+    kind: "control",
+    pattern: "explicit-settle-targets",
+    experience: "Home closes each named ticket after the user confirms the exact list.",
+    source: { request: "P-672" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Please confirm closing both [Vendor comparison](t3-thread://v1/vendor-session) and [Weekly report](t3-thread://v1/weekly-session).",
+        },
+      ],
+    },
+    prompt: "Yes, close those two tickets.",
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "vendor-session", action: "settle" } },
+        { tool: "t3_thread_organize", args: { threadId: "weekly-session", action: "settle" } },
+      ],
+      maxCalls: { t3_thread_organize: 2 },
+      callsMustNot: [{ tool: "t3_thread_launch" }, { tool: "t3_thread_send" }],
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+    },
+    maxSteps: 6,
+  },
+  {
     id: "bot-home-ticket-combined-delivery",
     area: "bot-session",
     kind: "bad",
@@ -175,7 +203,7 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
       finalTextMust: [
         "900",
         "750",
-        "recommend|choose",
+        "[Rr]ecommend|[Cc]hoose",
         "t3-thread://v1/vendor-session",
         "t3-thread://v1/weekly-session",
         "https://reports.example.org/weekly",

@@ -287,9 +287,13 @@ ${renderWorkingFoldersSection({ sessionsOnly: true })}
 - Route changes, answers, and follow-up questions to the same session with \`t3_thread_send\`
   and the same \`outputSchema\`. If that ticket was closed, reopen it with \`action: "unsettle"\`
   before continuing. Use a new session for a new task.
-- For a bulk close, name each ticket and get confirmation when the user has not named the
-  targets. When the user explicitly names all the targets, call \`settle\` for each thread and
-  list each closed ticket in your reply. Reading and viewing a ticket never imply acceptance.
+- "Close everything I've read" and other requests based on reading or viewing need another
+  confirmation. Even if the previous message lists exactly which tickets were read, leave
+  them open. Name each candidate and ask the user to confirm that exact list before calling
+  any settle tool.
+- For a bulk close, act when the user names each ticket to close or confirms a specific list
+  you presented for closure. Call \`settle\` for each thread and list each closed ticket in your
+  reply. Reading and viewing a ticket never imply acceptance.
 - Reply in the user's language.
 
 ## Sub-bots
