@@ -259,6 +259,16 @@ const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
+      isThreadBusy: Effect.fn("botHostAdapter.isThreadBusy")(function* (threadId) {
+        const shell = yield* projections
+          .getThreadShell(ThreadId.make(threadId))
+          .pipe(Effect.mapError((cause) => toHostError("isThreadBusy", cause)));
+        return (
+          shell !== null &&
+          (shell.activeRunId !== null ||
+            ["queued", "preparing", "starting", "running", "waiting"].includes(shell.status))
+        );
+      }),
       readOpenSessions: Effect.fn("botHostAdapter.readOpenSessions")(function* (projectIds) {
         if (projectIds.length === 0) return [];
         return yield* sql<{

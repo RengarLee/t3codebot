@@ -94,7 +94,7 @@ export function ThreadContextChip(props: {
   );
   return (
     <BotSessionChipActions
-      enabled={botSession !== null && !props.unreadable}
+      enabled={!!botSession && !props.unreadable && !!props.copyMarkdown}
       threadRef={{ environmentId, threadId }}
     >
       {chip}

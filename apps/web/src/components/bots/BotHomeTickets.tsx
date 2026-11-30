@@ -1,5 +1,5 @@
-import type { BotSummary } from "@t3tools/bot/contracts";
-import { useBotReceipts } from "@t3tools/bot/web/botList";
+import { MAIN_BOT_ID, type BotSummary } from "@t3tools/bot/contracts";
+import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ProjectId, type ScopedThreadRef } from "@t3tools/contracts";
@@ -9,14 +9,15 @@ import {
   MessageCircleQuestionIcon,
   PanelRightOpenIcon,
 } from "lucide-react";
-import { useState, useSyncExternalStore, type ComponentType } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { cn } from "../../lib/utils";
 import { useThreadShellsForProjectRefs } from "../../state/entities";
 import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { sortThreadsForSidebar } from "../Sidebar.logic";
-import { BOT_TICKET_PRIORITY, resolveBotTicketStatus } from "./botTicketStatus";
+import { ThreadSettleButton } from "./BotSessionSettleControl";
+import { BOT_TICKET_PRIORITY, isBotTicketThread, resolveBotTicketStatus } from "./botTicketStatus";
 import { botTicketActions } from "./botTicketActions";
 
 const COLLAPSED_COUNT = 3;
@@ -48,18 +49,20 @@ const ACTION_STATUS = {
   done: { label: "bots.overview.done", icon: CircleCheckIcon, tone: "text-success-foreground" },
 } as const;
 
-export function BotHomeTickets({
+export function BotHomeActionBar({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const bots = useBotList(useEnvironmentHttpBaseUrl(threadRef.environmentId));
+  const main = bots.find((bot) => bot.id === MAIN_BOT_ID);
+  return main?.homeThreadId === threadRef.threadId ? (
+    <BotHomeTickets key={threadRef.threadId} home={threadRef} bots={bots} />
+  ) : null;
+}
+
+function BotHomeTickets({
   home,
   bots,
-  Settle,
 }: {
   readonly home: ScopedThreadRef;
   readonly bots: readonly BotSummary[];
-  readonly Settle: ComponentType<{
-    threadRef: ScopedThreadRef;
-    settled: boolean;
-    compact: boolean;
-  }>;
 }) {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const t = createBotTranslator(locale);
@@ -78,7 +81,7 @@ export function BotHomeTickets({
   const actions = botTicketActions(home);
   const tickets = sortThreadsForSidebar(threads)
     .flatMap((thread) => {
-      if (thread.id === home.threadId || thread.archivedAt !== null || thread.snoozedUntil != null)
+      if (thread.id === home.threadId || !isBotTicketThread(thread) || thread.snoozedUntil != null)
         return [];
       const receipt = receipts.get(thread.id);
       const status = resolveBotTicketStatus(thread, receipt);
@@ -146,7 +149,7 @@ export function BotHomeTickets({
                   </button>
                 ) : null}
                 {status === "done" ? (
-                  <Settle
+                  <ThreadSettleButton
                     threadRef={scopeThreadRef(thread.environmentId, thread.id)}
                     settled={false}
                     compact

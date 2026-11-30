@@ -66,6 +66,7 @@ const setup = Effect.fn("test.setup")(function* (
   for (const threadId of options.chats ?? ["t1"]) addChat(threadId);
 
   const orchestration: BotHostOrchestrationShape = {
+    isThreadBusy: () => Effect.succeed(false),
     readOpenSessions: () => Effect.succeed([]),
     readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
     ensureProject: () => Effect.die("unused"),

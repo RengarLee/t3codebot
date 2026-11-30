@@ -1,6 +1,5 @@
 import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
-import { MAIN_BOT_ID } from "@t3tools/bot/contracts";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import {
@@ -24,31 +23,13 @@ import { InlineButton } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { isBotSessionThread } from "./useBotSessionChip";
-import { BotHomeTickets } from "./BotHomeTickets";
 import { resolveBotTicketStatus } from "./botTicketStatus";
 
-export function BotSessionFooterSettle({
-  threadRef,
-  allowSettle,
-}: {
-  readonly threadRef: ScopedThreadRef;
-  readonly allowSettle: boolean;
-}) {
+export function BotSessionFooterSettle({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const shell = useThreadShell(threadRef);
   const prepared = usePreparedConnection(threadRef.environmentId);
   const bots = useBotList(Option.isSome(prepared) ? prepared.value.httpBaseUrl : null);
-  const mainBot = bots.find((bot) => bot.id === MAIN_BOT_ID);
-  if (mainBot?.homeThreadId === threadRef.threadId) {
-    return (
-      <BotHomeTickets
-        key={threadRef.threadId}
-        home={threadRef}
-        bots={bots}
-        Settle={ThreadSettleButton}
-      />
-    );
-  }
-  if (!allowSettle || !isBotSessionThread(bots, shell?.projectId, threadRef.threadId)) return null;
+  if (!isBotSessionThread(bots, shell?.projectId, threadRef.threadId)) return null;
   return (
     <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center px-1 pb-2 text-xs text-muted-foreground">
       <ThreadSettleButton threadRef={threadRef} settled={false} />

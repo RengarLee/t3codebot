@@ -37,6 +37,7 @@ import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
+import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
 import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
@@ -179,7 +180,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
       yield* writeOpenSessionLedger(homeDeps).pipe(
         Effect.catchCause((cause) => Effect.logWarning("bot ledger startup failed", { cause })),
       );
-      yield* startBotEventSyncWorker(homeDeps, skillReview);
+      const notices = yield* makeHomeNoticeDelivery(homeDeps);
+      yield* notices.start;
+      yield* startBotEventSyncWorker(homeDeps, skillReview, notices);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))

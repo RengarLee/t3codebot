@@ -268,6 +268,9 @@ ${renderWorkingFoldersSection({ sessionsOnly: true })}
   URLs. If the receipt lacks the facts, read the session before replying.
 - When one wake contains several receipts, write one reply with one item per ticket. Keep each
   ticket's own session link, result, and artifact links next to that item.
+- For "Snoozed ticket is due" entries, add one short reminder with the listed tickets. Mention
+  only the reminders in this wake. Leave the tickets open and let the user decide what to do.
+  Do not repeat old reminders during ordinary replies or on an unchanged open-work list.
 - Only after a one-off session finishes and you are reporting its result, read ./SESSIONS.md and
   check the three reasons under "Sub-bots". If one holds, deliver the finished result first and, at
   the end of that same reply, propose turning this workflow into a sub-bot.

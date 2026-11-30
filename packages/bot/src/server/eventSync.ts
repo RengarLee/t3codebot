@@ -13,6 +13,7 @@ import {
   type BotSessionReceipt,
 } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
+import type { HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
 import { formatSessionLink, writeOpenSessionLedger } from "./openSessions.ts";
 import { writeFileIfChanged } from "./registry.ts";
@@ -64,6 +65,44 @@ function formatReceiptForHome(threadId: string, title: string, receipt: BotSessi
   }
   return lines.join("\n");
 }
+
+const deliverReceipt = Effect.fn("bot.eventSync.deliverReceipt")(function* (
+  deps: BotHomeDeps,
+  delivery: HomeNoticeDelivery | undefined,
+  input: {
+    readonly threadId: string;
+    readonly homeThreadId: string;
+    readonly runId: string;
+    readonly title: string;
+    readonly receipt: BotSessionReceipt;
+    readonly outcome: "completed" | "failed";
+  },
+) {
+  if (input.receipt.status === "waiting_user") return;
+  const text = formatReceiptForHome(input.threadId, input.title, input.receipt);
+  const id = `bot:receipt:${input.runId}`;
+  if (delivery !== undefined) {
+    yield* delivery.publish({
+      id,
+      threadId: input.threadId,
+      title: input.title,
+      text,
+      outcome: input.outcome,
+      kind: input.receipt.status === "done" ? "delivery" : "urgent",
+    });
+    return;
+  }
+  yield* deps.orchestration.sendMessage({
+    threadId: input.homeThreadId,
+    text,
+    notification: {
+      summary: input.title,
+      outcome: input.outcome,
+      detail: BOT_WAKE_NOTIFICATION_DETAIL,
+    },
+    clientRequestId: id,
+  });
+});
 
 const SESSION_LOG_LIMIT = 30;
 
@@ -166,10 +205,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   deps: BotHomeDeps,
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
+  delivery?: HomeNoticeDelivery,
 ) {
   if (event.type === "thread_changed") {
     const homes = yield* deps.store.getHomesByBot();
     if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
+      if (delivery !== undefined) yield* delivery.threadChanged(event);
       yield* writeOpenSessionLedger(deps);
     }
     return false;
@@ -206,17 +247,13 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
       if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
       yield* writeOpenSessionLedger(deps);
-      if (receipt.value.status === "waiting_user") return true;
-      yield* deps.orchestration.sendMessage({
-        threadId: session.homeThreadId,
-        text: formatReceiptForHome(event.threadId, session.thread.title, receipt.value),
-        notification: {
-          summary: session.thread.title,
-          outcome: "completed",
-          detail: BOT_WAKE_NOTIFICATION_DETAIL,
-        },
-        // One delivery per session run, even if the event is replayed.
-        clientRequestId: `bot:receipt:${event.runId}`,
+      yield* deliverReceipt(deps, delivery, {
+        threadId: event.threadId,
+        homeThreadId: session.homeThreadId,
+        runId: event.runId,
+        title: session.thread.title,
+        receipt: receipt.value,
+        outcome: "completed",
       });
       return true;
     }
@@ -361,15 +398,13 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
       yield* writeOpenSessionLedger(deps);
     }
-    yield* deps.orchestration.sendMessage({
-      threadId: session.homeThreadId,
-      text: formatReceiptForHome(event.threadId, session.thread.title, fallback),
-      notification: {
-        summary: session.thread.title,
-        outcome: "completed",
-        detail: BOT_WAKE_NOTIFICATION_DETAIL,
-      },
-      clientRequestId: `bot:receipt:${event.runId}`,
+    yield* deliverReceipt(deps, delivery, {
+      threadId: event.threadId,
+      homeThreadId: session.homeThreadId,
+      runId: event.runId,
+      title: session.thread.title,
+      receipt: fallback,
+      outcome: "completed",
     });
     return true;
   }
@@ -385,24 +420,26 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
     yield* writeOpenSessionLedger(deps);
   }
-  yield* deps.orchestration.sendMessage({
-    threadId: session.homeThreadId,
-    text: formatReceiptForHome(event.threadId, session.thread.title, fallback),
-    notification: {
-      summary: session.thread.title,
-      outcome: "failed",
-      detail: BOT_WAKE_NOTIFICATION_DETAIL,
-    },
-    clientRequestId: `bot:receipt:${event.runId}`,
+  yield* deliverReceipt(deps, delivery, {
+    threadId: event.threadId,
+    homeThreadId: session.homeThreadId,
+    runId: event.runId,
+    title: session.thread.title,
+    receipt: fallback,
+    outcome: "failed",
   });
   return true;
 });
 
 /** A scoped fiber, so disabling or reloading the bot module stops it. */
-export function startBotEventSyncWorker(deps: BotHomeDeps, review?: SkillReviewService) {
+export function startBotEventSyncWorker(
+  deps: BotHomeDeps,
+  review?: SkillReviewService,
+  delivery?: HomeNoticeDelivery,
+) {
   return deps.orchestration.subscribeThreadEvents().pipe(
     Stream.runForEach((event) =>
-      applyThreadLifecycleEvent(deps, event, review).pipe(
+      applyThreadLifecycleEvent(deps, event, review, delivery).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
         ),

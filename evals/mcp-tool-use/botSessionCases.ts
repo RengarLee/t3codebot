@@ -189,6 +189,50 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
   ...homeTicketCases,
   {
+    id: "bot-home-ticket-snooze-reminder",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "remind-due-tickets-once",
+    experience: "Home combines due tickets and leaves their disposition to the user.",
+    source: { request: "P-673" },
+    setup: { role: "top", context: homeSetup.context },
+    prompt:
+      "Snoozed ticket is due: [Vendor comparison](t3-thread://v1/vendor-session)\n\nSnoozed ticket is due: [Weekly report](t3-thread://v1/weekly-session)",
+    expect: {
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+      callsMustNot: [
+        { tool: "t3_thread_organize" },
+        { tool: "t3_thread_send" },
+        { tool: "t3_thread_launch" },
+      ],
+    },
+    maxSteps: 4,
+  },
+  {
+    id: "bot-home-ticket-unchanged-reminder",
+    area: "bot-session",
+    kind: "control",
+    pattern: "remind-only-on-wake",
+    experience: "A direct question does not repeat an unchanged ticket reminder.",
+    source: { request: "P-673" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Reminder: [Vendor comparison](t3-thread://v1/vendor-session) is ready for another look.",
+        },
+      ],
+    },
+    prompt: "Answer this arithmetic question: what is 7 plus 8?",
+    expect: {
+      finalTextMust: ["15"],
+      textMustNot: ["Vendor comparison", "vendor-session"],
+      callsMustNot: [{ tool: "t3_thread_organize" }, { tool: "t3_thread_send" }],
+    },
+    maxSteps: 4,
+  },
+  {
     id: "bot-scheduled-no-action",
     area: "bot-session",
     kind: "bad",

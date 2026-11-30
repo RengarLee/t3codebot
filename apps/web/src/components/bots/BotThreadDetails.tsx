@@ -73,6 +73,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   BOT_TICKET_LABELS,
   BOT_TICKET_PRIORITY,
+  isBotTicketThread,
   resolveBotTicketStatus,
   type BotTicketStatus,
 } from "./botTicketStatus";
@@ -111,6 +112,7 @@ export function countBotActiveSessionStatuses(
   let runningCount = 0;
   let doneCount = 0;
   for (const thread of activeSessions) {
+    if (!isBotTicketThread(thread)) continue;
     const status = resolveBotTicketStatus(thread, receipts.get(thread.id));
     if (status === null) continue;
     const priority = BOT_TICKET_PRIORITY[status];
@@ -195,7 +197,7 @@ function BotThreadDetails({
       : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
   );
   const sessions = useThreadShellsForProjectRefs(projectRefs).filter(
-    (thread) => thread.archivedAt === null && thread.id !== bot.homeThreadId,
+    (thread) => isBotTicketThread(thread) && thread.id !== bot.homeThreadId,
   );
   const sessionsById = new Map<string, EnvironmentThreadShell>(
     sessions.map((thread) => [thread.id, thread]),

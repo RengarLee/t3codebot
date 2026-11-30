@@ -1,4 +1,4 @@
-import type { BotSessionReceipt } from "@t3tools/bot/contracts";
+import { SKILL_REVIEW_TITLE_PREFIX, type BotSessionReceipt } from "@t3tools/bot/contracts";
 import type { BotMessageKey } from "@t3tools/bot/web/i18n";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
@@ -21,6 +21,10 @@ export const BOT_TICKET_PRIORITY = {
 
 export type BotTicketStatus = keyof typeof BOT_TICKET_PRIORITY;
 
+export function isBotTicketThread(thread: Pick<EnvironmentThreadShell, "archivedAt" | "title">) {
+  return thread.archivedAt === null && !thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX);
+}
+
 export const BOT_TICKET_LABELS = {
   blocked: "bots.ticket.blocked",
   needs_decision: "bots.ticket.needsDecision",
@@ -38,7 +42,7 @@ export function resolveBotTicketStatus(
   if (nativeStatus !== "ready" && nativeStatus !== "waiting") return nativeStatus;
   if (thread.runtime?.status === "running") return "waiting";
   if (thread.latestRun?.status === "failed") return "failed";
-  if (receipt?.status === "waiting_user") return "needs_decision";
+  if (receipt?.status === "waiting_user") return "waiting";
   if (receipt !== undefined) return receipt.status;
   if (thread.latestRun?.status === "completed") return "done";
   return nativeStatus === "waiting" ? nativeStatus : null;
