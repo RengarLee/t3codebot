@@ -35,6 +35,7 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { resolveThreadRouteTarget } from "../../threadRoutes";
+import { useSnoozeWakeClock } from "../Sidebar.logic";
 import { BotSessionStatusPills, countBotActiveSessionStatuses } from "../bots/BotThreadDetails";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
@@ -137,9 +138,11 @@ function BotSidebarStatusPills({
     useEnvironmentHttpBaseUrl(environmentId),
     activeSessions.length > 0,
   );
+  const now = useSnoozeWakeClock(activeSessions);
   const { attentionCount, runningCount, doneCount } = countBotActiveSessionStatuses(
     activeSessions,
     receipts,
+    now,
   );
   if (attentionCount === 0 && runningCount === 0 && doneCount === 0) return null;
   return (

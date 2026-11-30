@@ -50,6 +50,7 @@ export interface BotHostThreadInfo {
   readonly threadId: string;
   readonly projectId: string;
   readonly title: string;
+  readonly createdByServer?: boolean;
 }
 
 export interface BotHostLaunchThreadInput {

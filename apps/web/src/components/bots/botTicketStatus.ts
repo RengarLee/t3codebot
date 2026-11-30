@@ -25,6 +25,13 @@ export function isBotTicketThread(thread: Pick<EnvironmentThreadShell, "archived
   return thread.archivedAt === null && !thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX);
 }
 
+export function isBotTicketSnoozed(
+  thread: Pick<EnvironmentThreadShell, "snoozedUntil">,
+  now: number,
+) {
+  return thread.snoozedUntil != null && Date.parse(thread.snoozedUntil) > now;
+}
+
 export const BOT_TICKET_LABELS = {
   blocked: "bots.ticket.blocked",
   needs_decision: "bots.ticket.needsDecision",

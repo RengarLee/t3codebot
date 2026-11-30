@@ -21,6 +21,7 @@ import type { makeBotFileService } from "./botFiles.ts";
 import type { BotStoreError, SkillReviewCursorRecord, SkillReviewRecord } from "./db.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type {
+  BotHostOrchestrationShape,
   BotHostRuntimeMode,
   BotHostThreadLifecycleEvent,
   BotHostThreadMessage,
@@ -30,6 +31,22 @@ import { reconcileScope } from "./skillReconciler.ts";
 import { sharedSkillsRoot } from "./skillRoots.ts";
 import { parseSkillDescription } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
+
+export function settleSkillReviewThread(
+  orchestration: BotHostOrchestrationShape,
+  threadId: string,
+) {
+  return orchestration
+    .settleThread({
+      threadId,
+      clientRequestId: `bot:skill-review-settle:${threadId}`,
+    })
+    .pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("bot skill review settle skipped", { threadId, error }),
+      ),
+    );
+}
 
 /** Every number that decides when and how much a background review reads, in one place. */
 export interface SkillReviewPolicy {
@@ -281,19 +298,17 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
         reviewThreadId: row.reviewThreadId,
       });
     }
-    yield* orchestration
-      .settleThread({
-        threadId: row.reviewThreadId,
-        clientRequestId: `bot:skill-review-settle:${row.reviewThreadId}`,
-      })
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("bot skill review settle skipped", {
-            reviewThreadId: row.reviewThreadId,
-            error,
-          }),
-        ),
-      );
+    yield* Effect.gen(function* () {
+      if (yield* orchestration.isThreadBusy(row.reviewThreadId)) return;
+      yield* settleSkillReviewThread(orchestration, row.reviewThreadId);
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("bot skill review settle skipped", {
+          reviewThreadId: row.reviewThreadId,
+          error,
+        }),
+      ),
+    );
     const waiting = inflight.get(row.reviewThreadId);
     if (waiting !== undefined) yield* Deferred.succeed(waiting, undefined);
   });

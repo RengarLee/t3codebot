@@ -15,9 +15,14 @@ import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { cn } from "../../lib/utils";
 import { useThreadShellsForProjectRefs } from "../../state/entities";
 import { useEnvironmentHttpBaseUrl } from "../../state/environments";
-import { sortThreadsForSidebar } from "../Sidebar.logic";
+import { sortThreadsForSidebar, useSnoozeWakeClock } from "../Sidebar.logic";
 import { ThreadSettleButton } from "./BotSessionSettleControl";
-import { BOT_TICKET_PRIORITY, isBotTicketThread, resolveBotTicketStatus } from "./botTicketStatus";
+import {
+  BOT_TICKET_PRIORITY,
+  isBotTicketSnoozed,
+  isBotTicketThread,
+  resolveBotTicketStatus,
+} from "./botTicketStatus";
 import { botTicketActions } from "./botTicketActions";
 
 const COLLAPSED_COUNT = 3;
@@ -79,9 +84,14 @@ function BotHomeTickets({
     threads.length > 1,
   );
   const actions = botTicketActions(home);
+  const now = useSnoozeWakeClock(threads);
   const tickets = sortThreadsForSidebar(threads)
     .flatMap((thread) => {
-      if (thread.id === home.threadId || !isBotTicketThread(thread) || thread.snoozedUntil != null)
+      if (
+        thread.id === home.threadId ||
+        !isBotTicketThread(thread) ||
+        isBotTicketSnoozed(thread, now)
+      )
         return [];
       const receipt = receipts.get(thread.id);
       const status = resolveBotTicketStatus(thread, receipt);

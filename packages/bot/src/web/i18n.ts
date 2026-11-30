@@ -213,6 +213,18 @@ export const BOT_MESSAGES = {
     ru: "Открыть задачу снова",
     sv: "Öppna ärendet igen",
   },
+  "bots.ticket.snoozed": {
+    en: "Snoozed",
+    zh: "已暂放",
+    de: "Zurückgestellt",
+    es: "Pospuesto",
+    fr: "Reporté",
+    ja: "スヌーズ中",
+    ko: "나중에 처리",
+    "pt-BR": "Adiado",
+    ru: "Отложено",
+    sv: "Pausad",
+  },
   "bots.ticket.approve": {
     en: "Review approval",
     zh: "去审批",

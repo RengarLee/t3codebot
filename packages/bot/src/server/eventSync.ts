@@ -18,7 +18,7 @@ import type { BotHostThreadLifecycleEvent } from "./host.ts";
 import { formatSessionLink, writeOpenSessionLedger } from "./openSessions.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
-import type { SkillReviewService } from "./skillReview.ts";
+import { settleSkillReviewThread, type SkillReviewService } from "./skillReview.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 import { createSubBot } from "./subBots.ts";
 import { renderSessionLog } from "./template.ts";
@@ -222,6 +222,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     const thread = yield* deps.orchestration.getThread(event.threadId);
     if (thread?.title.startsWith(SKILL_REVIEW_TITLE_PREFIX) === true) {
       if (review !== undefined) yield* review.handleThreadEvent(event);
+      if (event.type === "run_status" && thread.createdByServer === true) {
+        const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
+        if (run?.isLatestRun === true) {
+          yield* settleSkillReviewThread(deps.orchestration, event.threadId);
+        }
+      }
       return false;
     }
   }

@@ -58,7 +58,7 @@ import {
   THREAD_DETAILS_PANEL_CHEVRON_CLASS,
   THREAD_DETAILS_PANEL_ROW_CLASS,
 } from "../chat/threadDetailsPanelStyles";
-import { sortThreadsForSidebar } from "../Sidebar.logic";
+import { sortThreadsForSidebar, useSnoozeWakeClock } from "../Sidebar.logic";
 import {
   ThreadPullRequestBadgeControl,
   prStatusIndicator,
@@ -74,6 +74,7 @@ import {
   BOT_TICKET_LABELS,
   BOT_TICKET_PRIORITY,
   isBotTicketThread,
+  isBotTicketSnoozed,
   resolveBotTicketStatus,
   type BotTicketStatus,
 } from "./botTicketStatus";
@@ -107,12 +108,13 @@ export function withBotThreadDetails<P extends HostDetailsProps>(Host: Component
 export function countBotActiveSessionStatuses(
   activeSessions: ReadonlyArray<EnvironmentThreadShell>,
   receipts: ReadonlyMap<string, BotSessionReceiptView>,
+  now: number,
 ): { readonly attentionCount: number; readonly runningCount: number; readonly doneCount: number } {
   let attentionCount = 0;
   let runningCount = 0;
   let doneCount = 0;
   for (const thread of activeSessions) {
-    if (!isBotTicketThread(thread)) continue;
+    if (!isBotTicketThread(thread) || isBotTicketSnoozed(thread, now)) continue;
     const status = resolveBotTicketStatus(thread, receipts.get(thread.id));
     if (status === null) continue;
     const priority = BOT_TICKET_PRIORITY[status];
@@ -199,6 +201,7 @@ function BotThreadDetails({
   const sessions = useThreadShellsForProjectRefs(projectRefs).filter(
     (thread) => isBotTicketThread(thread) && thread.id !== bot.homeThreadId,
   );
+  const now = useSnoozeWakeClock(sessions);
   const sessionsById = new Map<string, EnvironmentThreadShell>(
     sessions.map((thread) => [thread.id, thread]),
   );
@@ -207,6 +210,7 @@ function BotThreadDetails({
   );
   const isSettled = (thread: EnvironmentThreadShell) => statuses.get(thread.id) === "settled";
   const priority = (thread: EnvironmentThreadShell) => {
+    if (isBotTicketSnoozed(thread, now)) return 2;
     const status = statuses.get(thread.id);
     return status == null ? 2 : BOT_TICKET_PRIORITY[status];
   };
@@ -267,6 +271,7 @@ function BotThreadDetails({
               thread={thread}
               status={statuses.get(thread.id) ?? null}
               outcome={receipts.get(thread.id)?.outcome}
+              snoozed={isBotTicketSnoozed(thread, now)}
               current={thread.id === threadId}
               onView={() => actions.open(thread)}
               onOpen={(targetId, intent) => {
@@ -471,6 +476,7 @@ function BotSessionRow({
   thread,
   status,
   outcome,
+  snoozed,
   current,
   onView,
   onOpen,
@@ -481,6 +487,7 @@ function BotSessionRow({
   readonly onOpen: (threadId: ThreadId, intent: SideThreadOpenIntent) => void;
   readonly onView: () => void;
   readonly outcome: string | undefined;
+  readonly snoozed: boolean;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -491,8 +498,13 @@ function BotSessionRow({
   const t = createBotTranslator(locale);
   const settled = status === "settled";
   const recede = status === null || (!settled && BOT_TICKET_PRIORITY[status] === 2);
-  const topStatus =
-    status === "preparing" || status === "working"
+  const topStatus = snoozed
+    ? {
+        label: t("bots.ticket.snoozed"),
+        icon: "waiting" as const,
+        className: "text-muted-foreground",
+      }
+    : status === "preparing" || status === "working"
       ? {
           label:
             status === "preparing"

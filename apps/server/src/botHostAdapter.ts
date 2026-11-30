@@ -347,6 +347,9 @@ const layerBotServerHostLive = Layer.effect(
           threadId,
           projectId: records.value.thread.projectId,
           title: records.value.thread.title,
+          createdByServer:
+            records.value.thread.createdBy === "agent" &&
+            records.value.thread.creationSource === "server",
         };
       }),
 
