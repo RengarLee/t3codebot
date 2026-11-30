@@ -18,11 +18,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { T, msg, useGT, useMessages } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 import {
   HomeIcon,
   PanelRightOpenIcon,
-  CheckIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -30,7 +29,6 @@ import {
   CircleDotDashedIcon,
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
-  Undo2Icon,
   UserRoundIcon,
 } from "lucide-react";
 import {
@@ -44,7 +42,6 @@ import {
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useSupportsMultiplePullRequests } from "../../hooks/useSupportsMultiplePullRequests";
-import { useThreadActions } from "../../hooks/useThreadActions";
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { openSideThread } from "../../lib/sideChatPane";
@@ -79,6 +76,8 @@ import {
   resolveBotTicketStatus,
   type BotTicketStatus,
 } from "./botTicketStatus";
+import { ThreadSettleButton } from "./BotSessionSettleControl";
+import { botTicketActions } from "./botTicketActions";
 import { botDetailsPanelTitle } from "./botDetailsSurface";
 
 type HostDetailsProps = Pick<ComponentProps<typeof ThreadDetailsCard>, "anchor" | "handle"> & {
@@ -189,7 +188,6 @@ function BotThreadDetails({
 }) {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const navigate = useNavigate();
-  const { settleThread, unsettleThread } = useThreadActions();
   const receipts = useBotReceipts(useEnvironmentHttpBaseUrl(environmentId), true);
   const projectRefs = bots.flatMap((candidate) =>
     candidate.projectId === null
@@ -220,11 +218,12 @@ function BotThreadDetails({
   ].sort((a, b) => priority(a) - priority(b));
   const settled = sortSettledThreads(sessions.filter(isSettled));
   const panelRef = scopeThreadRef(environmentId, threadId);
+  const actions = botTicketActions(panelRef);
   const openSession = (id: ThreadId, intent: SideThreadOpenIntent) => {
     openSideThread({
       threadRef: scopeThreadRef(environmentId, id),
       panelRef,
-      intent,
+      intent: intent === "alternate" ? "main" : intent,
       navigate: (ref) =>
         void navigate({
           to: "/$environmentId/$threadId",
@@ -265,13 +264,13 @@ function BotThreadDetails({
               key={id}
               thread={thread}
               status={statuses.get(thread.id) ?? null}
+              outcome={receipts.get(thread.id)?.outcome}
               current={thread.id === threadId}
+              onView={() => actions.open(thread)}
               onOpen={(targetId, intent) => {
                 onSelect();
-                openSession(targetId, intent);
-              }}
-              onToggleSettle={(targetRef, currentlySettled) => {
-                void (currentlySettled ? unsettleThread(targetRef) : settleThread(targetRef));
+                if (intent === "primary") actions.select(thread, statuses.get(thread.id) ?? null);
+                else openSession(targetId, intent);
               }}
             />
           );
@@ -469,15 +468,17 @@ const STATUS_ICONS = {
 function BotSessionRow({
   thread,
   status,
+  outcome,
   current,
+  onView,
   onOpen,
-  onToggleSettle,
 }: {
   readonly thread: EnvironmentThreadShell;
   readonly status: BotTicketStatus | null;
   readonly current: boolean;
   readonly onOpen: (threadId: ThreadId, intent: SideThreadOpenIntent) => void;
-  readonly onToggleSettle: (threadRef: ScopedThreadRef, settled: boolean) => void;
+  readonly onView: () => void;
+  readonly outcome: string | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -508,13 +509,13 @@ function BotSessionRow({
           }
         : status === "approval"
           ? {
-              label: gt("Approval", { $context: "thread status: needs approval" }),
+              label: t("bots.ticket.approve"),
               icon: "approval" as const,
               className: "text-warning-foreground",
             }
           : status === "input"
             ? {
-                label: gt("Input", { $context: "thread status: needs user input" }),
+                label: t("bots.ticket.answer"),
                 icon: "input" as const,
                 className: "text-indigo-600 dark:text-indigo-300",
               }
@@ -588,7 +589,7 @@ function BotSessionRow({
     ) : null;
 
   return (
-    <li className="list-none">
+    <li className="flex min-w-0 list-none items-center gap-1">
       <div
         role="button"
         tabIndex={0}
@@ -602,7 +603,7 @@ function BotSessionRow({
           onOpen(thread.id, "primary");
         }}
         className={cn(
-          "group/sidebar-row relative flex h-9 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-md px-2.5 text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          "group/sidebar-row relative flex h-9 min-w-0 flex-1 cursor-pointer items-center gap-2.5 overflow-hidden rounded-md px-2.5 text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           current
             ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
             : recede || settled
@@ -610,80 +611,58 @@ function BotSessionRow({
               : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
         )}
       >
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate text-start text-sm",
-            recede || settled ? "font-normal" : "font-medium",
-            recede || settled
-              ? "text-foreground/75 group-hover/sidebar-row:text-foreground"
-              : "text-foreground",
-          )}
-        >
-          {thread.title}
-        </span>
+        <Tooltip>
+          <TooltipTrigger
+            render={<span className="min-w-0 flex-1 truncate text-start text-sm" />}
+            disabled={!outcome}
+          >
+            {thread.title}
+          </TooltipTrigger>
+          {outcome ? (
+            <TooltipPopup className="max-w-80 whitespace-pre-line">{outcome}</TooltipPopup>
+          ) : null}
+        </Tooltip>
         {prBadge}
-        <span className="relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end tabular-nums text-secondary-label">
+        {topStatus !== null && StatusIcon !== null ? (
           <span
             className={cn(
-              "inline-flex items-center",
-              (settled ||
-                (status !== "preparing" && status !== "working" && status !== "waiting")) &&
-                "transition-opacity group-any-hover/sidebar-row:opacity-0 group-focus-within/sidebar-row:opacity-0",
+              "inline-flex shrink-0 items-center gap-1 text-xs font-medium",
+              topStatus.className,
             )}
           >
-            {topStatus !== null && StatusIcon !== null ? (
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 text-xs font-medium",
-                  topStatus.className,
-                )}
-              >
-                <StatusIcon aria-hidden className="size-3 shrink-0" />
-                {topStatus.label}
-              </span>
-            ) : (
-              <span className="text-xs">
-                <RelativeTimeLabel
-                  timestamp={
-                    settled
-                      ? resolveSettledThreadTimestamp(thread)
-                      : resolveThreadActivityTimestamp(thread)
-                  }
-                />
-              </span>
-            )}
+            <StatusIcon aria-hidden className="size-3 shrink-0" />
+            {topStatus.label}
           </span>
-          {settled || (status !== "preparing" && status !== "working" && status !== "waiting") ? (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={settled ? gt("Un-settle thread") : gt("Settle thread")}
-                    data-testid={settled ? "bot-session-unsettle" : "bot-session-settle"}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onToggleSettle(threadRef, settled);
-                    }}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onKeyDown={(event) => event.stopPropagation()}
-                    className="pointer-events-none absolute inset-y-0 right-0 -mr-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100"
-                  />
-                }
-              >
-                {settled ? (
-                  <Undo2Icon className="mb-px size-3.5" />
-                ) : (
-                  <CheckIcon className="size-3" />
-                )}
-              </TooltipTrigger>
-              <TooltipPopup side="top">
-                {settled ? <T>Un-settle thread</T> : <T>Settle thread</T>}
-              </TooltipPopup>
-            </Tooltip>
-          ) : null}
-        </span>
+        ) : (
+          <span className="shrink-0 text-xs text-secondary-label">
+            <RelativeTimeLabel
+              timestamp={
+                settled
+                  ? resolveSettledThreadTimestamp(thread)
+                  : resolveThreadActivityTimestamp(thread)
+              }
+            />
+          </span>
+        )}
       </div>
+      {status !== "approval" && status !== "input" ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <InlineButton
+                aria-label={t("bots.ticket.open", { title: thread.title })}
+                onClick={onView}
+              />
+            }
+          >
+            <PanelRightOpenIcon aria-hidden className="size-3.5" />
+          </TooltipTrigger>
+          <TooltipPopup>{t("bots.ticket.view")}</TooltipPopup>
+        </Tooltip>
+      ) : null}
+      {status === "done" || settled ? (
+        <ThreadSettleButton threadRef={threadRef} settled={settled} compact />
+      ) : null}
     </li>
   );
 }

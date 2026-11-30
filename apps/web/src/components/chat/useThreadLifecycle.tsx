@@ -694,13 +694,11 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       actionLabel={gt("Dismiss")}
       onAction={acknowledgeActiveThreadWokeStable}
     />
-  ) : activeThreadRef &&
-    serverConfigLoaded &&
-    activeLatestRun &&
-    !isWorking &&
-    !runIsLive &&
-    canOperateThread ? (
-    <BotSessionFooterSettle key={`bot-settle:${activeThreadKey}`} threadRef={activeThreadRef} />
+  ) : activeThreadRef && serverConfigLoaded && canOperateThread ? (
+    <BotSessionFooterSettle
+      threadRef={activeThreadRef}
+      allowSettle={!!activeLatestRun && !isWorking && !runIsLive}
+    />
   ) : null;
   const toastThreadActionFailure =
     (title: string) => (result: AtomCommandResult<unknown, unknown>) => {
