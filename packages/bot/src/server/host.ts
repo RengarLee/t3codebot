@@ -121,6 +121,14 @@ export interface BotHostThreadMessage {
 
 export type BotHostThreadLifecycleEvent =
   | {
+      readonly type: "thread_changed";
+      readonly threadId: string;
+      readonly projectId: string;
+      readonly change: "created" | "metadata" | "snoozed" | "unsnoozed" | "disposition";
+      readonly snoozedUntil: string | null;
+      readonly occurredAt: string;
+    }
+  | {
       readonly type: "run_status";
       readonly threadId: string;
       readonly runId: string;
@@ -154,6 +162,7 @@ export interface BotHostOrchestrationShape {
       readonly title: string;
       readonly updatedAt: string;
       readonly snoozedUntil: string | null;
+      readonly runStatus: string | null;
     }>,
     BotHostError
   >;
