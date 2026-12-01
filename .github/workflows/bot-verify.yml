@@ -265,6 +265,7 @@ jobs:
           vp test run \
             apps/server/src/botHostAdapter.test.ts \
             scripts/bot-check-footprint.test.ts \
+            scripts/bot-rebrand.test.ts \
             scripts/bot-release-version.test.ts \
             scripts/bot-upstream-sync.test.ts \
             packages/shared/src/cliRelease.test.ts \

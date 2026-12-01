@@ -38,6 +38,8 @@ const BOT_OWNED_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 const BOT_OWNED_EXACT = new Set<string>([
+  // GitHub shows it in place of upstream's root README, which stays untouched.
+  ".github/README.md",
   "scripts/local-desktop.ts",
   "scripts/local-desktop.test.ts",
   "docs/operations/local-desktop.md",
