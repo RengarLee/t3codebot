@@ -1,4 +1,5 @@
-import { isHiddenBotWakeNotification, readBotWakeDeliveries } from "@t3tools/bot/contracts";
+import { isHiddenBotWakeNotification } from "@t3tools/bot/contracts";
+import { collectBotWakeDeliveries } from "../bots/botWakeDeliveries";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
@@ -1638,17 +1639,7 @@ export function deriveMessagesTimelineRows(
   const embeddedResultRunIds = new Set<RunId>();
   const botDeliveriesByRun = new Map<RunId, ReadonlyArray<string>>();
   for (const entry of timelineEntries) {
-    const item = entry.kind === "work" ? entry.entry.projectedItem?.item : undefined;
-    if (entry.kind === "work" && entry.entry.runId && item?.type === "notification") {
-      const ids = readBotWakeDeliveries(item.detail);
-      if (ids.length > 0) {
-        const previous = botDeliveriesByRun.get(entry.entry.runId);
-        botDeliveriesByRun.set(
-          entry.entry.runId,
-          previous ? [...new Set([...previous, ...ids])] : ids,
-        );
-      }
-    }
+    if (entry.kind === "work") collectBotWakeDeliveries(botDeliveriesByRun, entry.entry);
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
       embeddedResultRunIds.add(entry.runId);
     }
