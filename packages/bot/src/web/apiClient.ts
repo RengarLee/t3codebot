@@ -24,8 +24,6 @@ import {
   BOT_WORKING_FOLDERS_ROUTE_PREFIX,
   BotEnsureHomeResponseSchema,
   BotFileResponseSchema,
-  BotFileHistoryResponseSchema,
-  type BotFileRestoreRequest,
   BotListResponseSchema,
   BotUpdateProfileResponseSchema,
   BotUpdateWorkingFoldersResponseSchema,
@@ -395,16 +393,6 @@ export function setSkillReviewEnabled(enabled: boolean, options?: BotApiClientOp
 /** Starts a review of the bot's unreviewed chats without waiting for them; ignores the switch. */
 export function startSkillReview(botId: string, options?: BotApiClientOptions) {
   return postSkillCommand("reviewNow", { botId }, SkillReviewNowResponseSchema, options);
-}
-
-export function readBotFileHistory(
-  input: Pick<BotFileRestoreRequest, "botId" | "path">,
-  options?: BotApiClientOptions,
-) {
-  return postFileCommand("history", input, BotFileHistoryResponseSchema, options);
-}
-export function restoreBotFile(input: BotFileRestoreRequest, options?: BotApiClientOptions) {
-  return postFileCommand("restore", input, BotFileResponseSchema, options);
 }
 
 export function listBotSchedules(botId: string, options?: BotApiClientOptions) {

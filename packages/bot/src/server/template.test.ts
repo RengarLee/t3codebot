@@ -8,10 +8,11 @@ const skillRoots = {
   ownDir: "/bots/tutor/skills",
 };
 
+const MEMORY = "## Memory\n\nNothing yet.";
+
 const emptyNotes: BotStandingNotes = {
   instructions: "",
-  user: "",
-  memory: "",
+  memory: MEMORY,
 };
 
 describe("bot prompt templates", () => {
@@ -29,7 +30,7 @@ describe("bot prompt templates", () => {
     expect(bareFiles.has("SOUL.md")).toBe(false);
     expect(bareFiles.has("POLICY.md")).toBe(false);
     expect(bareFiles.has("INSTRUCTIONS.md")).toBe(false);
-    expect(bareFiles.has("MEMORY.md")).toBe(true);
+    expect(bareFiles.has("MEMORY.md")).toBe(false);
 
     const tailoredFiles = new Map(
       renderBotFiles({
@@ -47,7 +48,8 @@ describe("bot prompt templates", () => {
 
   it("compiles system boundaries, natural style, and faithful Home dispatch without boilerplate blocks", () => {
     const main = renderMainBotInstructions(skillRoots, emptyNotes);
-    expect(main).toContain("## Custom instructions and memory");
+    expect(main).not.toContain("## Custom instructions");
+    expect(main).toContain(`<!-- memory:begin -->\n${MEMORY}\n<!-- memory:end -->`);
     expect(main).not.toContain("<instructions>");
     expect(main).not.toContain("<persona>");
     expect(main).not.toContain("<policy>");
@@ -62,11 +64,10 @@ describe("bot prompt templates", () => {
   it("injects custom instructions when present and keeps natural response style and system boundaries", () => {
     const sub = renderMainBotInstructions(skillRoots, {
       instructions: "Teach in plain, friendly sentences.",
-      user: "",
-      memory: "",
+      memory: MEMORY,
     });
 
-    expect(sub).toContain("## Custom instructions and memory");
+    expect(sub).toContain("## Custom instructions");
     expect(sub).toContain("<instructions>\nTeach in plain, friendly sentences.\n</instructions>");
     expect(sub).not.toContain("<persona>");
     expect(sub).not.toContain("<policy>");

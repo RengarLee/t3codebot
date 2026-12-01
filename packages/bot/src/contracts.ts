@@ -586,34 +586,14 @@ export const BOT_FILES_ROUTE_PREFIX = `${BOT_API_PREFIX}/files` as const;
 export const BOT_FILE_COMMANDS = {
   read: "read",
   save: "save",
-  history: "history",
-  restore: "restore",
 } as const;
 export type BotFileCommand = keyof typeof BOT_FILE_COMMANDS;
 
-/** Optional per-bot standing instructions (role, tone, boundaries); starts empty with no boilerplate. */
+/** Optional per-bot standing instructions (persona, tone); the only file Settings edits. */
 export const BOT_INSTRUCTIONS_FILE = "INSTRUCTIONS.md";
-/** One bot's memory: facts and preferences about its own work. */
-export const BOT_MEMORY_FILE = "MEMORY.md";
-/** Facts about the user as a person, shared by every bot (it lives in `_shared/`). */
-export const BOT_USER_MEMORY_FILE = "USER.md";
-/** A memory file's size cap in UTF-8 bytes; both are copied into every session's instructions. */
-export const BOT_MEMORY_MAX_BYTES = 4096;
-export const BOT_MEMORY_HISTORY_LIMIT = 50;
 
-/**
- * The only files these commands touch. `USER.md` is the shared `_shared/USER.md` whatever the
- * bot; the others are in that bot's folder.
- */
-export const BotFilePathSchema = Schema.Literals([
-  BOT_INSTRUCTIONS_FILE,
-  BOT_MEMORY_FILE,
-  BOT_USER_MEMORY_FILE,
-]);
+export const BotFilePathSchema = Schema.Literals([BOT_INSTRUCTIONS_FILE]);
 export type BotFilePath = typeof BotFilePathSchema.Type;
-
-export const BotMemoryFilePathSchema = Schema.Literals([BOT_MEMORY_FILE, BOT_USER_MEMORY_FILE]);
-export type BotMemoryFilePath = typeof BotMemoryFilePathSchema.Type;
 
 export const BotFileReadRequestSchema = Schema.Struct({
   botId: Schema.String,
@@ -629,7 +609,7 @@ export const BotFileSchema = Schema.Struct({
 export type BotFile = typeof BotFileSchema.Type;
 export const BotFileResponseSchema = Schema.Struct({ file: BotFileSchema });
 
-/** Refused with 409 when the file changed since `expectedVersion` (the bot server writes memory too). */
+/** Refused with 409 when the file changed since `expectedVersion`. */
 export const BotFileSaveRequestSchema = Schema.Struct({
   botId: Schema.String,
   path: BotFilePathSchema,
@@ -637,47 +617,6 @@ export const BotFileSaveRequestSchema = Schema.Struct({
   expectedVersion: Schema.NullOr(Schema.String),
 });
 export type BotFileSaveRequest = typeof BotFileSaveRequestSchema.Type;
-
-/**
- * Why a memory revision exists: a background review remembered something, the user edited it in
- * Settings, the old memory files were moved in, or the file changed outside the bot server.
- */
-export const BotMemoryRevisionTriggerSchema = Schema.Literals([
-  "review",
-  "user_manual",
-  "migration",
-  "external",
-]);
-export type BotMemoryRevisionTrigger = typeof BotMemoryRevisionTriggerSchema.Type;
-
-export const BotMemoryRevisionSchema = Schema.Struct({
-  revision: Schema.Int,
-  content: Schema.String,
-  trigger: BotMemoryRevisionTriggerSchema,
-  reason: Schema.String,
-  /** The chat a review remembered this from; null otherwise. */
-  threadId: Schema.NullOr(Schema.String),
-  createdAt: Schema.String,
-});
-export type BotMemoryRevision = typeof BotMemoryRevisionSchema.Type;
-
-export const BotFileHistoryRequestSchema = Schema.Struct({
-  botId: Schema.String,
-  path: BotMemoryFilePathSchema,
-});
-/** Newest first, at most `BOT_MEMORY_HISTORY_LIMIT`. */
-export const BotFileHistoryResponseSchema = Schema.Struct({
-  revisions: Schema.Array(BotMemoryRevisionSchema),
-});
-export type BotFileHistoryResponse = typeof BotFileHistoryResponseSchema.Type;
-
-export const BotFileRestoreRequestSchema = Schema.Struct({
-  botId: Schema.String,
-  path: BotMemoryFilePathSchema,
-  revision: Schema.Int,
-  expectedVersion: Schema.NullOr(Schema.String),
-});
-export type BotFileRestoreRequest = typeof BotFileRestoreRequestSchema.Type;
 
 export const BOT_SCHEDULES_ROUTE = "/api/bots/schedules";
 export const BotSchedulesRequestSchema = Schema.Struct({ botId: Schema.String });

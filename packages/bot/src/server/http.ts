@@ -1,5 +1,3 @@
-import { migrateLegacyMemory } from "./legacyMemory.ts";
-
 import { runBotScheduleCommand } from "./schedules.ts";
 import {
   BOT_SCHEDULES_ROUTE,
@@ -46,6 +44,8 @@ import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import { writeMemoryCli } from "./memoryCli.ts";
+import { exportMemory } from "./memoryExport.ts";
+import { importLegacyMemory } from "./memoryImport.ts";
 import { makeSkillReview } from "./skillReview.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -136,10 +136,10 @@ export const botHttpRoutesLayer = Layer.unwrap(
       );
     yield* ensureMainBot;
 
-    for (const bot of (yield* listStateDirBots(stateDir)).bots) {
-      yield* migrateLegacyMemory(bot.path, bot.id, store);
-    }
-    yield* ensureMainBot;
+    yield* importLegacyMemory(paths.directory, store);
+    yield* exportMemory({ stateDir, store }, "all").pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot memory export failed", { cause })),
+    );
     const path = yield* Path.Path;
     yield* writeMemoryCli(path.join(paths.directory, MAIN_BOT_ID, "workspace")).pipe(
       Effect.catchCause((cause) => Effect.logWarning("bot memory CLI write failed", { cause })),
@@ -147,7 +147,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
 
     const botFiles = yield* makeBotFileService(
       stateDir,
-      store,
       ensureMainBot.pipe(
         Effect.andThen(
           refreshBotsForSkills({ stateDir, store, orchestration: host.orchestration }),

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Runs the generated script the way an agent does.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeUtil from "node:util";
 
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
@@ -14,6 +15,7 @@ import { MEMORY_CLI_PATH, writeMemoryCli } from "./memoryCli.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 const NOW = "2026-12-01T00:00:00.000Z";
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 describe("workspace memory CLI", () => {
   it.effect("prints the same hits as the server search and counts their use", () =>
@@ -67,23 +69,33 @@ describe("workspace memory CLI", () => {
       });
 
       const run = (...args: ReadonlyArray<string>) =>
-        NodeChildProcess.execFileSync(
-          process.execPath,
-          ["--no-warnings", path.join(workspace, MEMORY_CLI_PATH), ...args],
-          { encoding: "utf8" },
+        Effect.promise(() =>
+          execFile(process.execPath, [
+            "--no-warnings",
+            path.join(workspace, MEMORY_CLI_PATH),
+            ...args,
+          ]).then(({ stdout }) => stdout.trimEnd().split("\n")),
         );
 
-      for (const query of ["stock 数据库", "老王", '"B"', "nothing-here"]) {
-        const server = yield* store.memory.search(query, { touch: false, now: NOW });
-        const cli = run("search", ...query.split(" "))
-          .trimEnd()
-          .split("\n");
+      const queries = ["stock 数据库", "老王", '"B"', "nothing-here"];
+      const expected = yield* Effect.forEach(queries, (query) =>
+        store.memory.search(query, { touch: false, now: NOW }),
+      );
+      // Node is slow to start, so the runs go side by side, as parallel sessions would.
+      const [shown = [], ...found] = yield* Effect.all(
+        [
+          run("show", "f1", "r1", "n9"),
+          ...queries.map((query) => run("search", ...query.split(" "))),
+        ],
+        { concurrency: "unbounded" },
+      );
+      found.forEach((cli, index) => {
+        const server = expected[index] ?? [];
         expect(cli).toEqual(server.length === 0 ? ["No matches."] : server.map((hit) => hit.line));
-      }
+      });
       expect((yield* store.memory.get("fact", 1))?.uses).toBe(2);
       expect((yield* store.memory.get("note", 2))?.uses).toBe(1);
 
-      const shown = run("show", "f1", "r1", "n9").trimEnd().split("\n");
       expect(shown[0]).toMatch(/^f1 \{.*"source":"user".*"thread_id":"t1","message_id":"m1"/);
       expect(shown[1]).toMatch(/^r1 \{.*"thread_id":"thread:weekly"/);
       expect(shown[2]).toBe("n9 not found");

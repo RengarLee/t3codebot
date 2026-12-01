@@ -52,7 +52,6 @@ export function renderBotFiles(input: BotTemplateInput): ReadonlyArray<readonly 
   return [
     ["bot.yaml", renderBotYaml(input)],
     ...(instructions.length > 0 ? ([["INSTRUCTIONS.md", `${instructions}\n`]] as const) : []),
-    ["MEMORY.md", renderMemoryTemplate(input.name)],
     [
       "skills/README.md",
       "# Skills\n\nOne procedure per `skills/<name>/SKILL.md`. Add or change one only with the user's OK.\n",
@@ -61,14 +60,6 @@ export function renderBotFiles(input: BotTemplateInput): ReadonlyArray<readonly 
     ["workspace/CLAUDE.md", "@AGENTS.md\n"],
   ];
 }
-
-export function renderMemoryTemplate(name: string): string {
-  return `# Memory: ${name}\n\nOne fact or preference per line, starting with "- ". The bot server updates it after sessions; edit it in Settings.\n`;
-}
-
-/** `renderMemoryTemplate`'s header under any bot name; standing notes leave it out. */
-export const MEMORY_TEMPLATE_HEADER =
-  /^# Memory: .*\r?\n\r?\nOne fact or preference per line, starting with "- "\. The bot server updates it after sessions; edit it in Settings\.\r?\n/;
 
 function renderBotYaml(input: BotTemplateInput): string {
   return [
@@ -90,34 +81,43 @@ function tableCell(value: string): string {
   return value.replaceAll("|", "\\|").replaceAll(/\r?\n/g, " ");
 }
 
-/** A bot's custom instructions and memory as the bot server read them from disk; "" when missing. */
+/** What `AGENTS.md` copies in: the user's own `INSTRUCTIONS.md` and the exported memory section. */
 export interface BotStandingNotes {
   readonly instructions: string;
-  /** `_shared/USER.md`: about the user as a person, shared by every bot. */
-  readonly user: string;
+  /** `renderMemorySection`'s output; the bot server is the only writer. */
   readonly memory: string;
 }
 
-// Content the user typed must not close its own block.
-function noteBlock(tag: string, content: string, empty = ""): string {
-  const body = content.trim() || empty;
-  return `<${tag}>\n${body.replaceAll("</", "<\\/")}\n</${tag}>`;
+export const MEMORY_SECTION_BEGIN = "<!-- memory:begin -->";
+export const MEMORY_SECTION_END = "<!-- memory:end -->";
+
+/** The memory section an earlier export wrote into `AGENTS.md`; null when there is none. */
+export function extractMemorySection(agents: string): string | null {
+  const begin = agents.indexOf(MEMORY_SECTION_BEGIN);
+  const end = agents.indexOf(MEMORY_SECTION_END, begin);
+  if (begin < 0 || end < 0) return null;
+  return agents.slice(begin + MEMORY_SECTION_BEGIN.length, end).trim();
 }
 
-/** Copied in so the agent never has to read files outside the folders T3 grants it. */
+// Content the user typed must not close its own block.
+function noteBlock(tag: string, content: string): string {
+  return `<${tag}>\n${content.trim().replaceAll("</", "<\\/")}\n</${tag}>`;
+}
+
 function renderStandingNotesSection(notes: BotStandingNotes): string {
-  const instructionsBlock =
+  const instructions =
     notes.instructions.trim().length > 0
-      ? `${noteBlock("instructions", notes.instructions)}\n\n`
+      ? `## Custom instructions
+
+The user wrote these in Settings; follow them unless the current message says otherwise.
+
+${noteBlock("instructions", notes.instructions)}
+
+`
       : "";
-  return `## Custom instructions and memory
-
-The bot server copies these in from files the user edits in Settings. Do not look for them on disk and do not edit them.
-Memory holds facts and preferences the user taught you. Follow them unless the current message says otherwise. It is updated for you after your sessions.
-
-${instructionsBlock}${noteBlock("about_user", notes.user, "Nothing yet.")}
-
-${noteBlock("memory", notes.memory, "Nothing yet.")}`;
+  return `${instructions}${MEMORY_SECTION_BEGIN}
+${notes.memory.trim()}
+${MEMORY_SECTION_END}`;
 }
 
 function renderWorkingFoldersSection(): string {

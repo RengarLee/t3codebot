@@ -140,7 +140,7 @@ describe("bot server module", () => {
       expect(yield* fs.exists(`${created.path}/SOUL.md`)).toBe(false);
       expect(yield* fs.exists(`${created.path}/POLICY.md`)).toBe(false);
       expect(yield* fs.exists(`${created.path}/INSTRUCTIONS.md`)).toBe(false);
-      expect(yield* fs.exists(`${created.path}/MEMORY.md`)).toBe(true);
+      expect(yield* fs.exists(`${created.path}/MEMORY.md`)).toBe(false);
 
       const duplicate = yield* Effect.exit(createBotInStateDir(stateDir, { name: "代码评审助手" }));
       expect(Exit.isFailure(duplicate)).toBe(true);

@@ -317,7 +317,6 @@ export const MEMORY_MIGRATION_SQL = `
 `;
 
 const MEMORY_IMPORTED_KEY = "memory_v2_imported";
-const EXPORTED_TOP_KEY = "memory_exported_top";
 
 export interface MemoryStoreShape {
   /** Rows whose text already exists as an active or temp row of the same kind are skipped. */
@@ -376,9 +375,6 @@ export interface MemoryStoreShape {
     lines: ReadonlyArray<string>,
     now: string,
   ) => Effect.Effect<number | null, BotStoreError>;
-  /** The memory section last exported into `AGENTS.md`, so other rewrites of it keep it as is. */
-  readonly exportedTop: () => Effect.Effect<string, BotStoreError>;
-  readonly setExportedTop: (section: string) => Effect.Effect<void, BotStoreError>;
 }
 
 interface RawItemRow {
@@ -752,13 +748,5 @@ export function makeMemoryStore(
           return inserted.length;
         }),
       ),
-
-    exportedTop: () =>
-      tryOp("memory.exportedTop", () => readSetting(EXPORTED_TOP_KEY)?.value ?? ""),
-
-    setExportedTop: (section) =>
-      tryOp("memory.setExportedTop", () => {
-        writeSetting(EXPORTED_TOP_KEY, section);
-      }),
   };
 }

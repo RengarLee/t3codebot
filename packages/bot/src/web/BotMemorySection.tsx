@@ -1,8 +1,6 @@
-import { useState } from "react";
-
-import { BOT_INSTRUCTIONS_FILE, BOT_MEMORY_FILE, BOT_USER_MEMORY_FILE } from "../contracts.ts";
+import { BOT_INSTRUCTIONS_FILE } from "../contracts.ts";
 import { BotFileEditor } from "./BotFileEditor.tsx";
-import type { BotMessageKey, BotTranslator } from "./i18n.ts";
+import type { BotTranslator } from "./i18n.ts";
 import { SKILL_CARD_CLASS } from "./skillUi.tsx";
 
 interface BotFileSectionProps {
@@ -46,72 +44,12 @@ export function BotInstructionsSection({ botId, httpBaseUrl, t }: BotFileSection
   );
 }
 
-type MemoryTab = "bot" | "user";
-
-const MEMORY_TABS: ReadonlyArray<{
-  readonly id: MemoryTab;
-  readonly label: BotMessageKey;
-  readonly description: BotMessageKey;
-}> = [
-  {
-    id: "bot",
-    label: "bots.memory.tab.bot",
-    description: "bots.memory.bot.description",
-  },
-  {
-    id: "user",
-    label: "bots.memory.tab.user",
-    description: "bots.memory.user.description",
-  },
-];
-
-export function BotMemorySection({ botId, httpBaseUrl, t }: BotFileSectionProps) {
-  const [tab, setTab] = useState<MemoryTab>("bot");
-
+export function BotMemorySection({ botId, t }: BotFileSectionProps) {
   return (
     <section className="space-y-2.5" data-testid={`bot-memory-${botId}`}>
       <SectionHeading title={t("bots.memory.title")} />
       <div className={SKILL_CARD_CLASS}>
-        <div className="space-y-2.5 px-3 py-3 sm:px-4">
-          <p className="text-xs leading-normal text-muted-foreground">
-            {t("bots.memory.description")}
-          </p>
-          <div
-            role="tablist"
-            aria-label={t("bots.memory.title")}
-            className="inline-flex rounded-lg border border-border bg-background p-0.5"
-          >
-            {MEMORY_TABS.map((entry) => (
-              <button
-                key={entry.id}
-                type="button"
-                role="tab"
-                aria-selected={entry.id === tab}
-                data-testid={`bot-memory-tab-${entry.id}`}
-                onClick={() => setTab(entry.id)}
-                className={
-                  entry.id === tab
-                    ? "h-6 cursor-pointer rounded-md bg-accent px-2.5 text-xs font-medium text-foreground"
-                    : "h-6 cursor-pointer rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-                }
-              >
-                {t(entry.label)}
-              </button>
-            ))}
-          </div>
-        </div>
-        {MEMORY_TABS.map((entry) => (
-          <div key={entry.id} role="tabpanel" hidden={entry.id !== tab}>
-            <SectionNote>{t(entry.description)}</SectionNote>
-            <BotFileEditor
-              botId={botId}
-              path={entry.id === "bot" ? BOT_MEMORY_FILE : BOT_USER_MEMORY_FILE}
-              label={t(entry.label)}
-              httpBaseUrl={httpBaseUrl}
-              t={t}
-            />
-          </div>
-        ))}
+        <SectionNote>{t("bots.memory.description")}</SectionNote>
       </div>
     </section>
   );
