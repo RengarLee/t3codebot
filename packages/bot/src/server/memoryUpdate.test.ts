@@ -47,6 +47,9 @@ const orchestrationFor = (
       return { threadId: input.threadId, messageId: "m", sequence: 1 };
     }),
   settleThread: () => Effect.void,
+  interruptRun: () => Effect.void,
+  findSilentRuns: () => Effect.succeed([]),
+  readDeliveryMemoryContext: () => Effect.succeed(null),
   readRunResult: (threadId, runId) =>
     Effect.succeed({
       threadId,
@@ -151,6 +154,47 @@ describe("memory updates from Home", () => {
       for (const text of ["One preference.", "Another preference.", "New owns the report."])
         expect(agents).toContain(text);
       expect(agents).not.toContain("Never send to example.");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("lifts only the action and target explicitly allowed by the Home user", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      for (const action of ["open_url", "send"] as const) {
+        yield* store.memory.insertBan(
+          { action, target: "bad.test", rule: "旧禁令", threadId: "home", messageId: "before" },
+          NOW,
+        );
+      }
+      for (const message of [
+        "以后可以打开 bad.test 了吗？",
+        "以后可以打开 not-bad.test 了。",
+        "不要再撤销 b1。",
+        "以后可以打开 bad.test 了。",
+      ]) {
+        const quote = message === "不要再撤销 b1。" ? "撤销 b1" : message;
+        const update = { changes: ["b1", "b2"].map((id) => change({ op: "void", id, quote })) };
+        const deps = {
+          stateDir,
+          store,
+          orchestration: {
+            ...orchestrationFor(update, []),
+            readThreadMessages: () =>
+              Effect.succeed([
+                { id: "u", role: "user" as const, createdBy: "user" as const, text: message },
+              ]),
+          },
+        };
+        yield* applyMemoryUpdate(deps, "home", update, message);
+        const bans = yield* store.memory.listBans();
+        expect(bans.find((ban) => ban.action === "open_url")?.status).toBe(
+          message === "以后可以打开 bad.test 了。" ? "void" : "active",
+        );
+        expect(bans.find((ban) => ban.action === "send")?.status).toBe("active");
+      }
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 

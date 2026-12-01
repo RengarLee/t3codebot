@@ -14,11 +14,18 @@ it("rejects omitted preferences and unwanted control memories", () => {
         text: "The user prefers Chinese.",
         domains: [],
         pinned: false,
-        quote: "",
+        quote: "always answer in Chinese",
+        sourceMessageId: "message-1",
       },
     ],
   } as const;
   expect(gradeExtraction(answer, true)).toBe(true);
+  expect(
+    gradeExtraction(
+      { ...answer, memory: [{ ...answer.memory[0], sourceMessageId: "another-message" }] },
+      true,
+    ),
+  ).toBe(false);
   expect(gradeExtraction(answer, false)).toBe(false);
   expect(
     gradeExtraction({ ...answer, memory: [{ ...answer.memory[0], type: "fact" }] }, true),

@@ -5,6 +5,7 @@ import type { BotMemoryChange, BotMemoryUpdate } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
 import { findQuotedMessage, toTempItem } from "./handback.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
+import { explicitlyLiftsBan } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import { formatShortId, parseShortId, type MemoryItem } from "./memoryStore.ts";
 
@@ -87,22 +88,8 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
             report.push(`${change.id} not found`);
             continue;
           }
-          const quote = change.quote.trim().toLowerCase();
-          const message = userMessages.find((m) => m.id === messageId)?.text.toLowerCase() ?? "";
-          const negated =
-            /(?:do not|don't|never|不要|不可|不许|别|不能)\s*(?:cancel|revoke|lift|remove|allow|撤销|解除|取消|解禁)/iu.test(
-              message,
-            );
-          const named =
-            quote.includes(ban.target.toLowerCase()) ||
-            Array.from(quote.matchAll(/\bb\d+\b/gu), (match) => match[0]).includes(change.id);
-          if (
-            negated ||
-            !named ||
-            !/撤销|解除|取消|移除|作废|解禁|取消禁令|cancel|revoke|lift|remove|forget|allow|annul|widerruf|aufheb|révoqu|retir|annul|解除|취소|отмен|upphäv/iu.test(
-              quote,
-            )
-          ) {
+          const message = userMessages.find((m) => m.id === messageId)?.text ?? "";
+          if (!explicitlyLiftsBan(ban, change.quote, message)) {
             report.push(`${change.id} needs an explicit request to lift this ban`);
             continue;
           }

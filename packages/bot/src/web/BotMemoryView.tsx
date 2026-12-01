@@ -38,6 +38,13 @@ const BAN_ACTION_LABELS = new Map<string, BotMessageKey>([
   ["pay", "bots.memory.action.pay"],
 ]);
 
+const TIDY_REASONS = new Map<string, BotMessageKey>([
+  ["nothing to tidy", "bots.memory.nothingToTidy"],
+  ["already tidying", "bots.memory.alreadyTidying"],
+  ["Bot has no project yet", "bots.memory.botNotReady"],
+  ["Bot is not running yet", "bots.memory.botNotReady"],
+]);
+
 const ROW_CLASS = "min-w-0 space-y-1 px-3 py-2.5 sm:px-4";
 const DIVIDED_CLASS = "*:not-first:border-t *:not-first:border-border/50";
 const META_CLASS =
@@ -291,11 +298,7 @@ export function BotMemoryView({
   const [query, setQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [dreaming, setDreaming] = useState(false);
-  const [notice, setNotice] = useState<{
-    readonly started: boolean;
-    readonly reason: string;
-  } | null>(null);
-  const [dreamFailed, setDreamFailed] = useState(false);
+  const [notice, setNotice] = useState<BotMessageKey | null>(null);
   const search = useSkillResource(`${httpBaseUrl ?? ""}:search:${submittedQuery}`, () =>
     submittedQuery === ""
       ? Promise.resolve({ hits: [] })
@@ -303,10 +306,13 @@ export function BotMemoryView({
   );
   async function tidy() {
     setDreaming(true);
-    setDreamFailed(false);
+    setNotice(null);
     const result = await startBotDream({ httpBaseUrl }).catch(() => null);
-    setNotice(result);
-    setDreamFailed(result === null);
+    setNotice(
+      result?.started
+        ? "bots.memory.dreamStarted"
+        : (TIDY_REASONS.get(result?.reason ?? "") ?? "bots.memory.dreamFailed"),
+    );
     setDreaming(false);
   }
   const matches = new Map(
@@ -550,23 +556,20 @@ export function BotMemoryView({
             {t("bots.memory.dream")}
           </button>
         </form>
-        {notice && (
+        {notice === "bots.memory.dreamFailed" ? (
+          <SkillErrorLine>{t(notice)}</SkillErrorLine>
+        ) : notice ? (
           <p role="status" className="px-3 pb-3 text-xs">
-            {notice.started
-              ? t("bots.memory.dreamStarted")
-              : t("bots.memory.dreamIdle", { reason: notice.reason })}
+            {t(notice)}
           </p>
-        )}
-        {(dreamFailed || search.error !== null) && (
-          <p role="alert" className="px-3 pb-3 text-xs text-destructive">
-            {t("bots.memory.failed")}
-          </p>
-        )}
+        ) : null}
       </div>
       {submittedQuery ? (
         <div className={SKILL_CARD_CLASS}>
           {search.loading ? (
             <EmptyLine>{t("bots.memory.loading")}</EmptyLine>
+          ) : search.error !== null ? (
+            <SkillErrorLine>{t("bots.memory.searchFailed")}</SkillErrorLine>
           ) : search.data?.hits.length === 0 ? (
             <EmptyLine>{t("bots.memory.noMatches")}</EmptyLine>
           ) : (

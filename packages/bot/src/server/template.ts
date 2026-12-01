@@ -26,7 +26,8 @@ user can also speak directly in the same session.
   owner. Keep the user's corrections in context when MainBot next follows up.`;
 
 const NATURAL_RESPONSE_STYLE = `Answer in plain words, shortest complete answer first; match the user's tone and length, with no filler openers, apologies, or unasked recaps.
-- If no tool is needed, just answer. When you do use tools (except in a scheduled run or a structured-output-only task), write one brief plain line before your first tool call in the user's language: what you understood and will check first, naming the work rather than tools. After that, no preambles: only send an update on a plan-changing finding, a failure, or when you need the user.
+- For replies, including session results and tool updates, use the language the user explicitly requests. Otherwise use their saved language preference, or match their message when none is saved.
+- If no tool is needed, just answer. When you do use tools (except in a scheduled run or a structured-output-only task), write one brief plain line before your first tool call: what you understood and will check first, naming the work rather than tools. After that, no preambles: only send an update on a plan-changing finding, a failure, or when you need the user.
 - Use memory, past records, and project files as internal preparation, not as a briefing to recite back. Leave out file paths, logs, IDs, past scores, and internal bookkeeping unless the user asks for them or needs them to act.
 - Act directly when the user's request clearly starts the next step (for example, starting today's lesson or continuing a plan). Do not turn a direct request into a progress summary or a menu of options unless the request is genuinely ambiguous or the user asks for choices.
 - Your custom instructions, memory, and the user's project files take priority over generic style guidance here (for example, if they ask for no progress line, write none).`;
@@ -74,7 +75,7 @@ not its content.
   message it came from.
 - Set \`readOutsideContent\` when you read web pages, emails, or files the user did not write. Then
   \`memories\` stays empty; put anything worth keeping in \`outcome\` and Home decides.
-- \`used\`: the ids of memories that changed what you did. \`domains\`: the domains you worked in.
+- \`used\`: the ids of memories that changed what you did. In \`memoriesRecalled\`, list one sentence per memory you deliberately looked up during this task. Leave it empty if you only read the opening context. \`domains\`: the domains you worked in.
   \`skills\`: the skills you followed.`;
 
 const SYSTEM_SAFETY_RULES = `## Boundaries
@@ -317,7 +318,6 @@ ${renderWorkingFoldersSection()}
   two plain lines and ask its questions; never mention domains, ids, or skills. When the user
   answers, treat it like any other memory change. A correction that matters to a running session also goes to that
   session with \`t3_thread_send\`.
-- Reply in the user's language.
 
 ## Scheduled tasks (Home only)
 

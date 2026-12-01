@@ -2,7 +2,11 @@ import * as Effect from "effect/Effect";
 
 import type { BotHandbackMemory, BotSessionReceipt } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
-import type { BotHostOrchestrationShape, BotHostThreadMessage } from "./host.ts";
+import type {
+  BotDeliveryMemoryContext,
+  BotHostOrchestrationShape,
+  BotHostThreadMessage,
+} from "./host.ts";
 import { parseShortId, type MemoryKind, type NewMemoryItem } from "./memoryStore.ts";
 
 export const MEMORY_TEXT_MAX_LENGTH = 300;
@@ -70,25 +74,47 @@ const resolveMemoryItems = Effect.fn("bot.memory.resolveItems")(function* (
   threadId: string,
   items: ReadonlyArray<BotHandbackMemory>,
   homeThreadId?: string,
+  sources?: BotDeliveryMemoryContext["sources"],
 ) {
   if (items.length === 0) return [];
   const messages = (yield* deps.orchestration.readThreadMessages(threadId)) ?? [];
+  const sourceIds = sources && new Set(sources.map((source) => source.messageId));
+  const localMessages = sourceIds
+    ? messages.filter((message) => sourceIds.has(message.id))
+    : messages;
   const homeMessages =
     homeThreadId && items.some((item) => item.source === "user")
       ? ((yield* deps.orchestration.readThreadMessages(homeThreadId)) ?? []).filter(
           (m) => m.role === "user" && m.createdBy === "user",
         )
       : [];
-  const userMessages = messages.filter(
+  const userMessages = localMessages.filter(
     (message) => message.role === "user" && message.createdBy === "user",
   );
   const dispatches = messages.filter((m) => m.role === "user" && m.createdBy === "agent");
   return items.flatMap((item) => {
-    const candidates = item.source === "user" ? userMessages : messages;
+    const candidates = item.source === "user" ? userMessages : localMessages;
     const messageId = findQuotedMessage(candidates, item.quote);
     if (item.source === "user" && messageId === null) {
-      if (!homeThreadId || !findQuotedMessage(dispatches, item.quote)) return [];
-      const origin = findQuotedMessage(homeMessages, item.quote);
+      if (!homeThreadId) return [];
+      const dispatchIds = new Set(
+        dispatches.flatMap((dispatch) => findQuotedMessage([dispatch], item.quote) ?? []),
+      );
+      if (dispatchIds.size === 0) return [];
+      const parentIds =
+        sources &&
+        new Set(
+          sources
+            .filter(
+              (source) =>
+                source.dispatchMessageId != null && dispatchIds.has(source.dispatchMessageId),
+            )
+            .map((source) => source.messageId),
+        );
+      const parents = parentIds
+        ? homeMessages.filter((message) => parentIds.has(message.id))
+        : homeMessages;
+      const origin = findQuotedMessage(parents, item.quote);
       return origin ? (toTempItem(item, homeThreadId, origin) ?? []) : [];
     }
     return toTempItem(item, threadId, messageId) ?? [];
@@ -122,13 +148,24 @@ export const ingestHandback = Effect.fn("bot.memory.ingestHandback")(function* (
   now: string,
   homeThreadId?: string,
   runId?: string,
+  isLatestRun = true,
 ) {
   const used = memoryRefs(receipt.used ?? []);
   const outside =
     receipt.readOutsideContent || (yield* deps.store.memory.readOutsideContent(threadId));
-  const rows = outside
-    ? []
-    : yield* resolveMemoryItems(deps, threadId, receipt.memories ?? [], homeThreadId);
+  const items = outside ? [] : (receipt.memories ?? []);
+  // The thread already includes later turns by the time a delayed receipt arrives.
+  const context =
+    !isLatestRun && items.length > 0 && runId && homeThreadId
+      ? yield* deps.orchestration.readDeliveryMemoryContext(threadId, runId, homeThreadId, 0)
+      : null;
+  const rows = yield* resolveMemoryItems(
+    deps,
+    threadId,
+    items,
+    homeThreadId,
+    isLatestRun ? undefined : (context?.sources ?? []),
+  );
   return yield* deps.store.memory.applyHandback(runId, rows, used, now);
 });
 

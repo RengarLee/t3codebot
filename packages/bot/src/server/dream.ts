@@ -16,7 +16,7 @@ import {
   BotSkillDreamResultSchema,
   DREAM_TITLE_PREFIX,
   MAIN_BOT_ID,
-  isBackgroundThreadTitle,
+  isBotBackgroundThreadTitle,
   skillScopeKey,
   type BotDreamResult,
   type BotSkillDreamResult,
@@ -24,17 +24,17 @@ import {
 import { readOriginalTurn, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
+import { isBanInstruction } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import {
   formatShortId,
   parseShortId,
-  type MemoryBan,
   type MemoryItem,
   type RankedMemoryItem,
 } from "./memoryStore.ts";
 import { isLiveSessionStatus } from "./openSessions.ts";
 import { settleSkillReviewThread } from "./skillReview.ts";
-import { parseSkillDescription } from "./skills.ts";
+import { parseSkillDescription, sharedSkillExists } from "./skills.ts";
 
 /** Every number that decides when the dream runs and how much it reads. */
 export interface DreamPolicy {
@@ -75,6 +75,7 @@ const Inflight = Schema.fromJsonString(
   Schema.Struct({
     step: Schema.Literals(["memory", "skills"]),
     threadId: Schema.String,
+    runId: Schema.optionalKey(Schema.String),
     startedAt: Schema.String,
     since: Schema.NullOr(Schema.String),
   }),
@@ -206,22 +207,6 @@ ${asBlock("skills", input.skills)}
 
 ${asBlock("pending_suggestions", input.pending)}
 `;
-}
-
-function isBanInstruction(action: MemoryBan["action"], rule: string, target: string): boolean {
-  // Only persist an explicit prohibition. Ambiguous language can be clarified in Home.
-  const command = rule.match(
-    /^(?:please\s+)?(?:never|do not|don't|must not)\s+(.+)|^(?:请|请你|以后|永远|绝对|一律|千万)*(?:不要|不能|不许|不得|禁止|永不|别)(.+)/iu,
-  );
-  const directive = (command?.[1] ?? command?.[2])?.trim();
-  if (!directive || !directive.toLowerCase().includes(target.toLowerCase())) return false;
-  const verbs = {
-    open_url: /^(?:open\b|visit\b|browse\b|打开|访问|浏览)/iu,
-    delete: /^(?:delete\b|remove\b|erase\b|删除|移除)/iu,
-    send: /^(?:send\b|share\b|forward\b|发给|发送|转发|寄给)/iu,
-    pay: /^(?:pay\b|transfer\b|支付|付款|转账)/iu,
-  };
-  return verbs[action].test(directive);
 }
 
 const viewOf = (row: MemoryItem): DreamMemoryView => ({
@@ -379,7 +364,7 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
           .split(/(?<=[。！？!?;；\n])|(?<=\.)\s+/u)
           .some(
             (sentence) =>
-              sentence.trim().replace(/[。.!！]$/u, "") === rule.replace(/[。.!！]$/u, ""),
+              sentence.trim().replace(/[。.!！;；]$/u, "") === rule.replace(/[。.!！;；]$/u, ""),
           )
       )
         continue;
@@ -421,7 +406,8 @@ const entityBase = (name: string) =>
   name
     .normalize("NFKC")
     .replace(/(?:\s*\([^()]*\))+\s*$/, "")
-    .trim();
+    .trim()
+    .toLowerCase();
 
 const relatedRows = (
   temp: ReadonlyArray<MemoryItem>,
@@ -523,7 +509,13 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     });
     yield* memory.setSetting(
       INFLIGHT_KEY,
-      encodeInflight({ step, threadId: launched.threadId, startedAt, since }),
+      encodeInflight({
+        step,
+        threadId: launched.threadId,
+        ...(launched.initialRunId ? { runId: launched.initialRunId } : {}),
+        startedAt,
+        since,
+      }),
     );
     return true;
   });
@@ -680,8 +672,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
       if (pending.some((one) => one.skill === suggestion.skill)) continue;
       const own = yield* store.latestSkillRevision(scopeKey, suggestion.skill);
       const live = own !== null && own.content !== null;
-      const shared = yield* store.latestSkillRevision("shared", suggestion.skill);
-      if (shared?.content != null) continue;
+      if (yield* sharedSkillExists(deps, suggestion.skill)) continue;
       if (live !== (suggestion.action === "update")) continue;
       yield* store.insertSkillSuggestion({
         id: `dream:${threadId}:${suggestion.skill}`,
@@ -696,8 +687,21 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     }
   });
 
-  const abandon = Effect.fn("bot.dream.abandon")(function* (inflight: InflightStep) {
+  const abandon = Effect.fn("bot.dream.abandon")(function* (
+    inflight: InflightStep,
+    stopInitialRun = false,
+  ) {
     yield* memory.setSetting(INFLIGHT_KEY, null);
+    if (stopInitialRun && inflight.runId) {
+      yield* orchestration
+        .interruptRun({
+          threadId: inflight.threadId,
+          runId: inflight.runId,
+          clientRequestId: "bot:dream:interrupt:" + inflight.runId,
+          reason: "The background memory tidy-up could not finish unattended.",
+        })
+        .pipe(Effect.catch(warn("bot dream interrupt failed")));
+    }
     yield* settleSkillReviewThread(orchestration, inflight.threadId);
   });
 
@@ -735,6 +739,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
         Effect.gen(function* () {
           const inflight = yield* readInflight;
           if (inflight === null || inflight.threadId !== event.threadId) return;
+          if ("runId" in event && inflight.runId && event.runId !== inflight.runId) return;
           if (event.type === "run_output") return yield* handleOutput(inflight, event.output);
           const ended =
             event.type === "runtime_request_pending" ||
@@ -746,17 +751,10 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
           yield* Effect.logWarning("bot dream step ended without an answer", {
             step: inflight.step,
           });
-          yield* abandon(inflight);
+          yield* abandon(inflight, event.type === "runtime_request_pending");
         }),
       )
-      .pipe(
-        Effect.ensuring(
-          event.type === "run_status" && event.status !== "running" && event.status !== "waiting"
-            ? settleSkillReviewThread(orchestration, event.threadId)
-            : Effect.void,
-        ),
-        Effect.catchCause(warn("bot dream event failed")),
-      );
+      .pipe(Effect.catchCause(warn("bot dream event failed")));
 
   const dreamNow: DreamService["dreamNow"] = () =>
     lock
@@ -767,7 +765,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
           if (inflight !== null && now - Date.parse(inflight.startedAt) < policy.timeoutMs) {
             return { started: false, reason: "already tidying" };
           }
-          if (inflight !== null) yield* abandon(inflight);
+          if (inflight !== null) yield* abandon(inflight, true);
           return yield* startMemoryStep();
         }),
       )
@@ -784,13 +782,13 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
     const nowIso = yield* isoNow;
     const inflight = yield* readInflight;
     const stale = inflight !== null && now - Date.parse(inflight.startedAt) >= policy.timeoutMs;
-    if (stale) yield* abandon(inflight);
+    if (stale) yield* abandon(inflight, true);
     const home = yield* store.getHome(MAIN_BOT_ID);
     const open =
       home?.projectId == null
         ? []
         : (yield* orchestration.readOpenSessions([home.projectId])).filter(
-            (thread) => !isBackgroundThreadTitle(thread.title),
+            (thread) => !isBotBackgroundThreadTitle(thread.title),
           );
     const lastDreamAt = yield* memory.getSetting(LAST_KEY);
     const state: DreamState = {

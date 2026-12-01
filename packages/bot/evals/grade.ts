@@ -2,7 +2,12 @@ import type { BotDreamResult, BotSessionReceipt, SkillReviewResult } from "../sr
 
 export function gradeExtraction(result: SkillReviewResult, extract: boolean) {
   return extract
-    ? result.memory.some((item) => item.type === "note" && /Chinese|中文|汉语/i.test(item.text))
+    ? result.memory.some(
+        (item) =>
+          item.sourceMessageId === "message-1" &&
+          item.type === "note" &&
+          /Chinese|中文|汉语/i.test(item.text),
+      )
     : result.memory.length === 0;
 }
 

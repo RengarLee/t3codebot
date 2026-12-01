@@ -18,6 +18,9 @@ import {
   BOT_MEMORY_COMMANDS,
   BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
+  BOT_MEMORY_TALLY_ROUTE,
+  BotMemoryTallyRequestSchema,
+  BotMemoryTallyResponseSchema,
   BOT_SESSION_RECEIPTS_ROUTE,
   BotSessionReceiptsResponseSchema,
   BOT_SESSIONS_ROUTE,
@@ -110,6 +113,14 @@ const decodeSessionsRequest = Schema.decodeUnknownEffect(BotSessionsRequestSchem
 const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
 const encodeReceiptsResponse = Schema.encodeEffect(BotSessionReceiptsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
+const decodeMemoryTallyRequest = Schema.decodeUnknownEffect(BotMemoryTallyRequestSchema);
+const isLegacyMemoryTallyRequest = Schema.is(
+  Schema.Struct({
+    threadIds: BotMemoryTallyRequestSchema.fields.deliveryIds,
+    deliveryIds: Schema.optional(Schema.Never),
+  }),
+);
+const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
 const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
 
 /**
@@ -282,6 +293,28 @@ export const botHttpRoutesLayer = Layer.unwrap(
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const memoryTallyRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_MEMORY_TALLY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const body = yield* request.json.pipe(Effect.option);
+        if (body._tag === "None") return jsonError("Invalid memory tally query.");
+        const input = yield* decodeMemoryTallyRequest(body.value).pipe(Effect.option);
+        if (input._tag === "None" && isLegacyMemoryTallyRequest(body.value)) {
+          return jsonOk({ tallies: [] });
+        }
+        if (input._tag === "None") return jsonError("Invalid memory tally query.");
+        const tallies = yield* store.readDeliveryTallies(input.value.deliveryIds);
+        return jsonOk(yield* encodeMemoryTallyResponse({ tallies }));
+      }).pipe(
+        Effect.catchTags({
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
         }),
       ),
@@ -480,17 +513,19 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     // POST /api/bots/memory/<command>: Settings reads memory; dreamNow starts the tidy-up.
-    const memoryRoute = addAuthorizedRoute(
-      "read",
+    const memoryRoute = HttpRouter.add(
       "POST",
       `${BOT_MEMORY_ROUTE_PREFIX}/*`,
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const command = parseCommandParam(request.originalUrl, BOT_MEMORY_ROUTE_PREFIX);
+        yield* host.authorize(
+          request,
+          command === BOT_MEMORY_COMMANDS.dreamNow ? "operate" : "read",
+        );
         if (command === null || !Object.values<string>(BOT_MEMORY_COMMANDS).includes(command)) {
           return jsonError("Unknown memory command.", 404);
         }
-        if (command === BOT_MEMORY_COMMANDS.dreamNow) yield* host.authorize(request, "operate");
         const rawBody = yield* request.json.pipe(Effect.option);
         if (rawBody._tag === "None") return jsonError("Invalid JSON request body.", 400);
         return jsonOk(
@@ -542,6 +577,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       healthRoute,
       sessionsRoute,
       receiptsRoute,
+      memoryTallyRoute,
       listBotsRoute,
       memoryViewRoute,
       homeRoute,

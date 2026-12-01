@@ -362,6 +362,7 @@ export interface MemoryStoreShape {
     threadId: string,
     messageId: string,
   ) => Effect.Effect<boolean, BotStoreError>;
+  readonly markReadOutsideContent: (threadId: string) => Effect.Effect<void, BotStoreError>;
   readonly readOutsideContent: (threadId: string) => Effect.Effect<boolean, BotStoreError>;
   readonly applyHomeChangesOnce: (
     runId: string,
@@ -568,13 +569,21 @@ export function makeMemoryStore(
   const touchRows = (
     refs: ReadonlyArray<{ readonly kind: MemoryKind; readonly id: number }>,
     now: string,
+    recalled?: Set<string>,
   ) => {
     for (const [kind, sql] of [
       ["fact", MEMORY_TOUCH_FACTS_SQL],
       ["note", MEMORY_TOUCH_NOTES_SQL],
     ] as const) {
       const ids = refs.filter((ref) => ref.kind === kind).map((ref) => ref.id);
-      if (ids.length > 0) db.prepare(sql).run({ ids: JSON.stringify(ids), now });
+      if (ids.length === 0) continue;
+      const params = { ids: JSON.stringify(ids), now };
+      if (recalled) {
+        for (const row of db.prepare(sql + " RETURNING text").all(params))
+          recalled.add(String(row.text));
+      } else {
+        db.prepare(sql).run(params);
+      }
     }
   };
 
@@ -653,9 +662,16 @@ export function makeMemoryStore(
         transaction(() => {
           const key = runId && `memory-handback:${runId}`;
           if (key && readSetting(key)) return [];
-          touchRows(refs, now);
+          const recalled = new Set<string>();
+          touchRows(refs, now, key ? recalled : undefined);
           const rows = items.flatMap((item) => insertRow(item, now, true) ?? []);
-          if (key) writeSetting(key, now);
+          if (key) {
+            for (const row of rows) {
+              const id = formatShortId({ table: row.kind, id: row.id });
+              writeSetting("memory-handback-ref:" + id, key);
+            }
+            writeSetting(key, JSON.stringify([...recalled]));
+          }
           return rows;
         }),
       ),
@@ -700,10 +716,15 @@ export function makeMemoryStore(
               .get(threadId, messageId) !== undefined,
         ),
       ),
+    markReadOutsideContent: (threadId) =>
+      tryOp("memory.markReadOutsideContent", () => {
+        writeSetting(`memory-external:${threadId}`, "1");
+      }),
     readOutsideContent: (threadId) =>
       tryOp(
         "memory.readOutsideContent",
         () =>
+          readSetting(`memory-external:${threadId}`) !== undefined ||
           db
             .prepare(
               "SELECT 1 FROM bot_session_receipts WHERE thread_id = ? AND read_outside_content = 1",

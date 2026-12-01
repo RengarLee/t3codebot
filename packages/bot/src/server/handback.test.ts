@@ -59,10 +59,13 @@ const fakeOrchestration = (receipt: unknown): BotHostOrchestrationShape => ({
       isLatestRun: true,
       status: "completed",
       createdBy: "agent",
-      hasOutputSchema: true,
+      outputSchema: { type: "object" },
       assistantText: "",
       output: receipt,
     }),
+  findSilentRuns: () => Effect.succeed([]),
+  interruptRun: () => Effect.void,
+  readDeliveryMemoryContext: () => Effect.succeed(null),
   readThreadMessages: (threadId) => Effect.succeed(threadId === "gone" ? null : MESSAGES),
   subscribeThreadEvents: () => Stream.empty,
 });
@@ -202,6 +205,109 @@ describe("handback memories", () => {
       expect(yield* readOriginalTurn(orchestration, "t", "nope")).toBeNull();
       expect(yield* readOriginalTurn(orchestration, "gone", "u2")).toBeNull();
     }),
+  );
+
+  it.effect("keeps reopened tickets current when an earlier run hands back memory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
+      const newer = {
+        status: "needs_decision" as const,
+        outcome: "Awaiting approval",
+        artifacts: [],
+      };
+      yield* store.upsertSessionReceipt("main", "work", newer, "new-run");
+      const quote = "以前说过的偏好";
+      const earlier = {
+        status: "done",
+        outcome: "Old result",
+        artifacts: [],
+        memories: [
+          item({ text: "Confirmed earlier.", quote }),
+          item({ text: "Only mentioned later.", quote: "新说的偏好" }),
+          item({ text: "Home dispatched this.", quote: "周五发周报" }),
+          item({ text: "Only dispatched later.", quote: "周三发简报" }),
+        ],
+      };
+      const host = fakeOrchestration(earlier);
+      const orchestration: BotHostOrchestrationShape = {
+        ...host,
+        readRunResult: (threadId, runId) =>
+          host
+            .readRunResult(threadId, runId)
+            .pipe(Effect.map((run) => run && { ...run, isLatestRun: runId === "new-run" })),
+        readThreadMessages: (threadId) =>
+          Effect.succeed(
+            threadId === "home"
+              ? [
+                  {
+                    id: "home-user",
+                    role: "user",
+                    createdBy: "user",
+                    text: "周五发周报。周三发简报。",
+                  },
+                ]
+              : [
+                  { id: "old-user", role: "user", createdBy: "user", text: quote },
+                  {
+                    id: "old-dispatch",
+                    role: "user",
+                    createdBy: "agent",
+                    text: "按用户要求：周五发周报。",
+                  },
+                  {
+                    id: "new-user",
+                    role: "user",
+                    createdBy: "user",
+                    text: quote + "。新说的偏好。",
+                  },
+                  { id: "new-dispatch", role: "user", createdBy: "agent", text: "周三发简报。" },
+                ],
+          ),
+        readDeliveryMemoryContext: () =>
+          Effect.succeed({
+            ordinal: 1,
+            sources: [
+              { ordinal: 1, messageId: "old-user" },
+              {
+                ordinal: 1,
+                messageId: "home-user",
+                dispatchMessageId: "old-dispatch",
+              },
+            ],
+          }),
+      };
+      const deps = { stateDir, store, orchestration };
+      const handback = (runId: string, output: unknown) =>
+        applyThreadLifecycleEvent(deps, { type: "run_output", threadId: "work", runId, output });
+      yield* handback("old-run", earlier);
+      const saved = yield* store.memory.list("note", ["temp"], NOW);
+      expect(saved).toHaveLength(2);
+      expect(saved).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            text: "Confirmed earlier.",
+            threadId: "work",
+            messageId: "old-user",
+          }),
+          expect.objectContaining({
+            text: "Home dispatched this.",
+            threadId: "home",
+            messageId: "home-user",
+          }),
+        ]),
+      );
+      yield* handback("old-external-run", { ...earlier, readOutsideContent: true });
+      expect(yield* store.memory.readOutsideContent("work")).toBe(true);
+      expect(yield* store.listSessionReceipts("main")).toEqual([
+        expect.objectContaining({ runId: "new-run", outcome: newer.outcome }),
+      ]);
+      yield* handback("new-run", { ...earlier, readOutsideContent: false });
+      expect(yield* store.memory.list("note", ["temp"], NOW)).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
   it.effect("stores a session's handback with the receipt and skips it after outside content", () =>

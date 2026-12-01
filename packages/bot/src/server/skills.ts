@@ -196,6 +196,19 @@ const assertScopeExists = Effect.fn("bot.skills.assertScopeExists")(function* (
   }
 });
 
+export const sharedSkillExists = Effect.fn("bot.skills.sharedSkillExists")(function* (
+  deps: SkillDeps,
+  name: string,
+) {
+  if ((yield* deps.store.latestSkillRevision("shared", name))?.content != null) return true;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
+  return yield* fs
+    .exists(path.join(sharedSkillsRoot(path, directory), name, "SKILL.md"))
+    .pipe(Effect.orElseSucceed(() => true));
+});
+
 /** A skill name is one skill to a bot: its own folder and the shared one must not both hold it. */
 const assertNameFree = Effect.fn("bot.skills.assertNameFree")(function* (
   deps: SkillDeps,

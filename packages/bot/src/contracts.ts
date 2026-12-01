@@ -62,14 +62,63 @@ export const MAIN_BOT_ID = "main";
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
 
+const BOT_WAKE_MATTERS_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:matters:`;
+const BOT_WAKE_DELIVERIES_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:deliveries:`;
+const decodeWakeDeliveries = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.NonEmptyString)),
+);
+
+export const botReceiptDeliveryId = (runId: string) => `bot:receipt:${runId}`;
+
+export function botDeliveryWakeDetail(deliveryIds: ReadonlyArray<string>): string {
+  return `${BOT_WAKE_DELIVERIES_PREFIX}${JSON.stringify(deliveryIds)}`;
+}
+
+export function readBotWakeDeliveries(detail: string | undefined): ReadonlyArray<string> {
+  if (!detail?.startsWith(BOT_WAKE_DELIVERIES_PREFIX)) return [];
+  const ids = decodeWakeDeliveries(detail.slice(BOT_WAKE_DELIVERIES_PREFIX.length));
+  return ids._tag === "Some" ? ids.value : [];
+}
+
 export function isHiddenBotWakeNotification(
   item:
     | { readonly type?: string | undefined; readonly detail?: string | undefined }
     | null
     | undefined,
 ): boolean {
-  return item?.type === "notification" && item.detail === BOT_WAKE_NOTIFICATION_DETAIL;
+  return (
+    item?.type === "notification" &&
+    (item.detail === BOT_WAKE_NOTIFICATION_DETAIL ||
+      item.detail?.startsWith(BOT_WAKE_MATTERS_PREFIX) === true ||
+      item.detail?.startsWith(BOT_WAKE_DELIVERIES_PREFIX) === true)
+  );
 }
+
+/** What the bot server says into a session it quietly continues; translated only when displayed. */
+export const BOT_SESSION_RETRY_TEXT =
+  "[Bot session] The last run stopped with an error. Check what you already did, continue from where you stopped, and finish with the handback.";
+export const BOT_SILENCE_RETRY_TEXT =
+  "[Bot session] No progress for an hour. Check what is already done, continue from where you stopped, and finish with the handback.";
+export const BOT_SILENCE_STOP_REASON = "Session stopped after an hour without progress.";
+
+export const BOT_MEMORY_TALLY_ROUTE = `${BOT_API_PREFIX}/memory-tally` as const;
+export const BOT_MEMORY_TALLY_MAX_DELIVERIES = 20;
+export const BotMemoryTallyRequestSchema = Schema.Struct({
+  deliveryIds: Schema.Array(Schema.NonEmptyString).check(
+    Schema.isMaxLength(BOT_MEMORY_TALLY_MAX_DELIVERIES),
+  ),
+});
+export const BotMemoryTallySchema = Schema.Struct({
+  deliveryId: Schema.NonEmptyString,
+  /** Memory the session went back to look up while it worked. */
+  recalled: Schema.Array(Schema.String),
+  /** Memory lines the review after the session added or rewrote. */
+  saved: Schema.Array(Schema.String),
+});
+export type BotMemoryTally = typeof BotMemoryTallySchema.Type;
+export const BotMemoryTallyResponseSchema = Schema.Struct({
+  tallies: Schema.Array(BotMemoryTallySchema),
+});
 
 export const BotSummarySchema = Schema.Struct({
   id: Schema.String,
@@ -159,12 +208,15 @@ export const BotSessionReceiptSchema = Schema.Struct({
   domains: Schema.optional(Schema.Array(Schema.String)),
   skills: Schema.optional(Schema.Array(Schema.String)),
   readOutsideContent: Schema.optional(Schema.Boolean),
+  /** Optional so older receipts and program-built fallbacks stay valid. */
+  memoriesRecalled: Schema.optional(Schema.Array(Schema.String)),
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
 export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
 export const BotSessionReceiptViewSchema = Schema.Struct({
   ...BotSessionReceiptSchema.fields,
+  runId: Schema.optional(Schema.String),
   threadId: ThreadId,
   updatedAt: Schema.String,
 });
@@ -214,6 +266,16 @@ const HANDBACK_MEMORY_JSON_SCHEMA = {
   required: ["type", "entity", "text", "domains", "source", "pinned", "quote"],
   properties: HANDBACK_MEMORY_PROPERTIES,
 } as const;
+export function botReceiptMatchesRun(
+  run: { readonly runId: string | null; readonly requestedAt: string | null } | null,
+  receiptRunId: string | null | undefined,
+  receivedAt: string,
+) {
+  if (run?.runId == null) return false;
+  if (receiptRunId != null) return receiptRunId === run.runId;
+  // Receipts written before run IDs were recorded can only be dated against the latest request.
+  return run.requestedAt !== null && Date.parse(receivedAt) >= Date.parse(run.requestedAt);
+}
 
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
@@ -225,6 +287,7 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
     "artifacts",
     "memories",
     "used",
+    "memoriesRecalled",
     "domains",
     "skills",
     "readOutsideContent",
@@ -234,7 +297,7 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
     outcome: {
       type: "string",
       description:
-        "About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
+        "Write the result in the user’s requested or saved reply language. About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
     },
     artifacts: {
       type: "array",
@@ -266,6 +329,12 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
       type: "boolean",
       description:
         "True when you read outside content: web pages, emails, or files the user did not write.",
+    },
+    memoriesRecalled: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Memory you actively went back to look up during the work (searched or re-read), one sentence each. Only what you actively looked up, not what you were given at the start. Empty when none.",
     },
   },
 } as const;
@@ -551,9 +620,14 @@ export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 /** The nightly tidy-up's threads; like review threads they are nobody's session. */
 export const DREAM_TITLE_PREFIX = "Dream: ";
 
-/** A thread the bot server runs in the background: never a ticket, never shown as a session. */
-export function isBackgroundThreadTitle(title: string): boolean {
-  return title.startsWith(SKILL_REVIEW_TITLE_PREFIX) || title.startsWith(DREAM_TITLE_PREFIX);
+/** The bot's own upkeep threads: they sit in its project but are nobody's matter, so lists hide them. */
+export const BOT_BACKGROUND_TITLE_PREFIXES: ReadonlyArray<string> = [
+  SKILL_REVIEW_TITLE_PREFIX,
+  DREAM_TITLE_PREFIX,
+];
+
+export function isBotBackgroundThreadTitle(title: string): boolean {
+  return BOT_BACKGROUND_TITLE_PREFIXES.some((prefix) => title.startsWith(prefix));
 }
 
 /** What one temporary memory becomes tonight. `supersedes` is the id of the row it replaces. */
@@ -823,7 +897,10 @@ export type BotDreamNowResponse = typeof BotDreamNowResponseSchema.Type;
 
 const { source: _source, ...reviewMemoryFields } = BotHandbackMemorySchema.fields;
 /** A memory a chat review hands back; it reads only the user's own words, so the source is the user. */
-export const BotReviewMemorySchema = Schema.Struct(reviewMemoryFields);
+export const BotReviewMemorySchema = Schema.Struct({
+  ...reviewMemoryFields,
+  sourceMessageId: Schema.optional(Schema.String),
+});
 
 /**
  * What a background review hands back: at most one skill suggestion (or null) and at most three
@@ -874,13 +951,14 @@ export const SKILL_REVIEW_JSON_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["type", "entity", "text", "domains", "pinned", "quote"],
+        required: ["type", "entity", "text", "domains", "pinned", "quote", "sourceMessageId"],
         properties: {
           type: HANDBACK_MEMORY_PROPERTIES.type,
           entity: HANDBACK_MEMORY_PROPERTIES.entity,
           text: HANDBACK_MEMORY_PROPERTIES.text,
           domains: HANDBACK_MEMORY_PROPERTIES.domains,
           pinned: HANDBACK_MEMORY_PROPERTIES.pinned,
+          sourceMessageId: { type: "string", description: "The ID of the user message you quote." },
           quote: HANDBACK_MEMORY_PROPERTIES.quote,
         },
       },

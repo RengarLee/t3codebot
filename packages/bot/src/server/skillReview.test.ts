@@ -14,6 +14,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { MAIN_BOT_ID, SKILL_REVIEW_JSON_SCHEMA, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
 import { openBotStore, type BotStoreShape } from "./db.ts";
+import { deliverReceipt } from "./homeNotices.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
 import type {
   BotHostLaunchThreadInput,
@@ -121,10 +122,13 @@ const setup = Effect.fn("test.setup")(function* (
         settled.push(input);
       }),
     readRunResult: () => Effect.succeed(null),
+    findSilentRuns: () => Effect.succeed([]),
+    interruptRun: () => Effect.void,
     readThreadMessages: (threadId) =>
       Effect.sync(() => {
         return chats.get(threadId) ?? null;
       }),
+    readDeliveryMemoryContext: () => Effect.succeed(null),
     subscribeThreadEvents: () => Stream.empty,
   };
   const deps = { stateDir, store, orchestration };
@@ -965,6 +969,130 @@ describe("automatic memory", () => {
         yield* fixture.store.memory.list("fact", ["temp"], "2026-12-01T00:00:00.000Z"),
       ).toEqual([]);
       expect(yield* fixture.store.getSkillReview("review-1")).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("attributes delayed Home review writes to the matching child deliveries", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ runsThreshold: 1 }, { projectId: "p-main" });
+      fixture.addChat("main-home", [
+        { id: "u1", role: "user", createdBy: "user", text: "Always give lengths in metres." },
+        { id: "u2", role: "user", createdBy: "user", text: "Use ISO dates for future reports." },
+        { id: "agent", role: "assistant", createdBy: "agent", text: "We should use pounds." },
+      ]);
+      fixture.threads.set("main-home", { projectId: "p-main", title: "Home" });
+      const deps = {
+        ...fixture.deps,
+        orchestration: {
+          ...fixture.deps.orchestration,
+          readDeliveryMemoryContext: (_threadId: string, runId: string) => {
+            const ordinal = runId === "a" ? 1 : 2;
+            return Effect.succeed({
+              ordinal,
+              sources: [{ ordinal, messageId: ordinal === 1 ? "u1" : "u2" }],
+            });
+          },
+        },
+      };
+      const deliver = (runId: string) =>
+        deliverReceipt(deps, undefined, {
+          threadId: "child",
+          homeThreadId: "main-home",
+          runId,
+          title: "Report",
+          outcome: "completed",
+          receipt: {
+            status: "done",
+            outcome: "Done.",
+            artifacts: [],
+            memoriesRecalled: runId === "a" ? ["Earlier report"] : [],
+          },
+        });
+      yield* deliver("a");
+      const ids = ["bot:receipt:a", "bot:receipt:b"];
+      expect((yield* fixture.store.readDeliveryTallies(["bot:receipt:a"]))[0]?.saved).toEqual([]);
+      yield* fixture.completeRuns("main-home", 1);
+      yield* fixture.nextLaunch;
+      yield* fixture.answer("review-1", {
+        skill: null,
+        memory: [
+          {
+            type: "note",
+            entity: "",
+            domains: [],
+            pinned: false,
+            text: "Use metres.",
+            sourceMessageId: "u1",
+            quote: "lengths in metres",
+          },
+          {
+            type: "note",
+            entity: "",
+            domains: [],
+            pinned: false,
+            text: "Use ISO dates.",
+            sourceMessageId: "u2",
+            quote: "Use ISO dates",
+          },
+          {
+            type: "note",
+            entity: "",
+            domains: [],
+            pinned: false,
+            text: "Use pounds.",
+            sourceMessageId: "agent",
+            quote: "use pounds",
+          },
+        ],
+      });
+      yield* fixture.review.idle;
+      yield* deliver("b");
+      expect(yield* fixture.store.readDeliveryTallies(ids)).toEqual([
+        { deliveryId: ids[0], recalled: ["Earlier report"], saved: ["Use metres."] },
+        { deliveryId: ids[1], recalled: [], saved: ["Use ISO dates."] },
+      ]);
+      const notes = yield* fixture.store.memory.list("note", ["temp"], "2026-12-01T00:00:00Z");
+      expect(notes.map((note) => [note.messageId, note.text]).sort()).toEqual([
+        ["u1", "Use metres."],
+        ["u2", "Use ISO dates."],
+      ]);
+      expect(fixture.sent.map((message) => message.text).join(" ")).not.toContain("Earlier report");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("drops memory when a restored review has no verified chat excerpt", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({}, { projectId: "p-main" });
+      fixture.addChat("t1", [{ id: "u", role: "user", createdBy: "user", text: "Use metres." }]);
+      yield* fixture.store.insertSkillReview({
+        reviewThreadId: "restored-review",
+        botId: MAIN_BOT_ID,
+        reviewedThreadId: "t1",
+        uptoMessageId: "u",
+      });
+      yield* fixture.review.handleThreadEvent({
+        type: "run_output",
+        threadId: "restored-review",
+        runId: "restored-run",
+        output: {
+          skill: null,
+          memory: [
+            {
+              type: "note",
+              entity: "",
+              domains: [],
+              pinned: false,
+              text: "Use metres.",
+              sourceMessageId: "u",
+              quote: "Use metres.",
+            },
+          ],
+        },
+      });
+      expect(yield* fixture.store.memory.list("note", ["temp"], "2026-12-01T00:00:00Z")).toEqual(
+        [],
+      );
+      expect(yield* fixture.store.getSkillReview("restored-review")).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });

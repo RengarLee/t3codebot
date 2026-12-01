@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import type { BotDreamResult } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
@@ -40,16 +41,19 @@ interface Fake {
   readonly orchestration: BotHostOrchestrationShape;
   readonly launched: Array<BotHostLaunchThreadInput & { readonly threadId: string }>;
   readonly sent: Array<BotHostSendMessageInput>;
+  readonly stopped: string[];
 }
 
 const fakeOrchestration = (): Fake => {
   const launched: Fake["launched"] = [];
   const sent: Fake["sent"] = [];
+  const stopped: string[] = [];
   const titleOf = (threadId: string) =>
     launched.find((one) => one.threadId === threadId)?.title ?? "A session";
   return {
     launched,
     sent,
+    stopped,
     orchestration: {
       isThreadBusy: () => Effect.succeed(false),
       readOpenSessions: () => Effect.succeed([]),
@@ -63,7 +67,7 @@ const fakeOrchestration = (): Fake => {
         Effect.sync(() => {
           const threadId = `dream-${launched.length + 1}`;
           launched.push({ ...input, threadId });
-          return { threadId, projectId: input.projectId, resumed: false };
+          return { threadId, initialRunId: "r", projectId: input.projectId, resumed: false };
         }),
       sendMessage: (input) =>
         Effect.sync(() => {
@@ -71,6 +75,13 @@ const fakeOrchestration = (): Fake => {
           return { threadId: input.threadId, messageId: "m", sequence: 1 };
         }),
       settleThread: () => Effect.void,
+      interruptRun: (input) =>
+        Effect.sync(() => {
+          expect(input.runId).toBe("r");
+          stopped.push(input.threadId);
+        }),
+      findSilentRuns: () => Effect.succeed([]),
+      readDeliveryMemoryContext: () => Effect.succeed(null),
       readRunResult: () => Effect.succeed(null),
       readThreadMessages: () => Effect.succeed(MESSAGES),
       subscribeThreadEvents: () => Stream.empty,
@@ -324,6 +335,71 @@ describe("dream", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("uses complete user directives for Chinese prohibitions", () =>
+    Effect.gen(function* () {
+      const { store, deps } = yield* setup;
+      const said =
+        "不要再打开 bad.test；千万不要把报表发给 Alex。任何时候都不要删 prod。不要打开 maybe.test？";
+      const orchestration = {
+        ...deps.orchestration,
+        readThreadMessages: () =>
+          Effect.succeed([
+            { id: "u", role: "user" as const, createdBy: "user" as const, text: said },
+          ]),
+      };
+      const source = { threadId: "chat", messageId: "u" };
+      yield* applyDreamResult(
+        { ...deps, orchestration },
+        {
+          ...emptyResult,
+          bans: [
+            { ...source, rule: "不要再打开 bad.test", action: "open_url", target: "bad.test" },
+            { ...source, rule: "千万不要把报表发给 Alex", action: "send", target: "Alex" },
+            { ...source, rule: "任何时候都不要删 prod", action: "delete", target: "prod" },
+            { ...source, rule: "不要再打开 bad.test", action: "open_url", target: "ad.test" },
+            { ...source, rule: "不要打开 maybe.test？", action: "open_url", target: "maybe.test" },
+          ],
+        },
+        EPOCH,
+        DEFAULT_DREAM_POLICY,
+      );
+      expect((yield* store.memory.listBans()).map((ban) => ban.target).sort()).toEqual([
+        "Alex",
+        "bad.test",
+        "prod",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("keeps case variants of a namesake when the original turn is missing", () =>
+    Effect.gen(function* () {
+      const { store, deps } = yield* setup;
+      yield* store.memory.insert(
+        [
+          row({
+            kind: "fact",
+            entity: "Alex (Finance)",
+            text: "Alex handles finance.",
+            status: "active",
+          }),
+          row({ kind: "fact", entity: "alex", text: "Alex handles IT." }),
+        ],
+        EPOCH,
+      );
+      const result = yield* applyDreamResult(
+        deps,
+        {
+          ...emptyResult,
+          decisions: [decision({ id: "f2", action: "supersede", supersedes: "f1" })],
+        },
+        EPOCH,
+        DEFAULT_DREAM_POLICY,
+      );
+      expect(result.questions).toHaveLength(1);
+      expect(yield* store.memory.list("fact", ["active"], EPOCH)).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("retries receipts after an invalid, interrupted or blocked step", () =>
     Effect.gen(function* () {
       const { store, deps, fake } = yield* setup;
@@ -365,9 +441,32 @@ describe("dream", () => {
             runId: "r",
             status: reason,
           });
+        expect(fake.stopped.includes(thread.threadId)).toBe(reason === "request");
         expect(yield* store.memory.getSetting("dream_last_at")).toBeNull();
         expect(yield* store.memory.getSetting("dream_inflight")).toBeNull();
       }
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("interrupts a timed-out dream before retrying its work", () =>
+    Effect.gen(function* () {
+      const { store, deps, fake } = yield* setup;
+      yield* store.memory.insert([row({ text: "Use pnpm for this project." })], EPOCH);
+      const dream = yield* makeDream(deps, { policy: { timeoutMs: 1000 } });
+      expect((yield* dream.dreamNow()).started).toBe(true);
+      const first = fake.launched[0]!;
+      yield* dream.handleThreadEvent({
+        type: "run_status",
+        threadId: first.threadId,
+        runId: "unrelated",
+        status: "cancelled",
+      });
+      expect((yield* dream.dreamNow()).reason).toBe("already tidying");
+      yield* TestClock.adjust("1 second");
+      expect((yield* dream.dreamNow()).started).toBe(true);
+      expect(fake.stopped).toEqual([first.threadId]);
+      expect(fake.launched).toHaveLength(2);
+      expect(yield* store.memory.getSetting("dream_last_at")).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -484,11 +583,17 @@ describe("dream", () => {
         botId: null,
         suggestionId: null,
       });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sharedDir = path.join(deps.stateDir, "bots", "_shared", "skills", "new-shared");
+      yield* fs.makeDirectory(sharedDir, { recursive: true });
+      yield* fs.writeFileString(path.join(sharedDir, "SKILL.md"), "# New shared skill");
       const skillStep = fake.launched[1];
       expect(skillStep?.title).toBe("Dream: skills");
       yield* event(skillStep?.threadId ?? "", {
         suggestions: [
           { skill: "shared-skill", action: "create", message: "Duplicate" },
+          { skill: "new-shared", action: "create", message: "Already on disk" },
           { skill: "weekly-report", action: "create", message: "周报每周都要写。" },
         ],
       });

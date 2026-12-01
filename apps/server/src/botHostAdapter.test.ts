@@ -13,10 +13,15 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 
 import { ServerAuthMissingCredentialError } from "./auth/EnvironmentAuth.ts";
+import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
+import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
   makeBotRequestAuthorizer,
   mapDomainEvent,
   readBotSessionRows,
+  readDeliveryMemoryContext,
+  readSilentRunCandidates,
+  readRunStopSource,
   toHostThreadMessages,
 } from "./botHostAdapter.ts";
 
@@ -25,20 +30,182 @@ const message = (fields: Record<string, unknown>) =>
 
 describe("bot host adapter", () => {
   it.effect(
+    "detects an hour without progress through startup and reports Codex's last command on the migrated database",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const started = "2026-12-01T07:10:00.000Z";
+        const cutoff = "2026-12-01T08:10:00.000Z";
+        const recent = "2026-12-01T09:00:00.000Z";
+        for (const [id, status] of [
+          ["stuck", "running"],
+          ["build", "running"],
+          ["prepare", "preparing"],
+          ["start", "starting"],
+          ["new", "starting"],
+          ["approval", "waiting"],
+          ["queue", "queued"],
+          ["other", "running"],
+          ["archived", "running"],
+        ] as const) {
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+            (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,archived_at,payload_json)
+            VALUES (${id},${id === "other" ? "elsewhere" : "bot"},${id},'codex','full-access','default',${started},${started},${id === "archived" ? started : null},'{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+            VALUES (${"r-" + id},${id},0,'codex',${status},${id === "new" ? recent : started},'{}')`;
+        }
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+          VALUES ('cmd','stuck','r-stuck',0,'command_execution','running',${started},'{"title":null,"input":"vp test"}')`;
+        const addEvent = (
+          thread: string,
+          version: number,
+          type: string,
+          time: string,
+          payload: object,
+        ) =>
+          sql`INSERT INTO orchestration_events
+            (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+            VALUES (${thread + version},'thread',${thread},${version},${type},${time},'system',${JSON.stringify(payload)},'{}',2)`;
+        yield* addEvent("stuck", 1, "run.updated", started, { id: "r-stuck" });
+        yield* addEvent("stuck", 2, "thread.visit-recorded", recent, {});
+        yield* addEvent("stuck", 3, "turn-item.updated", recent, { runId: "earlier-run" });
+        yield* addEvent("build", 1, "turn-item.updated", recent, { runId: "r-build" });
+        yield* addEvent("new", 1, "run.updated", started, { id: "prior-run" });
+        const candidates = yield* readSilentRunCandidates({
+          projectIds: ["bot"],
+          inactiveBefore: cutoff,
+        });
+        expect([...candidates].sort((a, b) => a.threadId.localeCompare(b.threadId))).toEqual([
+          { threadId: "prepare", runId: "r-prepare", lastStep: null },
+          { threadId: "start", runId: "r-start", lastStep: null },
+          { threadId: "stuck", runId: "r-stuck", lastStep: "vp test" },
+        ]);
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+          VALUES ('stop','stuck','r-stuck',1,'run_interrupt_request','completed',${recent},${JSON.stringify({ id: "stop", message: BOT_SILENCE_STOP_REASON })})`;
+        expect(yield* readRunStopSource("stuck", "r-stuck")).toBe("silence");
+        yield* addEvent("stuck", 4, "turn-item.updated", recent, {
+          id: "stop",
+          message: "Stopped by the user",
+        });
+        yield* addEvent("stuck", 5, "turn-item.updated", recent, {
+          id: "stop",
+          message: BOT_SILENCE_STOP_REASON,
+        });
+        expect(yield* readRunStopSource("stuck", "r-stuck")).toBe("external");
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+  it.effect(
+    "attributes delivery memory to the direct user or the Home request that dispatched the work, across retries and late receipts",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const at = (minute: number) => `2026-12-01T10:${String(minute).padStart(2, "0")}:00.000Z`;
+        for (const [id, threadId, ordinal, start, end, author, sender] of [
+          ["proposal", "home", 1, 1, 5, "user", null],
+          ["dispatch", "matter", 1, 3, 7, "agent", "home"],
+          ["unrelated-preference", "home", 2, 8, 12, "user", null],
+          ["retry", "matter", 2, 9, 16, "agent", null],
+          ["first-receipt", "home", 3, 16, 17, "agent", null],
+          ["direct-revision", "matter", 3, 18, 22, "user", null],
+          ["presentation", "home", 4, 28, 36, "user", null],
+          ["second-dispatch", "matter", 4, 31, 40, "agent", "home"],
+          ["second-receipt", "home", 5, 40, 44, "agent", null],
+          ["overlap", "home", 6, 41, 45, "user", null],
+          ["ambiguous", "matter", 5, 42, 46, "agent", "home"],
+        ] as const) {
+          const createdAt = at(start);
+          const completedAt = at(end);
+          const userMessageId = `msg-${id}`;
+          const status = id === "dispatch" ? "failed" : "completed";
+          const run = {
+            id,
+            threadId,
+            ordinal,
+            status,
+            userMessageId,
+            providerInstanceId: "codex",
+            modelSelection: { instanceId: "codex", model: "test" },
+            providerThreadId: null,
+            rootNodeId: null,
+            activeAttemptId: null,
+            requestedAt: createdAt,
+            startedAt: createdAt,
+            completedAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          };
+          const prompt = {
+            id: userMessageId,
+            threadId,
+            runId: id,
+            nodeId: null,
+            role: "user",
+            text: id,
+            attachments: [],
+            streaming: false,
+            createdAt,
+            updatedAt: createdAt,
+            createdBy: author,
+            creationSource: author === "user" ? "web" : sender ? "mcp" : "server",
+            ...(sender && { senderThreadId: sender }),
+          };
+          yield* sql`INSERT INTO orchestration_v2_projection_runs
+            (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+            VALUES (${id},${threadId},${ordinal},'codex',${status},${createdAt},${completedAt},${JSON.stringify(run)})`;
+          yield* sql`INSERT INTO orchestration_v2_projection_messages
+            (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+            VALUES (${userMessageId},${threadId},${id},'user',0,${createdAt},${createdAt},${JSON.stringify(prompt)})`;
+        }
+
+        const firstDelivery = {
+          ordinal: 2,
+          sources: [{ ordinal: 1, messageId: "msg-proposal", dispatchMessageId: "msg-dispatch" }],
+        };
+        expect(yield* readDeliveryMemoryContext("matter", "ambiguous", "home", 4)).toEqual({
+          ordinal: 5,
+          sources: [],
+        });
+        expect(yield* readDeliveryMemoryContext("matter", "retry", "home", 0)).toEqual(
+          firstDelivery,
+        );
+        const secondDelivery = yield* readDeliveryMemoryContext(
+          "matter",
+          "second-dispatch",
+          "home",
+          2,
+        );
+        expect(secondDelivery?.ordinal).toBe(4);
+        expect(new Set(secondDelivery?.sources)).toEqual(
+          new Set([
+            { ordinal: 3, messageId: "msg-direct-revision", dispatchMessageId: null },
+            { ordinal: 4, messageId: "msg-presentation", dispatchMessageId: "msg-second-dispatch" },
+          ]),
+        );
+        expect(yield* readDeliveryMemoryContext("matter", "retry", "home", 4)).toEqual(
+          firstDelivery,
+        );
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+  it.effect(
     "reads cross-project creation chains, preserves the original sender, and pages history",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT, title TEXT NOT NULL DEFAULT 'Session')`;
         yield* sql`CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER, payload_json TEXT)`;
         yield* sql`CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)`;
-        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json) VALUES
         ('a','bot-a','01',NULL,'{"createdBy":"agent"}'),
         ('b','bot-b','02',NULL,'{"createdBy":"agent"}'),
         ('native','bot-b','03',NULL,'{"lineage":{"parentThreadId":"b"}}'),
         ('unrelated','other-project','04',NULL,'{"lineage":{"parentThreadId":"home"}}'),
         ('person','bot-a','05',NULL,'{"createdBy":"user"}'),
         ('deleted','bot-a','06','07','{"lineage":{"parentThreadId":"home"}}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json, title) VALUES
+        ('review','bot-a','09',NULL,'{"lineage":{"parentThreadId":"home"}}','Skill review: weekly report'),
+        ('dream','bot-a','09',NULL,'{"lineage":{"parentThreadId":"home"}}','Dream: weekly report')`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES
         ('a',0,'{"userMessageId":"m1"}'),('a',1,'{"userMessageId":"m2"}'),
         ('b',0,'{"userMessageId":"m3"}'),('person',0,'{"userMessageId":"m1"}')`;
@@ -60,11 +227,11 @@ describe("bot host adapter", () => {
           ["b", "a"],
           ["native", "b"],
         ]);
-        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('missing-first','bot-a','08',NULL,'{"createdBy":"agent"}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json) VALUES ('missing-first','bot-a','08',NULL,'{"createdBy":"agent"}')`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES ('missing-first',0,'{"userMessageId":"missing"}'),('missing-first',1,'{"userMessageId":"m1"}')`;
         expect((yield* readBotSessionRows(input)).rows.map((row) => row.thread_id)).toEqual(["a"]);
         for (let index = 0; index < 42; index++) {
-          yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${`history-${index.toString().padStart(2, "0")}`},'bot-a','10',NULL,'{"lineage":{"parentThreadId":"home"}}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json) VALUES (${`history-${index.toString().padStart(2, "0")}`},'bot-a','10',NULL,'{"lineage":{"parentThreadId":"home"}}')`;
         }
         const first = yield* readBotSessionRows(input);
         expect(first.hasMore).toBe(true);
