@@ -53,6 +53,7 @@ const setup = Effect.fn("test.setup")(function* (
   policy: Partial<SkillReviewPolicy> = {},
   options: {
     readonly chats?: ReadonlyArray<string>;
+    readonly projectId?: string;
     /** The scope the review lives in; closing it is how a module is disposed. */
     readonly reviewScope?: Scope.Scope;
   } = {},
@@ -76,7 +77,10 @@ const setup = Effect.fn("test.setup")(function* (
   const settled: Array<BotHostSettleThreadInput> = [];
   const sent: Array<BotHostSendMessageInput> = [];
   const addChat = (threadId: string, messages: ReadonlyArray<BotHostThreadMessage> = CHAT) => {
-    threads.set(threadId, { projectId: "p-helper", title: `Chat ${threadId}` });
+    threads.set(threadId, {
+      projectId: options.projectId ?? "p-helper",
+      title: `Chat ${threadId}`,
+    });
     chats.set(threadId, messages);
   };
   for (const threadId of options.chats ?? ["t1"]) addChat(threadId);
@@ -876,9 +880,48 @@ describe("background skill review excerpt", () => {
 });
 
 describe("automatic memory", () => {
+  it.effect("drops review memories when the session has ever read outside content", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({}, { projectId: "p-main" });
+      fixture.addChat("t1", [
+        { id: "u", role: "user", createdBy: "user", text: "Please check the website." },
+      ]);
+      yield* fixture.store.upsertSessionReceipt("main", "t1", {
+        status: "done",
+        outcome: "Read page",
+        artifacts: [],
+        readOutsideContent: true,
+      });
+      yield* fixture.store.upsertSessionReceipt("main", "t1", {
+        status: "done",
+        outcome: "Done",
+        artifacts: [],
+      });
+      yield* fixture.completeRuns("t1", 10);
+      yield* fixture.nextLaunch;
+      yield* fixture.answer("review-1", {
+        skill: null,
+        memory: [
+          {
+            type: "note",
+            entity: "",
+            text: "An invented preference.",
+            domains: [],
+            pinned: true,
+            quote: "Please check the website.",
+          },
+        ],
+      });
+      yield* fixture.review.idle;
+      expect(yield* fixture.store.memory.list("note", ["temp"], "2026-12-01T00:00:00Z")).toEqual(
+        [],
+      );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("stores what the user said as temporary rows tied to their message", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup();
+      const fixture = yield* setup({}, { projectId: "p-main" });
       fixture.addChat("t1", [
         {
           id: "q",

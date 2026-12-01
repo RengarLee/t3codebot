@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  MAIN_BOT_ID,
   SKILL_REVIEW_JSON_SCHEMA,
   SKILL_REVIEW_TITLE_PREFIX,
   SkillReviewResultSchema,
@@ -365,12 +366,16 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     );
     if (result._tag === "None") return yield* finishReview(row, "the output does not fit");
     if (result.value.skill !== null) yield* proposeSuggestion(row, result.value.skill);
-    yield* ingestMemoryItems(
-      deps,
-      row.reviewedThreadId,
-      result.value.memory.map((item) => ({ ...item, source: "user" as const })),
-      DateTime.formatIso(yield* DateTime.now),
-    ).pipe(Effect.catchCause(warn("bot skill review memory skipped")));
+    if (
+      row.botId === MAIN_BOT_ID &&
+      !(yield* store.memory.readOutsideContent(row.reviewedThreadId))
+    )
+      yield* ingestMemoryItems(
+        deps,
+        row.reviewedThreadId,
+        result.value.memory.map((item) => ({ ...item, source: "user" as const })),
+        DateTime.formatIso(yield* DateTime.now),
+      ).pipe(Effect.catchCause(warn("bot skill review memory skipped")));
     yield* store.advanceSkillReviewCursor(row.reviewedThreadId, row.botId, row.uptoMessageId);
     yield* finishReview(row, null);
   });

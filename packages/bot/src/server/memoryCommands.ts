@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import {
   BOT_MEMORY_COMMANDS,
+  MAIN_BOT_ID,
   BotMemorySearchRequestSchema,
   BotMemorySourceRequestSchema,
   type BotMemoryListResponse,
@@ -90,10 +91,16 @@ export const runMemoryCommand = Effect.fn("bot.memory.command")(function* (
     }
     case BOT_MEMORY_COMMANDS.source: {
       const request = yield* decodeSource(body).pipe(asBadBody);
+      const home = yield* deps.store.getHome(MAIN_BOT_ID);
+      const referenced = yield* memory.hasSource(request.threadId, request.messageId);
+      const thread =
+        referenced && deps.orchestration
+          ? yield* deps.orchestration.getThread(request.threadId)
+          : null;
       const turn =
-        deps.orchestration === undefined
-          ? null
-          : yield* readOriginalTurn(deps.orchestration, request.threadId, request.messageId);
+        thread && home?.projectId === thread.projectId && deps.orchestration
+          ? yield* readOriginalTurn(deps.orchestration, request.threadId, request.messageId)
+          : null;
       const view = (message: BotHostThreadMessage) => ({
         id: message.id,
         role: message.role,

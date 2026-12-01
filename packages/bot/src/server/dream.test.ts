@@ -115,7 +115,7 @@ const emptyResult: BotDreamResult = {
   decisions: [],
   domains: [],
   bans: [],
-  liftBans: [],
+  mergeDomains: [],
   questions: [],
   receipt: "",
 };
@@ -170,7 +170,12 @@ describe("dream", () => {
       const { store, deps } = yield* setup;
       yield* store.memory.insert(
         [
-          row({ kind: "fact", entity: "老王", text: "老王 owns the backend.", status: "active" }),
+          row({
+            kind: "fact",
+            entity: "老王（后端）",
+            text: "老王 owns the backend.",
+            status: "active",
+          }),
           row({ text: "周报 goes out on Friday.", status: "active", domains: ["周报"] }),
           row({ kind: "fact", entity: "老王", text: "老王 now owns finance.", messageId: "u1" }),
           row({ text: "周报 goes out on Thursday.", domains: ["周报"], messageId: "u1" }),
@@ -212,7 +217,7 @@ describe("dream", () => {
 
       expect(yield* store.memory.get("fact", 1)).toMatchObject({
         status: "active",
-        entity: "老王",
+        entity: "老王（后端）",
       });
       expect(yield* store.memory.get("fact", 2)).toMatchObject({
         status: "active",
@@ -221,14 +226,13 @@ describe("dream", () => {
       });
       expect(yield* store.memory.get("note", 1)).toMatchObject({ status: "void", supersededBy: 2 });
       expect(yield* store.memory.get("note", 2)).toMatchObject({ status: "active", pinned: true });
-      expect(yield* store.memory.get("note", 3)).toMatchObject({ status: "active", pinned: false });
+      expect(yield* store.memory.get("note", 3)).toMatchObject({ status: "temp", pinned: false });
       expect((yield* store.memory.get("note", 2))?.status).toBe("active");
       expect(yield* store.memory.get("note", 4)).toMatchObject({ status: "void" });
       expect(yield* store.memory.get("note", 5)).toMatchObject({ status: "temp" });
-      expect(outcome).toMatchObject({ promoted: 3, superseded: 1, voided: 1 });
+      expect(outcome).toMatchObject({ promoted: 2, superseded: 1, voided: 1 });
       expect(outcome.questions).toEqual([
         '"老王 owns the backend." / "老王（财务） owns finance."?',
-        'Should I remember this for all conversations: "周报 might prefer tables."?',
         '"周报 goes out on Thursday." / "周报 might prefer tables."?',
       ]);
       expect((yield* store.memory.listBans()).map((ban) => ban.target)).toEqual(["bad.test"]);
@@ -236,12 +240,134 @@ describe("dream", () => {
         [
           "Memory tidy-up:",
           "周报改到周四发了。",
+          "- b1: 永远别打开 bad.test",
           '- "老王 owns the backend." / "老王（财务） owns finance."?',
-          '- Should I remember this for all conversations: "周报 might prefer tables."?',
           '- "周报 goes out on Thursday." / "周报 might prefer tables."?',
         ].join("\n"),
       );
-      expect(formatDreamReceipt(emptyResult, { ...outcome, questions: [] })).toBeNull();
+      expect(
+        formatDreamReceipt(emptyResult, { ...outcome, questions: [], addedBans: [] }),
+      ).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("merges domain tags on facts, notes and receipts before archiving the old name", () =>
+    Effect.gen(function* () {
+      const { store, deps } = yield* setup;
+      for (const name of ["old", "new"])
+        yield* store.memory.upsertDomain({ name, about: "", aliases: [], archived: false }, EPOCH);
+      yield* store.memory.insert(
+        [
+          row({
+            kind: "fact",
+            entity: "project",
+            text: "Project facts.",
+            status: "active",
+            domains: ["old", "new"],
+          }),
+          row({ text: "Project notes.", status: "active", domains: ["old"] }),
+        ],
+        EPOCH,
+      );
+      yield* store.upsertSessionReceipt("main", "work", {
+        status: "done",
+        outcome: "done",
+        artifacts: [],
+        domains: ["old", "other"],
+      });
+      yield* applyDreamResult(
+        deps,
+        { ...emptyResult, mergeDomains: [{ from: "old", to: "new" }] },
+        EPOCH,
+        DEFAULT_DREAM_POLICY,
+      );
+      for (const kind of ["fact", "note"] as const)
+        expect(yield* store.memory.get(kind, 1)).toMatchObject({
+          status: "active",
+          domains: ["new"],
+        });
+      expect((yield* store.memory.listReceiptTags())[0]?.domains).toEqual(["new", "other"]);
+      expect((yield* store.memory.listDomains()).find((d) => d.name === "old")?.archived).toBe(
+        true,
+      );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("requires a Bot-project prohibition, deduplicates it, and ignores legacy lifts", () =>
+    Effect.gen(function* () {
+      const { store, deps } = yield* setup;
+      const ban = {
+        action: "open_url",
+        target: "bad.test",
+        rule: "永远别打开 bad.test",
+        threadId: "chat",
+        messageId: "u2",
+      } as const;
+      const result = {
+        ...emptyResult,
+        liftBans: ["b1"],
+        bans: [
+          ban,
+          ban,
+          { ...ban, threadId: "other", target: "bogus.test" },
+          { ...ban, target: "elsewhere", rule: "老王现在管财务了。", messageId: "u1" },
+        ],
+      };
+      const outcome = yield* applyDreamResult(deps, result, EPOCH, DEFAULT_DREAM_POLICY);
+      expect((yield* store.memory.listBans()).map((b) => [b.target, b.status])).toEqual([
+        ["bad.test", "active"],
+      ]);
+      expect(formatDreamReceipt(result, outcome)).toContain("bad.test");
+      yield* store.memory.voidBan(1);
+      yield* applyDreamResult(deps, result, EPOCH, DEFAULT_DREAM_POLICY);
+      expect(yield* store.memory.listBans()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("retries receipts after an invalid, interrupted or blocked step", () =>
+    Effect.gen(function* () {
+      const { store, deps, fake } = yield* setup;
+      yield* store.upsertSessionReceipt("main", "work", {
+        status: "done",
+        outcome: "Existing work.",
+        artifacts: [],
+      });
+      const dream = yield* makeDream(deps);
+      for (const reason of [
+        "malformed",
+        "completed",
+        "failed",
+        "interrupted",
+        "cancelled",
+        "request",
+      ] as const) {
+        expect((yield* dream.dreamNow()).started).toBe(true);
+        const thread = fake.launched.at(-1)!;
+        expect(thread.initialText).toContain("Existing work.");
+        if (reason === "malformed")
+          yield* dream.handleThreadEvent({
+            type: "run_output",
+            threadId: thread.threadId,
+            runId: "r",
+            output: {},
+          });
+        else if (reason === "request")
+          yield* dream.handleThreadEvent({
+            type: "runtime_request_pending",
+            threadId: thread.threadId,
+            requestId: "a",
+            kind: "approval",
+          });
+        else
+          yield* dream.handleThreadEvent({
+            type: "run_status",
+            threadId: thread.threadId,
+            runId: "r",
+            status: reason,
+          });
+        expect(yield* store.memory.getSetting("dream_last_at")).toBeNull();
+        expect(yield* store.memory.getSetting("dream_inflight")).toBeNull();
+      }
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -345,10 +471,26 @@ describe("dream", () => {
         }),
       ]);
 
+      yield* store.insertSkillRevision({
+        scopeKey: "shared",
+        skill: "shared-skill",
+        revision: 1,
+        parentRevision: null,
+        content: "existing",
+        contentHash: "hash",
+        trigger: "external",
+        reason: "",
+        threadId: null,
+        botId: null,
+        suggestionId: null,
+      });
       const skillStep = fake.launched[1];
       expect(skillStep?.title).toBe("Dream: skills");
       yield* event(skillStep?.threadId ?? "", {
-        suggestions: [{ skill: "weekly-report", action: "create", message: "周报每周都要写。" }],
+        suggestions: [
+          { skill: "shared-skill", action: "create", message: "Duplicate" },
+          { skill: "weekly-report", action: "create", message: "周报每周都要写。" },
+        ],
       });
       expect(yield* store.listSkillSuggestions("pending")).toEqual([
         expect.objectContaining({ skill: "weekly-report", action: "create" }),

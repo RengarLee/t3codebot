@@ -13,6 +13,26 @@ const layer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 const NOW = "2026-12-01T00:00:00.000Z";
 
 describe("legacy memory import", () => {
+  it.effect("keeps long lines and respects deletions after an earlier consolidation", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(root, "bots.sqlite"));
+      const main = path.join(root, "main");
+      yield* fs.makeDirectory(path.join(main, "memory", "legacy"), { recursive: true });
+      yield* fs.writeFileString(path.join(main, "memory", "legacy", "complete"), "");
+      const text = "长".repeat(450);
+      yield* fs.writeFileString(path.join(main, "MEMORY.md"), text);
+      yield* fs.writeFileString(path.join(main, "LESSONS.md"), "An obsolete lesson.");
+      yield* importLegacyMemory(root, store);
+      expect((yield* store.memory.list("note", ["active"], NOW)).map((row) => row.text)).toEqual([
+        text,
+      ]);
+      expect(yield* fs.exists(path.join(main, "LESSONS.md"))).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
   it.effect("imports the old files once as user notes and retires them", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -54,6 +74,10 @@ describe("legacy memory import", () => {
       yield* fs.writeFileString(path.join(main, "MEMORY.md"), "- written after the upgrade\n");
       yield* importLegacyMemory(botsDir, store);
       expect(yield* store.memory.list("note", ["active"], NOW)).toHaveLength(3);
+      expect(yield* fs.exists(path.join(main, "MEMORY.md"))).toBe(false);
+      expect(
+        yield* fs.readFileString(path.join(main, "memory", "legacy", "MEMORY.md.1")),
+      ).toContain("written after");
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 });

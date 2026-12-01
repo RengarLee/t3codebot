@@ -6,7 +6,7 @@ import * as Path from "effect/Path";
 import { MAIN_BOT_ID } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
 import {
-  domainFileName,
+  domainFileNames,
   renderDomainFile,
   renderMemorySection,
   type MemoryExportData,
@@ -58,23 +58,24 @@ export const exportMemory = Effect.fn("bot.memory.export")(function* (
   }
   const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
   const folder = path.join(directory, MAIN_BOT_ID, "workspace", "domains");
+  const filenames = domainFileNames(data.domains);
   const active = new Map(
     data.domains
       .filter((domain) => !domain.archived)
-      .map((domain) => [domainFileName(domain.name), domain]),
+      .map((domain) => [filenames.get(domain.name)!, domain]),
   );
   const asIoError = Effect.mapError((cause) => new BotCreateIoError({ detail: String(cause) }));
   const files =
     target === "all"
       ? [
           ...new Set([
-            ...active.keys(),
             ...(yield* fs.readDirectory(folder).pipe(Effect.orElseSucceed(() => []))).filter(
-              (file) => file.endsWith(".md"),
+              (file) => file.endsWith(".md") && !active.has(file),
             ),
+            ...active.keys(),
           ]),
         ]
-      : [...new Set(target.domains.map(domainFileName))];
+      : [...new Set(target.domains.flatMap((name) => filenames.get(name) ?? []))];
   for (const file of files) {
     const domain = active.get(file);
     const filePath = path.join(folder, file);

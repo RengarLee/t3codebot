@@ -261,16 +261,19 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
-      yield* ingestHandback(
-        deps,
-        event.threadId,
-        receipt.value,
-        DateTime.formatIso(yield* DateTime.now),
-      ).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("bot session memories skipped", { threadId: event.threadId, cause }),
-        ),
-      );
+      if (session.ownerId === MAIN_BOT_ID)
+        yield* ingestHandback(
+          deps,
+          event.threadId,
+          receipt.value,
+          DateTime.formatIso(yield* DateTime.now),
+          session.homeThreadId,
+          event.runId,
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("bot session memories skipped", { threadId: event.threadId, cause }),
+          ),
+        );
       if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
       yield* writeOpenSessionLedger(deps);
       yield* deliverReceipt(deps, delivery, {
@@ -287,7 +290,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     if (session.ownerId !== MAIN_BOT_ID) return false;
 
     if (memoryUpdate?._tag === "Some") {
-      const applied = yield* applyMemoryUpdate(deps, session.homeThreadId, memoryUpdate.value).pipe(
+      const applied = yield* applyMemoryUpdate(
+        deps,
+        session.homeThreadId,
+        memoryUpdate.value,
+        event.runId,
+      ).pipe(
         Effect.map((report) => ({
           ok: true,
           text: ["Memory updated:", ...report.map((line) => `- ${line}`)].join("\n"),

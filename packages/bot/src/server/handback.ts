@@ -25,7 +25,10 @@ export function findQuotedMessage(
   if (wanted.length === 0) return null;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message !== undefined && normalize(message.text).includes(wanted)) return message.id;
+    if (message === undefined) continue;
+    const original = normalize(message.text);
+    if (original === wanted || ([...wanted].length >= 3 && original.includes(wanted)))
+      return message.id;
   }
   return null;
 }
@@ -62,25 +65,43 @@ export interface MemoryIngestDeps {
   readonly orchestration: BotHostOrchestrationShape;
 }
 
-/** Stores what a session or a chat review handed back as temporary rows tied to their message. */
+const resolveMemoryItems = Effect.fn("bot.memory.resolveItems")(function* (
+  deps: MemoryIngestDeps,
+  threadId: string,
+  items: ReadonlyArray<BotHandbackMemory>,
+  homeThreadId?: string,
+) {
+  if (items.length === 0) return [];
+  const messages = (yield* deps.orchestration.readThreadMessages(threadId)) ?? [];
+  const homeMessages =
+    homeThreadId && items.some((item) => item.source === "user")
+      ? ((yield* deps.orchestration.readThreadMessages(homeThreadId)) ?? []).filter(
+          (m) => m.role === "user" && m.createdBy === "user",
+        )
+      : [];
+  const userMessages = messages.filter(
+    (message) => message.role === "user" && message.createdBy === "user",
+  );
+  const dispatches = messages.filter((m) => m.role === "user" && m.createdBy === "agent");
+  return items.flatMap((item) => {
+    const candidates = item.source === "user" ? userMessages : messages;
+    const messageId = findQuotedMessage(candidates, item.quote);
+    if (item.source === "user" && messageId === null) {
+      if (!homeThreadId || !findQuotedMessage(dispatches, item.quote)) return [];
+      const origin = findQuotedMessage(homeMessages, item.quote);
+      return origin ? (toTempItem(item, homeThreadId, origin) ?? []) : [];
+    }
+    return toTempItem(item, threadId, messageId) ?? [];
+  });
+});
+
 export const ingestMemoryItems = Effect.fn("bot.memory.ingestItems")(function* (
   deps: MemoryIngestDeps,
   threadId: string,
   items: ReadonlyArray<BotHandbackMemory>,
   now: string,
 ) {
-  if (items.length === 0) return [];
-  const messages = (yield* deps.orchestration.readThreadMessages(threadId)) ?? [];
-  const rows = items.flatMap((item) => {
-    const candidates =
-      item.source === "user"
-        ? messages.filter((message) => message.role === "user" && message.createdBy === "user")
-        : messages;
-    const messageId = findQuotedMessage(candidates, item.quote);
-    if (item.source === "user" && messageId === null) return [];
-    return toTempItem(item, threadId, messageId) ?? [];
-  });
-  return yield* deps.store.memory.insert(rows, now);
+  return yield* deps.store.memory.insert(yield* resolveMemoryItems(deps, threadId, items), now);
 });
 
 /** Short ids of facts and notes; anything else is ignored. */
@@ -99,11 +120,16 @@ export const ingestHandback = Effect.fn("bot.memory.ingestHandback")(function* (
   threadId: string,
   receipt: BotSessionReceipt,
   now: string,
+  homeThreadId?: string,
+  runId?: string,
 ) {
   const used = memoryRefs(receipt.used ?? []);
-  if (used.length > 0) yield* deps.store.memory.touch(used, now);
-  if (receipt.readOutsideContent === true) return [];
-  return yield* ingestMemoryItems(deps, threadId, receipt.memories ?? [], now);
+  const outside =
+    receipt.readOutsideContent || (yield* deps.store.memory.readOutsideContent(threadId));
+  const rows = outside
+    ? []
+    : yield* resolveMemoryItems(deps, threadId, receipt.memories ?? [], homeThreadId);
+  return yield* deps.store.memory.applyHandback(runId, rows, used, now);
 });
 
 /** The message a memory points at and the turn next to it: its reply, or the question it answered. */

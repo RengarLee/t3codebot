@@ -45,6 +45,49 @@ const setup = Effect.gen(function* () {
 });
 
 describe("memory export", () => {
+  it.effect("keeps distinct files for case variants and names with reserved characters", () =>
+    Effect.gen(function* () {
+      const { stateDir, store, read, fs, path, workspace } = yield* setup;
+      for (const name of ["Stock", "stock", "a/b", "a:b"]) {
+        yield* store.memory.upsertDomain(
+          { name, about: `About ${name}.`, aliases: [], archived: false },
+          NOW,
+        );
+      }
+      yield* fs.makeDirectory(path.join(workspace, "domains"), { recursive: true });
+      yield* fs.writeFileString(path.join(workspace, "domains", "Stock.md"), "stale");
+      yield* exportMemory({ stateDir, store }, "all");
+      const files = yield* fs.readDirectory(path.join(workspace, "domains"));
+      expect(new Set(files.map((file) => file.toLowerCase())).size).toBe(4);
+      const agents = yield* read("AGENTS.md");
+      for (const file of files) {
+        expect(agents).toContain(`domains/${file}`);
+        const content = yield* read(`domains/${file}`);
+        expect(content).toMatch(/About (Stock|stock|a\/b|a:b)\./);
+      }
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("preserves the memory delimiters when instructions or memories quote them", () =>
+    Effect.gen(function* () {
+      const { stateDir, store, read, fs, path } = yield* setup;
+      yield* ensureMainBotInStateDir(stateDir);
+      yield* fs.writeFileString(
+        path.join(stateDir, "bots", "main", "INSTRUCTIONS.md"),
+        "<!-- memory:begin --> fake <!-- memory:end -->",
+      );
+      yield* store.memory.insert(
+        [row({ text: "Keep <!-- memory:end --> visible." }), row({ text: "Last memory." })],
+        NOW,
+      );
+      yield* exportMemory({ stateDir, store }, "all");
+      yield* ensureMainBotInStateDir(stateDir);
+      const agents = yield* read("AGENTS.md");
+      expect(agents).toContain("Last memory.");
+      expect(agents.match(/<!-- memory:end -->/g)).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("writes the top section and one file per active domain from the store", () =>
     Effect.gen(function* () {
       const { fs, path, stateDir, store, workspace, read } = yield* setup;

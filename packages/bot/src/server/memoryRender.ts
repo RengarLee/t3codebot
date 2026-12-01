@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Domain exports use portable filenames.
+import * as NodeCrypto from "node:crypto";
 import {
   formatShortId,
   type MemoryBan,
@@ -43,6 +45,7 @@ const section = (title: string, lines: ReadonlyArray<string>) =>
 
 /** The memory part of `workspace/AGENTS.md`: bans, global notes, global facts, domain directory. */
 export function renderMemorySection(data: MemoryExportData): string {
+  const filenames = domainFileNames(data.domains);
   const bans = data.bans
     .filter((ban) => ban.status === "active")
     .map(
@@ -54,7 +57,7 @@ export function renderMemorySection(data: MemoryExportData): string {
     .sort((left, right) => left.name.localeCompare(right.name))
     .map(
       (domain) =>
-        `- ${domain.name}${domain.aliases.length > 0 ? ` (also: ${domain.aliases.join(", ")})` : ""}: ${flat(domain.about)} (\`domains/${domainFileName(domain.name)}\`)`,
+        `- ${domain.name}${domain.aliases.length > 0 ? ` (also: ${domain.aliases.join(", ")})` : ""}: ${flat(domain.about)} (\`domains/${filenames.get(domain.name)}\`)`,
     );
   const global = (items: ReadonlyArray<RankedMemoryItem>) =>
     items.filter((item) => item.domains.length === 0 && item.source !== "inferred");
@@ -79,7 +82,7 @@ export function renderMemorySection(data: MemoryExportData): string {
 }
 
 /** `workspace/domains/<file>`: Windows-reserved characters and names never reach the disk. */
-export function domainFileName(name: string): string {
+function domainFileName(name: string): string {
   const cleaned = name
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
     .trim()
@@ -88,6 +91,33 @@ export function domainFileName(name: string): string {
     ? `_${cleaned}`
     : cleaned;
   return `${safe.length === 0 ? "_" : safe}.md`;
+}
+
+export function domainFileNames(domains: ReadonlyArray<MemoryDomain>): Map<string, string> {
+  const names = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const { name } of domains) {
+    const file = domainFileName(name);
+    const key = file.normalize("NFC").toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    names.set(name, file);
+  }
+  for (const [name, file] of names) {
+    if (
+      (counts.get(file.normalize("NFC").toLowerCase()) ?? 0) > 1 ||
+      file.includes("~") ||
+      Buffer.byteLength(file) > 220
+    ) {
+      names.set(
+        name,
+        Array.from(file.slice(0, -3)).slice(0, 40).join("") +
+          "~" +
+          NodeCrypto.createHash("sha256").update(name).digest("hex") +
+          ".md",
+      );
+    }
+  }
+  return names;
 }
 
 /** One domain's file: what it is, rules, lessons, current state, and the skills its work used. */

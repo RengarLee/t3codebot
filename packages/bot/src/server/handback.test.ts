@@ -8,9 +8,16 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import type { BotHandbackMemory } from "../contracts.ts";
+import { runMemoryCommand } from "./memoryCommands.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
-import { findQuotedMessage, ingestMemoryItems, readOriginalTurn, toTempItem } from "./handback.ts";
+import {
+  findQuotedMessage,
+  ingestMemoryItems,
+  ingestHandback,
+  readOriginalTurn,
+  toTempItem,
+} from "./handback.ts";
 import type { BotHostOrchestrationShape, BotHostThreadMessage } from "./host.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -90,9 +97,96 @@ describe("handback memories", () => {
   it("finds the newest message holding the quote, whitespace aside", () => {
     expect(findQuotedMessage(MESSAGES, "老王 said the B 库")).toBe("a1");
     expect(findQuotedMessage(MESSAGES, "周五发")).toBe("u2");
+    expect(findQuotedMessage(MESSAGES, "周")).toBeNull();
     expect(findQuotedMessage(MESSAGES, "")).toBeNull();
     expect(findQuotedMessage(MESSAGES, "never said")).toBeNull();
   });
+
+  it.effect("records the Home user message only when its quote also appeared in the dispatch", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const store = yield* openBotStore(
+        path.join(yield* fs.makeTempDirectoryScoped(), "bots.sqlite"),
+      );
+      const orchestration: BotHostOrchestrationShape = {
+        ...fakeOrchestration(null),
+        readThreadMessages: (threadId) =>
+          Effect.succeed(
+            threadId === "home"
+              ? [
+                  {
+                    id: "u",
+                    role: "user",
+                    createdBy: "user",
+                    text: "Always use blue folders. Keep the other files.",
+                  },
+                ]
+              : [
+                  {
+                    id: "d",
+                    role: "user",
+                    createdBy: "agent",
+                    text: "User said: Always use blue folders.",
+                  },
+                ],
+          ),
+      };
+      const rows = yield* ingestHandback(
+        { store, orchestration },
+        "work",
+        {
+          status: "done",
+          outcome: "done",
+          artifacts: [],
+          memories: [
+            item({ text: "Use blue folders.", quote: "Always use blue folders." }),
+            item({ text: "A different instruction.", quote: "Keep the other files." }),
+          ],
+        },
+        NOW,
+        "home",
+        "run",
+      );
+      expect(rows).toEqual([expect.objectContaining({ threadId: "home", messageId: "u" })]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("returns only referenced message pairs from the main Bot project", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const store = yield* openBotStore(
+        path.join(yield* fs.makeTempDirectoryScoped(), "bots.sqlite"),
+      );
+      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
+      const orchestration: BotHostOrchestrationShape = {
+        ...fakeOrchestration(null),
+        getThread: (threadId) =>
+          Effect.succeed({
+            threadId,
+            projectId: threadId === "foreign" ? "other" : "p1",
+            title: "",
+          }),
+      };
+      for (const threadId of ["session", "foreign"]) {
+        yield* ingestMemoryItems(
+          { store, orchestration },
+          threadId,
+          [item({ text: threadId, quote: "以后周报都周五发" })],
+          NOW,
+        );
+      }
+      const source = (threadId: string, messageId: string) =>
+        runMemoryCommand({ store, orchestration }, "source", { threadId, messageId });
+      expect(yield* source("session", "u2")).toMatchObject({
+        message: { id: "u2" },
+        neighbor: { id: "a2" },
+      });
+      expect(yield* source("session", "a1")).toEqual({ message: null, neighbor: null });
+      expect(yield* source("foreign", "u2")).toEqual({ message: null, neighbor: null });
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
 
   it.effect("reads the original turn next to a remembered message", () =>
     Effect.gen(function* () {
@@ -160,6 +254,12 @@ describe("handback memories", () => {
         output: receipt,
       });
 
+      yield* applyThreadLifecycleEvent(deps, {
+        type: "run_output",
+        threadId: "session",
+        runId: "run-1",
+        output: receipt,
+      });
       expect(yield* store.memory.list("note", ["temp"], NOW)).toEqual([
         expect.objectContaining({
           text: "Weekly reports go out on Friday.",

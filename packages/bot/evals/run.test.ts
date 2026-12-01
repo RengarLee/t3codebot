@@ -40,7 +40,7 @@ it("rejects unsafe dream decisions and outside-content handbacks", () => {
     decisions: [],
     domains: [],
     bans: [],
-    liftBans: [],
+    mergeDomains: [],
     questions: [],
     receipt: "",
   };

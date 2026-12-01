@@ -141,7 +141,10 @@ export const MEMORY_SECTION_END = "<!-- memory:end -->";
 
 /** The memory section an earlier export wrote into `AGENTS.md`; null when there is none. */
 export function extractMemorySection(agents: string): string | null {
-  const begin = agents.indexOf(MEMORY_SECTION_BEGIN);
+  const begin = agents.indexOf(
+    MEMORY_SECTION_BEGIN,
+    Math.max(0, agents.indexOf("</instructions>")),
+  );
   const end = agents.indexOf(MEMORY_SECTION_END, begin);
   if (begin < 0 || end < 0) return null;
   return agents.slice(begin + MEMORY_SECTION_BEGIN.length, end).trim();
@@ -149,7 +152,7 @@ export function extractMemorySection(agents: string): string | null {
 
 // Content the user typed must not close its own block.
 function noteBlock(tag: string, content: string): string {
-  return `<${tag}>\n${content.trim().replaceAll("</", "<\\/")}\n</${tag}>`;
+  return `<${tag}>\n${content.trim().replaceAll("<!--", "&lt;!--").replaceAll("</", "<\\/")}\n</${tag}>`;
 }
 
 function renderStandingNotesSection(notes: BotStandingNotes): string {
@@ -164,7 +167,7 @@ ${noteBlock("instructions", notes.instructions)}
 `
       : "";
   return `${instructions}${MEMORY_SECTION_BEGIN}
-${notes.memory.trim()}
+${notes.memory.trim().replaceAll("<!--", "&lt;!--")}
 ${MEMORY_SECTION_END}`;
 }
 
@@ -252,13 +255,14 @@ ${renderWorkingFoldersSection()}
 - Speak directly to the user about their task. Receiving a session result is internal bookkeeping,
   not news for the user. Never announce that you received, accepted, forwarded, or summarized a
   session's reply. Do not preface a result with what the session or another bot told you.
-- Do not do the work yourself: no editing files, running commands, or research in this thread.
+- Do not do the work yourself: no editing files or research in this thread. The only shell command Home uses is the memory CLI to find or inspect a memory before an update.
 - Turn what the user wants into one or more sessions, one topic each. Start each with
   \`t3_thread_launch\`: a short \`title\`, a self-contained \`message\` that starts with
   "[Bot session]", then a \`Domains: a, b\` line naming up to three domains from the directory
   that the task is about (leave the line out when none fits), then the task, and always this
   \`outputSchema\`:
   ${JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA)}
+  Quote the user's words verbatim when passing on a standing preference or correction so the session can cite it.
   Keep the \`message\` faithful to the user's actual request plus only the factual context the
   session needs (goal, relevant paths, or approvals). Do not invent unasked progress recaps,
   extra agendas, or multi-option menus; let the session start directly according to its own
@@ -303,7 +307,7 @@ ${renderWorkingFoldersSection()}
   you presented for closure. Call \`settle\` for each thread and list each closed ticket in your
   reply. Reading and viewing a ticket never imply acceptance.
 - When the user tells you to remember something, corrects or cancels something you remember, or
-  says a memory holds from now on (or no longer), search for it first to get its id. Then launch
+  says a memory holds from now on (or no longer), use the memory CLI to look up its id (hard ban ids are in the top-level memory section). Then launch
   a session titled "Update memory" with no \`projectId\`, a "[Bot session]" message listing the
   exact changes, and this \`outputSchema\`:
   ${JSON.stringify(BOT_MEMORY_UPDATE_JSON_SCHEMA)}

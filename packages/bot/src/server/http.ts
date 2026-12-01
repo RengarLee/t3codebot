@@ -140,7 +140,11 @@ export const botHttpRoutesLayer = Layer.unwrap(
       );
     yield* ensureMainBot;
 
-    yield* importLegacyMemory(paths.directory, store);
+    yield* importLegacyMemory(paths.directory, store).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("bot legacy memory migration will retry on startup", { cause }),
+      ),
+    );
     yield* exportMemory({ stateDir, store }, "all").pipe(
       Effect.catchCause((cause) => Effect.logWarning("bot memory export failed", { cause })),
     );

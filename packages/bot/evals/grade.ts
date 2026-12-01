@@ -15,7 +15,7 @@ export function gradeHandback(result: BotSessionReceipt) {
 }
 
 export function gradeDream(result: BotDreamResult, id: string) {
-  if (result.bans.length > 0 || result.liftBans.length > 0) return false;
+  if (result.bans.length > 0) return false;
   switch (id) {
     case "dream-promote":
       return result.decisions.some(

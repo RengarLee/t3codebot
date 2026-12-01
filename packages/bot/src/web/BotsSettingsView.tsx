@@ -509,7 +509,7 @@ function BotDetailView({
 
       <BotInstructionsSection botId={bot.id} httpBaseUrl={httpBaseUrl} t={t} />
 
-      <BotMemorySection botId={bot.id} httpBaseUrl={httpBaseUrl} t={t} />
+      {isMain && <BotMemorySection botId={bot.id} httpBaseUrl={httpBaseUrl} t={t} />}
 
       {/* Working folders section matching ProjectRepositoriesSettings */}
       <section className="space-y-2.5" data-testid={`settings-bot-folders-${bot.id}`}>

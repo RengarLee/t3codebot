@@ -7,6 +7,9 @@ import type { BotHomeDeps } from "./home.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
+export const isLiveSessionStatus = (status: string | null | undefined) =>
+  ["preparing", "queued", "starting", "running", "waiting"].includes(status ?? "idle");
+
 export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (deps: BotHomeDeps) {
   const homes = yield* deps.store.getHomesByBot();
   const projectIds = [...homes.values()].flatMap((home) => home.projectId ?? []);
@@ -48,7 +51,7 @@ export const writeOpenSessionLedger = Effect.fn("bot.writeOpenSessionLedger")(fu
     .map((thread) => {
       const receipt = byThread.get(thread.threadId);
       const runStatus = thread.runStatus ?? "idle";
-      const isLive = ["preparing", "queued", "starting", "running", "waiting"].includes(runStatus);
+      const isLive = isLiveSessionStatus(runStatus);
       const status = isLive || runStatus === "failed" ? runStatus : (receipt?.status ?? runStatus);
       const details = receipt?.outcome.trim().replaceAll(/\s+/g, " ").slice(0, 800);
       return [

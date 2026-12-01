@@ -24,92 +24,162 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
   deps: MemoryUpdateDeps,
   homeThreadId: string,
   update: BotMemoryUpdate,
+  runId: string,
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
   const messages = (yield* deps.orchestration.readThreadMessages(homeThreadId)) ?? [];
   const userMessages = messages.filter(
     (message) => message.role === "user" && message.createdBy === "user",
   );
-  const domains = new Set<string>();
-  let top = false;
-  const affects = (row: MemoryItem) => {
-    if (row.status !== "active") return;
-    if (row.domains.length === 0) top = true;
-    for (const domain of row.domains) domains.add(domain);
-  };
-  const report: Array<string> = [];
+  const applied = yield* deps.store.memory.applyHomeChangesOnce(
+    runId,
+    Effect.gen(function* () {
+      const domains = new Set<string>();
+      let top = false;
+      const affects = (row: MemoryItem) => {
+        if (row.status !== "active") return;
+        if (row.domains.length === 0) top = true;
+        for (const domain of row.domains) domains.add(domain);
+      };
+      const report: Array<string> = [];
 
-  for (const change of update.changes) {
-    const messageId = findQuotedMessage(userMessages, change.quote);
-    if (messageId === null) {
-      report.push(`${change.id || "memory"} not changed (no matching user quote)`);
-      continue;
-    }
-    if (change.op === "remember") {
-      const item = toTempItem(asItem(change), homeThreadId, messageId);
-      const [stored] = item === null ? [] : yield* deps.store.memory.insert([item], now);
-      report.push(
-        stored === undefined
-          ? `not remembered (empty, secret, too long, or already known): ${change.text}`
-          : `remembered ${formatShortId({ table: stored.kind, id: stored.id })} for now; it is confirmed tonight`,
-      );
-      continue;
-    }
-    const ref = parseShortId(change.id);
-    const old =
-      ref?.table === "fact" || ref?.table === "note"
-        ? yield* deps.store.memory.get(ref.table, ref.id)
-        : null;
-    if (old === null || old.status === "void") {
-      report.push(`${change.id || "(no id)"} not found`);
-      continue;
-    }
-    const id = formatShortId({ table: old.kind, id: old.id });
-    switch (change.op) {
-      case "edit": {
-        const draft = toTempItem(
-          {
-            ...asItem(change),
-            type: old.kind,
-            entity: old.kind === "fact" ? old.entity : "",
-            domains: old.domains,
-            pinned: old.pinned,
-          },
-          homeThreadId,
-          messageId,
-        );
-        const next =
-          draft === null
-            ? null
-            : yield* deps.store.memory.supersede(
-                old.kind,
-                old.id,
-                { ...draft, status: old.status === "temp" ? "temp" : "active" },
+      for (const change of update.changes) {
+        const messageId = findQuotedMessage(userMessages, change.quote);
+        if (messageId === null) {
+          report.push(`${change.id || "memory"} not changed (no matching user quote)`);
+          continue;
+        }
+        if (change.op === "remember") {
+          const item = toTempItem(asItem(change), homeThreadId, messageId);
+          const [stored] = item === null ? [] : yield* deps.store.memory.insert([item], now);
+          if (!stored && item) {
+            const existing = yield* deps.store.memory.matchingInference(item);
+            if (existing) {
+              yield* deps.store.memory.update(
+                existing.kind,
+                existing.id,
+                {
+                  source: "user",
+                  threadId: homeThreadId,
+                  messageId,
+                  pinned: item.pinned || existing.pinned,
+                },
                 now,
               );
-        report.push(
-          next === null
-            ? `${id} not changed (empty, secret, or too long)`
-            : `${id} replaced by ${formatShortId({ table: next.kind, id: next.id })}`,
-        );
-        if (next !== null) affects(old);
-        break;
+              affects(existing);
+              report.push(`confirmed ${formatShortId({ table: existing.kind, id: existing.id })}`);
+              continue;
+            }
+          }
+          report.push(
+            stored === undefined
+              ? `not remembered (empty, secret, too long, or already known): ${change.text}`
+              : `remembered ${formatShortId({ table: stored.kind, id: stored.id })} for now; it is confirmed tonight`,
+          );
+          continue;
+        }
+        const ref = parseShortId(change.id);
+        if (change.op === "void" && ref?.table === "ban") {
+          const ban = (yield* deps.store.memory.listBans()).find(
+            (b) => b.id === ref.id && b.status === "active",
+          );
+          if (!ban) {
+            report.push(`${change.id} not found`);
+            continue;
+          }
+          const quote = change.quote.trim().toLowerCase();
+          const message = userMessages.find((m) => m.id === messageId)?.text.toLowerCase() ?? "";
+          const negated =
+            /(?:do not|don't|never|不要|不可|不许|别|不能)\s*(?:cancel|revoke|lift|remove|allow|撤销|解除|取消|解禁)/iu.test(
+              message,
+            );
+          const named =
+            quote.includes(ban.target.toLowerCase()) ||
+            Array.from(quote.matchAll(/\bb\d+\b/gu), (match) => match[0]).includes(change.id);
+          if (
+            negated ||
+            !named ||
+            !/撤销|解除|取消|移除|作废|解禁|取消禁令|cancel|revoke|lift|remove|forget|allow|annul|widerruf|aufheb|révoqu|retir|annul|解除|취소|отмен|upphäv/iu.test(
+              quote,
+            )
+          ) {
+            report.push(`${change.id} needs an explicit request to lift this ban`);
+            continue;
+          }
+          yield* deps.store.memory.voidBan(ban.id);
+          top = true;
+          report.push(`${change.id} cancelled`);
+          continue;
+        }
+        const old =
+          ref?.table === "fact" || ref?.table === "note"
+            ? yield* deps.store.memory.get(ref.table, ref.id)
+            : null;
+        if (old === null || old.status === "void") {
+          report.push(`${change.id || "(no id)"} not found`);
+          continue;
+        }
+        const id = formatShortId({ table: old.kind, id: old.id });
+        switch (change.op) {
+          case "edit": {
+            const draft = toTempItem(
+              {
+                ...asItem(change),
+                type: old.kind,
+                entity: old.kind === "fact" ? change.entity.trim() || old.entity : "",
+                domains: old.domains,
+                pinned: old.pinned,
+              },
+              homeThreadId,
+              messageId,
+            );
+            const next =
+              draft === null
+                ? null
+                : yield* deps.store.memory.supersede(
+                    old.kind,
+                    old.id,
+                    { ...draft, status: old.status === "temp" ? "temp" : "active" },
+                    now,
+                  );
+            report.push(
+              next === null
+                ? `${id} not changed (empty, secret, or too long)`
+                : `${id} replaced by ${formatShortId({ table: next.kind, id: next.id })}`,
+            );
+            if (next !== null) {
+              affects(old);
+              affects(next);
+            }
+            break;
+          }
+          case "void":
+            yield* deps.store.memory.void(old.kind, old.id, now);
+            report.push(`${id} cancelled`);
+            affects(old);
+            break;
+          case "pin":
+          case "unpin":
+            if (change.op === "pin" && old.source === "inferred") {
+              yield* deps.store.memory.update(
+                old.kind,
+                old.id,
+                { pinned: true, source: "user", threadId: homeThreadId, messageId },
+                now,
+              );
+            } else {
+              yield* deps.store.memory.setPinned(old.kind, old.id, change.op === "pin", now);
+            }
+            report.push(
+              `${id} ${change.op === "pin" ? "now holds from now on" : "no longer pinned"}`,
+            );
+            affects(old);
+            break;
+        }
       }
-      case "void":
-        yield* deps.store.memory.void(old.kind, old.id, now);
-        report.push(`${id} cancelled`);
-        affects(old);
-        break;
-      case "pin":
-      case "unpin":
-        yield* deps.store.memory.setPinned(old.kind, old.id, change.op === "pin", now);
-        report.push(`${id} ${change.op === "pin" ? "now holds from now on" : "no longer pinned"}`);
-        affects(old);
-        break;
-    }
-  }
-  if (top || domains.size > 0) {
-    yield* exportMemory(deps, { top, domains: [...domains] });
-  }
-  return report;
+      return { top, domains: [...domains], report };
+    }),
+  );
+  if (applied.top || applied.domains.length > 0) yield* exportMemory(deps, applied);
+  return applied.report;
 });

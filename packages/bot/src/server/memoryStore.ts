@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Shares the bot store's node:sqlite connection.
 import type * as NodeSqlite from "node:sqlite";
 
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 
 import type { BotStoreError } from "./db.ts";
 
@@ -324,6 +324,9 @@ export interface MemoryStoreShape {
     items: ReadonlyArray<NewMemoryItem>,
     now: string,
   ) => Effect.Effect<ReadonlyArray<MemoryItem>, BotStoreError>;
+  readonly matchingInference: (
+    item: NewMemoryItem,
+  ) => Effect.Effect<MemoryItem | null, BotStoreError>;
   readonly get: (kind: MemoryKind, id: number) => Effect.Effect<MemoryItem | null, BotStoreError>;
   /** Hottest first. */
   readonly list: (
@@ -340,6 +343,12 @@ export interface MemoryStoreShape {
     refs: ReadonlyArray<{ readonly kind: MemoryKind; readonly id: number }>,
     now: string,
   ) => Effect.Effect<void, BotStoreError>;
+  readonly applyHandback: (
+    runId: string | undefined,
+    items: ReadonlyArray<NewMemoryItem>,
+    refs: ReadonlyArray<{ readonly kind: MemoryKind; readonly id: number }>,
+    now: string,
+  ) => Effect.Effect<ReadonlyArray<MemoryItem>, BotStoreError>;
   /** The old row becomes `void` pointing at the new one. Null when the old row is unknown or void. */
   readonly supersede: (
     kind: MemoryKind,
@@ -359,6 +368,20 @@ export interface MemoryStoreShape {
     pinned: boolean,
     now: string,
   ) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  readonly hasSource: (
+    threadId: string,
+    messageId: string,
+  ) => Effect.Effect<boolean, BotStoreError>;
+  readonly readOutsideContent: (threadId: string) => Effect.Effect<boolean, BotStoreError>;
+  readonly applyHomeChangesOnce: (
+    runId: string,
+    changes: Effect.Effect<HomeChangeReport, BotStoreError>,
+  ) => Effect.Effect<HomeChangeReport, BotStoreError>;
+  readonly mergeDomain: (
+    from: string,
+    to: string,
+    now: string,
+  ) => Effect.Effect<void, BotStoreError>;
   readonly listDomains: () => Effect.Effect<ReadonlyArray<MemoryDomain>, BotStoreError>;
   readonly upsertDomain: (
     domain: Omit<MemoryDomain, "updatedAt">,
@@ -391,7 +414,16 @@ export interface MemoryStoreShape {
   readonly setSetting: (key: string, value: string | null) => Effect.Effect<void, BotStoreError>;
 }
 
+export interface HomeChangeReport {
+  readonly report: ReadonlyArray<string>;
+  readonly top: boolean;
+  readonly domains: ReadonlyArray<string>;
+}
+
 export interface MemoryPatch {
+  readonly source?: "user";
+  readonly threadId?: string;
+  readonly messageId?: string;
   readonly text?: string;
   readonly entity?: string;
   readonly domains?: ReadonlyArray<string>;
@@ -488,6 +520,7 @@ export function makeMemoryStore(
   tryOp: <A>(operation: string, thunk: () => A) => Effect.Effect<A, BotStoreError>,
 ): MemoryStoreShape {
   const transaction = <A>(thunk: () => A): A => {
+    if (db.isTransaction) return thunk();
     db.exec("BEGIN IMMEDIATE");
     try {
       const result = thunk();
@@ -573,6 +606,22 @@ export function makeMemoryStore(
         transaction(() => items.flatMap((item) => insertRow(item, now, true) ?? [])),
       ),
 
+    matchingInference: (item) =>
+      tryOp("memory.matchingInference", () => {
+        const rows = db
+          .prepare(`SELECT * FROM ${TABLE[item.kind]} WHERE text = ? AND source = 'inferred'
+        AND status IN ('temp', 'active')`)
+          .all(item.text) as unknown as RawItemRow[];
+        const matches = rows
+          .map((row) => mapItem(item.kind, row))
+          .filter(
+            (row) =>
+              (item.kind !== "fact" || (row.kind === "fact" && row.entity === item.entity)) &&
+              row.domains.length === item.domains.length &&
+              row.domains.every((domain) => item.domains.includes(domain)),
+          );
+        return matches.length === 1 ? matches[0]! : null;
+      }),
     get: (kind, id) => tryOp("memory.get", () => selectItem(kind, id)),
 
     list: (kind, statuses, now) =>
@@ -608,13 +657,24 @@ export function makeMemoryStore(
         return hits;
       }),
 
-    touch: (refs, now) => tryOp("memory.touch", () => touchRows(refs, now)),
+    touch: (refs, now) => tryOp("memory.touch", () => transaction(() => touchRows(refs, now))),
+    applyHandback: (runId, items, refs, now) =>
+      tryOp("memory.applyHandback", () =>
+        transaction(() => {
+          const key = runId && `memory-handback:${runId}`;
+          if (key && readSetting(key)) return [];
+          touchRows(refs, now);
+          const rows = items.flatMap((item) => insertRow(item, now, true) ?? []);
+          if (key) writeSetting(key, now);
+          return rows;
+        }),
+      ),
 
     supersede: (kind, id, replacement, now) =>
       tryOp("memory.supersede", () =>
         transaction(() => {
           const old = selectItem(kind, id);
-          if (old === null || old.status === "void") return null;
+          if (old === null || old.status === "void" || replacement.kind !== kind) return null;
           const next = insertRow(replacement, now, false);
           if (next === null) return null;
           db.prepare(
@@ -641,6 +701,36 @@ export function makeMemoryStore(
         return selectItem(kind, id);
       }),
 
+    hasSource: (threadId, messageId) =>
+      tryOp("memory.hasSource", () =>
+        ["bot_facts", "bot_notes", "bot_bans"].some(
+          (table) =>
+            db
+              .prepare(`SELECT 1 FROM ${table} WHERE thread_id = ? AND message_id = ? LIMIT 1`)
+              .get(threadId, messageId) !== undefined,
+        ),
+      ),
+    readOutsideContent: (threadId) =>
+      tryOp(
+        "memory.readOutsideContent",
+        () =>
+          db
+            .prepare(
+              "SELECT 1 FROM bot_session_receipts WHERE thread_id = ? AND read_outside_content = 1",
+            )
+            .get(threadId) !== undefined,
+      ),
+    applyHomeChangesOnce: (runId, changes) =>
+      tryOp("memory.applyHomeChangesOnce", () =>
+        transaction(() => {
+          const key = `memory-update:${runId}`;
+          const cached = readSetting(key);
+          if (cached) return JSON.parse(cached.value) as HomeChangeReport;
+          const result = Effect.runSync(changes);
+          writeSetting(key, JSON.stringify(result));
+          return result;
+        }),
+      ),
     listDomains: () =>
       tryOp("memory.listDomains", () => {
         const rows = db
@@ -661,6 +751,32 @@ export function makeMemoryStore(
         }));
       }),
 
+    mergeDomain: (from, to, now) =>
+      tryOp("memory.mergeDomain", () =>
+        transaction(() => {
+          if (
+            from === to ||
+            !db.prepare("SELECT 1 FROM bot_domains WHERE name = ?").get(from) ||
+            !db.prepare("SELECT 1 FROM bot_domains WHERE name = ? AND archived = 0").get(to)
+          )
+            return;
+          for (const table of ["bot_facts", "bot_notes", "bot_session_receipts"]) {
+            db.prepare(`UPDATE ${table} SET domains_json = (SELECT json_group_array(value) FROM
+          (SELECT DISTINCT CASE WHEN value = ? THEN ? ELSE value END AS value FROM json_each(domains_json)))
+          ${table === "bot_session_receipts" ? "" : ", updated_at = ?"}
+          WHERE EXISTS (SELECT 1 FROM json_each(domains_json) WHERE value = ?)`).run(
+              from,
+              to,
+              ...(table === "bot_session_receipts" ? [] : [now]),
+              from,
+            );
+          }
+          db.prepare("UPDATE bot_domains SET archived = 1, updated_at = ? WHERE name = ?").run(
+            now,
+            from,
+          );
+        }),
+      ),
     upsertDomain: (domain, now) =>
       tryOp("memory.upsertDomain", () => {
         db.prepare(
@@ -774,6 +890,9 @@ export function makeMemoryStore(
     update: (kind, id, patch, now) =>
       tryOp("memory.update", () => {
         const columns = [
+          ["source", patch.source],
+          ["thread_id", patch.threadId],
+          ["message_id", patch.messageId],
           ["text", patch.text],
           ["entity", kind === "fact" ? patch.entity : undefined],
           ["domains_json", patch.domains === undefined ? undefined : JSON.stringify(patch.domains)],

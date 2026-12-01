@@ -200,7 +200,7 @@ export interface BotHostOrchestrationShape {
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 
-/** `read` lists bots and sessions; `operate` changes bot state or reads private bot files. */
+/** `read` lists bots, sessions and memory, including their referenced messages; `operate` changes bot state or reads private bot files. */
 export type BotRequestAccess = "read" | "operate";
 
 export class BotHostAuthError extends Schema.TaggedError<

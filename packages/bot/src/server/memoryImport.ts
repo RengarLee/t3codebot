@@ -5,7 +5,7 @@ import * as Path from "effect/Path";
 
 import { MAIN_BOT_ID } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
-import { MEMORY_TEXT_MAX_LENGTH, isSensitive } from "./handback.ts";
+import { isSensitive } from "./handback.ts";
 import { BotCreateIoError } from "./registry.ts";
 
 /** The lines of an old memory file worth keeping: bullets and prose, never headings or secrets. */
@@ -19,7 +19,6 @@ export function legacyMemoryLines(content: string): ReadonlyArray<string> {
       line.length === 0 ||
       line.startsWith("#") ||
       line.startsWith("One fact or preference per line") ||
-      [...line].length > MEMORY_TEXT_MAX_LENGTH ||
       isSensitive(line)
     ) {
       return [];
@@ -41,9 +40,10 @@ export const importLegacyMemory = Effect.fn("bot.memory.importLegacy")(function*
   const asIoError = Effect.mapError((cause) => new BotCreateIoError({ detail: String(cause) }));
   const main = path.join(botsDir, MAIN_BOT_ID);
   const shared = path.join(botsDir, "_shared", "memory");
-  const days = yield* fs
-    .readDirectory(path.join(main, "memory", "daily"))
-    .pipe(Effect.orElseSucceed(() => Array<string>()));
+  const daily = path.join(main, "memory", "daily");
+  const days = (yield* fs.exists(daily).pipe(asIoError))
+    ? yield* fs.readDirectory(daily).pipe(asIoError)
+    : [];
   const sources = [
     { root: shared, file: "USER.md", archive: path.join(shared, "legacy") },
     ...[
@@ -59,8 +59,12 @@ export const importLegacyMemory = Effect.fn("bot.memory.importLegacy")(function*
   const present = yield* Effect.filter(sources, (source) =>
     fs.exists(path.join(source.root, source.file)).pipe(asIoError),
   );
+  const consolidated = yield* fs
+    .exists(path.join(main, "memory", "legacy", "complete"))
+    .pipe(asIoError);
   const lines = new Set<string>();
   for (const source of present) {
+    if (consolidated && source.root === main && source.file !== "MEMORY.md") continue;
     const content = yield* fs.readFileString(path.join(source.root, source.file)).pipe(asIoError);
     for (const line of legacyMemoryLines(content)) lines.add(line);
   }
@@ -68,6 +72,10 @@ export const importLegacyMemory = Effect.fn("bot.memory.importLegacy")(function*
   for (const source of present) {
     const target = path.join(source.archive, source.file);
     yield* fs.makeDirectory(path.dirname(target), { recursive: true }).pipe(asIoError);
-    yield* fs.rename(path.join(source.root, source.file), target).pipe(asIoError);
+    let archive = target;
+    for (let suffix = 1; yield* fs.exists(archive).pipe(asIoError); suffix += 1) {
+      archive = `${target}.${suffix}`;
+    }
+    yield* fs.rename(path.join(source.root, source.file), archive).pipe(asIoError);
   }
 });

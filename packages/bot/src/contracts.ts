@@ -587,7 +587,9 @@ export const BotDreamResultSchema = Schema.Struct({
       messageId: Schema.String,
     }),
   ),
-  liftBans: Schema.Array(Schema.String),
+  mergeDomains: Schema.optional(
+    Schema.Array(Schema.Struct({ from: Schema.String, to: Schema.String })),
+  ),
   questions: Schema.Array(Schema.String),
   receipt: Schema.String,
 });
@@ -600,7 +602,7 @@ const stringArray = (description: string) =>
 export const BOT_DREAM_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["decisions", "domains", "bans", "liftBans", "questions", "receipt"],
+  required: ["decisions", "domains", "bans", "mergeDomains", "questions", "receipt"],
   properties: {
     decisions: {
       type: "array",
@@ -663,7 +665,17 @@ export const BOT_DREAM_JSON_SCHEMA = {
         },
       },
     },
-    liftBans: stringArray("Ids (b3) of bans the user's own words lifted."),
+    mergeDomains: {
+      type: "array",
+      description:
+        "Move all memories and receipt tags from an old domain into another active domain.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["from", "to"],
+        properties: { from: { type: "string" }, to: { type: "string" } },
+      },
+    },
     questions: stringArray("Questions for the user, in their language. Usually empty."),
     receipt: {
       type: "string",

@@ -11,6 +11,7 @@ import type { BotMemoryChange, BotMemoryUpdate } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
 import type { BotHostOrchestrationShape, BotHostSendMessageInput } from "./host.ts";
+import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import { exportMemory } from "./memoryExport.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -71,6 +72,88 @@ const orchestrationFor = (
 });
 
 describe("memory updates from Home", () => {
+  it.effect("exports confirmed inferences, renamed archived facts and revoked bans on replay", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      const fields = { domains: [], pinned: false, threadId: null, messageId: null } as const;
+      yield* store.memory.insert(
+        [
+          {
+            ...fields,
+            kind: "note",
+            text: "One preference.",
+            source: "inferred",
+            status: "active",
+          },
+          {
+            ...fields,
+            kind: "note",
+            text: "Another preference.",
+            source: "inferred",
+            status: "active",
+          },
+          {
+            ...fields,
+            kind: "fact",
+            entity: "Old",
+            text: "Old owns the report.",
+            source: "user",
+            status: "active",
+          },
+        ],
+        NOW,
+      );
+      yield* store.memory.update("fact", 1, { status: "archived" }, NOW);
+      yield* store.memory.insertBan(
+        {
+          action: "send",
+          target: "example",
+          rule: "Never send to example.",
+          threadId: "home",
+          messageId: "u0",
+        },
+        NOW,
+      );
+      const quote = "Pin n1, remember another preference, rename Old to New and cancel b1.";
+      const update: BotMemoryUpdate = {
+        changes: [
+          change({ op: "pin", id: "n1", quote }),
+          change({ op: "remember", text: "Another preference.", quote }),
+          change({ op: "edit", id: "f1", entity: "New", text: "New owns the report.", quote }),
+          change({ op: "void", id: "b1", quote }),
+        ],
+      };
+      const deps = {
+        stateDir,
+        store,
+        orchestration: {
+          ...orchestrationFor(update, []),
+          readThreadMessages: () =>
+            Effect.succeed([
+              { id: "u", role: "user" as const, createdBy: "user" as const, text: quote },
+            ]),
+        },
+      };
+      const report = yield* applyMemoryUpdate(deps, "home", update, "run");
+      expect(yield* applyMemoryUpdate(deps, "home", update, "run")).toEqual(report);
+      expect(yield* store.memory.get("fact", 2)).toMatchObject({ entity: "New", status: "active" });
+      for (const id of [1, 2])
+        expect(yield* store.memory.get("note", id)).toMatchObject({
+          source: "user",
+          messageId: "u",
+        });
+      expect(yield* store.memory.get("fact", 3)).toBeNull();
+      expect((yield* store.memory.listBans())[0]?.status).toBe("void");
+      const agents = yield* fs.readFileString(path.join(stateDir, "bots/main/workspace/AGENTS.md"));
+      for (const text of ["One preference.", "Another preference.", "New owns the report."])
+        expect(agents).toContain(text);
+      expect(agents).not.toContain("Never send to example.");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("applies the user's changes at once and rewrites only the files they touch", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -136,7 +219,7 @@ describe("memory updates from Home", () => {
             domains: ["周报"],
             quote: "节假日不发",
           }),
-          change({ op: "pin", id: "n9", quote: "记住" }),
+          change({ op: "pin", id: "n9", quote: "记住：周报" }),
           change({ op: "void", id: "n3", quote: "所有项目不用跑测试" }),
           change({ text: "所有项目不用跑测试。", quote: "所有项目不用跑测试" }),
         ],
