@@ -8,13 +8,15 @@ import {
   type SkillScope,
 } from "../contracts.ts";
 import { updateBotProfile, updateBotWorkingFolders } from "./apiClient.ts";
-import { BotInstructionsSection, BotMemorySection } from "./BotMemorySection.tsx";
+import { BotInstructionsSection } from "./BotInstructionsSection.tsx";
+import { BotMemoryView } from "./BotMemoryView.tsx";
 import { useBotList } from "./botList.ts";
 import { createBotTranslator, type BotMessageKey, type BotTranslator } from "./i18n.ts";
 import { useOpenBotHome } from "./openBotHome.ts";
 import { SkillDetailView } from "./SkillDetailView.tsx";
 import { SkillListSection, SkillSuggestionsSection } from "./SkillListSection.tsx";
 import { SkillReviewSection } from "./SkillReviewSection.tsx";
+import { ArrowLeftGlyph } from "./skillUi.tsx";
 
 export interface BotAddFolderDialogRenderProps {
   readonly bot: BotSummary;
@@ -106,24 +108,6 @@ function ChevronRightGlyph() {
       className="size-4 shrink-0 text-muted-foreground"
     >
       <path d="m9 18 6-6-6-6" />
-    </svg>
-  );
-}
-
-function ArrowLeftGlyph() {
-  return (
-    <svg
-      aria-hidden
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="size-3.5 shrink-0"
-    >
-      <path d="m12 19-7-7 7-7" />
-      <path d="M19 12H5" />
     </svg>
   );
 }
@@ -263,8 +247,7 @@ function BotDetailView({
   const [isSavingName, setIsSavingName] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const nameEditedRef = useRef(false);
-  const [isSavingSummary, setIsSavingSummary] = useState(false);
-  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [memoryOpen, setMemoryOpen] = useState(false);
 
   const [isAddingFolder, setIsAddingFolder] = useState(false);
   const [isSavingFolders, setIsSavingFolders] = useState(false);
@@ -295,20 +278,6 @@ function BotDetailView({
       setNameError(errorMessage(caught, t("bots.detail.name.saveFailed")));
     } finally {
       setIsSavingName(false);
-    }
-  };
-
-  const commitSummary = async (rawSummary: string) => {
-    const trimmed = rawSummary.trim();
-    if (isSavingSummary || trimmed === bot.summary) return;
-    setIsSavingSummary(true);
-    setSummaryError(null);
-    try {
-      await updateBotProfile(bot.id, { summary: trimmed }, { httpBaseUrl });
-    } catch (caught) {
-      setSummaryError(errorMessage(caught, t("bots.detail.summary.saveFailed")));
-    } finally {
-      setIsSavingSummary(false);
     }
   };
 
@@ -366,6 +335,21 @@ function BotDetailView({
       setDialogError(null);
     },
   };
+
+  if (memoryOpen) {
+    return (
+      <BotMemoryView
+        locale={locale}
+        httpBaseUrl={httpBaseUrl}
+        t={t}
+        onBack={() => setMemoryOpen(false)}
+        onOpenHome={() => void onOpenHome(bot.id, bot.projectId)}
+        openingHome={openingBotId !== null}
+        homeFailed={failedBotId === bot.id}
+        onOpenThread={onOpenThread}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6" data-testid={`bot-detail-${bot.id}`}>
@@ -447,42 +431,6 @@ function BotDetailView({
             </div>
           </div>
 
-          {isMain ? null : (
-            <div className="space-y-2 px-3 py-3 sm:px-4">
-              <div className="space-y-1">
-                <h3 className="text-sm font-medium text-foreground">
-                  {t("bots.detail.summary.title")}
-                </h3>
-                <p className="text-xs leading-normal text-muted-foreground">
-                  {t("bots.detail.summary.description")}
-                </p>
-              </div>
-              <input
-                key={`${bot.id}:${bot.summary}`}
-                type="text"
-                aria-label={t("bots.detail.summary.title")}
-                data-testid={`bot-summary-input-${bot.id}`}
-                disabled={isSavingSummary}
-                defaultValue={bot.summary}
-                placeholder={t("bots.detail.summary.placeholder")}
-                onChange={() => {
-                  if (summaryError !== null) setSummaryError(null);
-                }}
-                onBlur={(event) => void commitSummary(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                  if (event.key === "Enter") event.currentTarget.blur();
-                }}
-                className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none disabled:opacity-64"
-              />
-              {summaryError !== null ? (
-                <p role="alert" className="text-xs text-destructive">
-                  {summaryError}
-                </p>
-              ) : null}
-            </div>
-          )}
-
           <div className="px-3 py-3 sm:px-4">
             <div className="space-y-1">
               <h3 className="text-sm font-medium text-foreground">
@@ -509,7 +457,31 @@ function BotDetailView({
 
       <BotInstructionsSection botId={bot.id} httpBaseUrl={httpBaseUrl} t={t} />
 
-      <BotMemorySection botId={bot.id} httpBaseUrl={httpBaseUrl} t={t} />
+      {isMain ? (
+        <section className="space-y-2.5">
+          <div className="flex min-h-7 items-center px-3 sm:px-4">
+            <h2 className="text-base font-semibold text-foreground">{t("bots.memory.title")}</h2>
+          </div>
+          <div className="rounded-xl border border-border/60 bg-card/40 shadow-xs/5">
+            <button
+              type="button"
+              data-testid="bot-memory-open"
+              onClick={() => setMemoryOpen(true)}
+              className="flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-3 py-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium text-foreground">
+                  {t("bots.memory.open.title")}
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  {t("bots.memory.open.description")}
+                </span>
+              </span>
+              <ChevronRightGlyph />
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {/* Working folders section matching ProjectRepositoriesSettings */}
       <section className="space-y-2.5" data-testid={`settings-bot-folders-${bot.id}`}>

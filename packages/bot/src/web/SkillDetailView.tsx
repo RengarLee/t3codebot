@@ -18,6 +18,7 @@ import type { BotTranslator } from "./i18n.ts";
 import { SkillHistoryPanel } from "./SkillHistoryPanel.tsx";
 import { isValidSkillName, NEW_SKILL_TEMPLATE } from "./skillsLogic.ts";
 import {
+  ArrowLeftGlyph,
   SKILL_BADGE_CLASS,
   SKILL_BUTTON_CLASS,
   SKILL_CARD_CLASS,
@@ -38,24 +39,6 @@ export interface SkillDetailViewProps {
   readonly t: BotTranslator;
   readonly onBack: () => void;
   readonly onOpenThread: (threadId: string) => void;
-}
-
-function ArrowLeftGlyph() {
-  return (
-    <svg
-      aria-hidden
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="size-3.5 shrink-0"
-    >
-      <path d="m12 19-7-7 7-7" />
-      <path d="M19 12H5" />
-    </svg>
-  );
 }
 
 export function SkillDetailView({
