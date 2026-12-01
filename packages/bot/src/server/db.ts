@@ -788,12 +788,15 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
         yield* tryOp("upsertSessionReceipt", () => {
           db.prepare(
             `INSERT INTO bot_session_receipts
-               (thread_id, bot_id, status, outcome, artifacts_json, received_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+               (thread_id, bot_id, status, outcome, artifacts_json, domains_json, skills_json,
+                received_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(thread_id) DO UPDATE SET
                status = excluded.status,
                outcome = excluded.outcome,
                artifacts_json = excluded.artifacts_json,
+               domains_json = excluded.domains_json,
+               skills_json = excluded.skills_json,
                received_at = excluded.received_at`,
           ).run(
             threadId,
@@ -801,6 +804,8 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
             receipt.status,
             receipt.outcome,
             JSON.stringify(receipt.artifacts),
+            JSON.stringify(receipt.domains ?? []),
+            JSON.stringify(receipt.skills ?? []),
             now,
           );
         });

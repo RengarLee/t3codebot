@@ -156,8 +156,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     // Background review of chats; its timers and loop live as long as this layer.
-    const skillReview =
-      homeDeps === null ? undefined : yield* makeSkillReview(homeDeps, { botFiles });
+    const skillReview = homeDeps === null ? undefined : yield* makeSkillReview(homeDeps);
 
     const skillDeps: SkillCommandDeps = {
       stateDir,

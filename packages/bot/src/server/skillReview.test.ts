@@ -13,7 +13,6 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { MAIN_BOT_ID, SKILL_REVIEW_JSON_SCHEMA, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
-import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotStoreShape } from "./db.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
 import type {
@@ -125,15 +124,7 @@ const setup = Effect.fn("test.setup")(function* (
     subscribeThreadEvents: () => Stream.empty,
   };
   const deps = { stateDir, store, orchestration };
-  const refreshed: string[] = [];
-  const botFiles = yield* makeBotFileService(
-    stateDir,
-    store,
-    Effect.sync(() => {
-      refreshed.push("changed");
-    }),
-  );
-  const review = yield* makeSkillReview(deps, { policy, botFiles }).pipe(
+  const review = yield* makeSkillReview(deps, { policy }).pipe(
     Scope.provide(options.reviewScope ?? (yield* Scope.Scope)),
   );
 
@@ -186,8 +177,6 @@ const setup = Effect.fn("test.setup")(function* (
   return {
     store,
     sqlitePath,
-    botFiles,
-    refreshed,
     stateDir,
     deps,
     review,
@@ -887,73 +876,51 @@ describe("background skill review excerpt", () => {
 });
 
 describe("automatic memory", () => {
-  it.effect("persists user preferences with source and refreshes shared memory", () =>
+  it.effect("stores what the user said as temporary rows tied to their message", () =>
     Effect.gen(function* () {
       const fixture = yield* setup();
       fixture.addChat("t1", [
-        { id: "preference", role: "user", createdBy: "user", text: "Always answer in Chinese." },
+        {
+          id: "q",
+          role: "user",
+          createdBy: "user",
+          text: "From now on, always answer in Chinese.",
+        },
+        { id: "a", role: "assistant", createdBy: "agent", text: "好的。" },
       ]);
       yield* fixture.completeRuns("t1", 10);
       yield* fixture.nextLaunch;
+      const item = {
+        type: "note",
+        entity: "",
+        text: "The user wants answers in Chinese.",
+        domains: [],
+        pinned: true,
+        quote: "always answer in  Chinese",
+      } as const;
       yield* fixture.answer("review-1", {
         skill: null,
-        memory: [{ op: "add", scope: "user", old: "", text: "Prefers Chinese responses." }],
+        memory: [
+          item,
+          { ...item, type: "fact", text: "A fact without its subject." },
+          { ...item, text: "password: hunter22", quote: "" },
+        ],
       });
       yield* fixture.review.idle;
-      expect((yield* fixture.botFiles.read("helper", "USER.md")).content).toContain(
-        "Prefers Chinese responses.",
-      );
-      expect(yield* fixture.store.latestMemoryRevision("shared")).toMatchObject({
-        threadId: "t1",
-        trigger: "review",
-      });
-      expect(fixture.refreshed).toEqual(["changed"]);
-    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
-  );
-  it.effect("drops memory from reviews restored without a server snapshot", () =>
-    Effect.gen(function* () {
-      const fixture = yield* setup();
-      const before = yield* fixture.botFiles.read("helper", "USER.md");
-      yield* fixture.store.insertSkillReview({
-        reviewThreadId: "restored-review",
-        botId: "helper",
-        reviewedThreadId: "t1",
-        uptoMessageId: "m2",
-      });
-      yield* fixture.review.handleThreadEvent({
-        type: "run_output",
-        threadId: "restored-review",
-        runId: "restored-run",
-        output: {
-          skill: null,
-          memory: [{ op: "add", scope: "user", old: "", text: "Unverified preference." }],
-        },
-      });
-      expect(yield* fixture.botFiles.read("helper", "USER.md")).toEqual(before);
-      expect(yield* fixture.store.getSkillReview("restored-review")).toBeNull();
-      expect(fixture.refreshed).toEqual([]);
-    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
-  );
-  it.effect("preserves manual saves made after the review snapshot", () =>
-    Effect.gen(function* () {
-      const fixture = yield* setup();
-      yield* fixture.completeRuns("t1", 10);
-      yield* fixture.nextLaunch;
-      const original = yield* fixture.botFiles.read("helper", "MEMORY.md");
-      yield* fixture.botFiles.command("save", {
-        botId: "helper",
-        path: "MEMORY.md",
-        expectedVersion: original.version,
-        content: "- Manual fact.\n",
-      });
-      yield* fixture.answer("review-1", {
-        skill: null,
-        memory: [{ op: "add", scope: "bot", old: "", text: "Old preference." }],
-      });
-      yield* fixture.review.idle;
-      expect((yield* fixture.botFiles.read("helper", "MEMORY.md")).content).toBe(
-        "- Manual fact.\n",
-      );
+      const rows = yield* fixture.store.memory.list("note", ["temp"], "2026-12-01T00:00:00.000Z");
+      expect(rows).toEqual([
+        expect.objectContaining({
+          text: "The user wants answers in Chinese.",
+          source: "user",
+          status: "temp",
+          pinned: true,
+          threadId: "t1",
+          messageId: "q",
+        }),
+      ]);
+      expect(
+        yield* fixture.store.memory.list("fact", ["temp"], "2026-12-01T00:00:00.000Z"),
+      ).toEqual([]);
       expect(yield* fixture.store.getSkillReview("review-1")).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );

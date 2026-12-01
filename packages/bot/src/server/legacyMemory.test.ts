@@ -7,7 +7,6 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { openBotStore } from "./db.ts";
 import { migrateLegacyMemory } from "./legacyMemory.ts";
-import { applyMemoryOperations } from "./memoryOperations.ts";
 import { readStandingNotes } from "./standingNotes.ts";
 const layer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 describe("legacy memory", () => {
@@ -37,11 +36,6 @@ describe("legacy memory", () => {
         expect(merged).toContain("user content");
         expect(merged).toContain("old lesson");
         expect(merged).toContain("daily fact");
-        expect(
-          applyMemoryOperations(merged, [
-            { op: "remove", scope: "bot", old: "old lesson", text: "" },
-          ]),
-        ).not.toContain("old lesson");
         expect(Buffer.byteLength(merged)).toBeLessThanOrEqual(4096);
         expect(
           yield* fs.readFileString(path.join(folder, "memory", "legacy", "memory", "long-term.md")),

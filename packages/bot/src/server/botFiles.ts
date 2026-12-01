@@ -6,7 +6,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { applyMemoryOperations } from "./memoryOperations.ts";
 
 import {
   BOT_MEMORY_MAX_BYTES,
@@ -15,7 +14,6 @@ import {
   BotFileRestoreRequestSchema,
   BotFileReadRequestSchema,
   BotFileSaveRequestSchema,
-  type BotMemoryOp,
   type BotMemoryRevisionTrigger,
   type BotFile,
   type BotFilePath,
@@ -218,37 +216,9 @@ export const makeBotFileService = Effect.fn("bot.files.make")(function* <E = nev
         return yield* new BotFileValidationError({ detail: `Unknown file command: ${command}` });
     }
   });
-  const applyOperations = (
-    botId: string,
-    scope: "bot" | "user",
-    expectedVersion: string | null,
-    operations: ReadonlyArray<BotMemoryOp>,
-    reason: string,
-    threadId: string | null,
-  ) =>
-    lock.withPermits(1)(
-      Effect.gen(function* () {
-        const path = scope === "user" ? "USER.md" : "MEMORY.md";
-        if (operations.some((operation) => operation.scope !== scope))
-          return yield* new BotFileValidationError({
-            detail: "Memory operation scope does not match the target.",
-          });
-        const current = yield* readFile(stateDir, botId, path);
-        if (current.version !== expectedVersion) return yield* new BotFileConflictError({ path });
-        const content = yield* Effect.try({
-          try: () => applyMemoryOperations(current.content, operations),
-          catch: (cause) =>
-            new BotFileValidationError({
-              detail: cause instanceof Error ? cause.message : "Invalid memory operations.",
-            }),
-        });
-        return yield* write({ botId, path, expectedVersion, content }, "review", reason, threadId);
-      }),
-    );
   return {
     read,
     command: (name: string, body: unknown) => lock.withPermits(1)(command(name, body)),
-    applyOperations,
   };
 });
 

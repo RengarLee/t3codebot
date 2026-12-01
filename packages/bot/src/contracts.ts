@@ -131,11 +131,34 @@ export const BotUpdateProfileResponseSchema = Schema.Struct({
 });
 export type BotUpdateProfileResponse = typeof BotUpdateProfileResponseSchema.Type;
 
-/** What every Bot session must hand back. T3 enforces it as the launch's `outputSchema`. */
+/**
+ * One thing a session or a chat review hands back to remember. Flat so its JSON Schema stays
+ * strict-mode friendly; the server turns it into a temporary fact or note, or drops it.
+ */
+export const BotHandbackMemorySchema = Schema.Struct({
+  type: Schema.Literals(["fact", "note"]),
+  entity: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  source: Schema.Literals(["user", "inferred", "external"]),
+  pinned: Schema.Boolean,
+  quote: Schema.String,
+});
+export type BotHandbackMemory = typeof BotHandbackMemorySchema.Type;
+
+/**
+ * What every Bot session must hand back. T3 enforces it as the launch's `outputSchema`. The memory
+ * fields are optional so the server's own fallback receipts still decode.
+ */
 export const BotSessionReceiptSchema = Schema.Struct({
   status: Schema.Literals(["done", "blocked", "needs_decision", "waiting_user"]),
   outcome: Schema.String,
   artifacts: Schema.Array(Schema.String),
+  memories: Schema.optional(Schema.Array(BotHandbackMemorySchema)),
+  used: Schema.optional(Schema.Array(Schema.String)),
+  domains: Schema.optional(Schema.Array(Schema.String)),
+  skills: Schema.optional(Schema.Array(Schema.String)),
+  readOutsideContent: Schema.optional(Schema.Boolean),
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
@@ -148,11 +171,64 @@ export const BotSessionReceiptViewSchema = Schema.Struct({
 export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
 export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
 
+const HANDBACK_MEMORY_PROPERTIES = {
+  type: {
+    type: "string",
+    enum: ["fact", "note"],
+    description:
+      "fact: what is true about someone or something (a state, a place, a name). note: a rule, preference, decision, or lesson.",
+  },
+  entity: {
+    type: "string",
+    description: "For a fact: who or what it is about, as the user names it. Empty for a note.",
+  },
+  text: {
+    type: "string",
+    description:
+      'One line of at most 300 characters that reads on its own, subject included: "stock tests run with pnpm", not "tests run with pnpm".',
+  },
+  domains: {
+    type: "array",
+    items: { type: "string" },
+    description: "Domain names it belongs to. Empty when it holds everywhere.",
+  },
+  source: {
+    type: "string",
+    enum: ["user", "inferred", "external"],
+    description:
+      "user: the user said it. inferred: you concluded it. external: it came from outside content; only a fact may be external.",
+  },
+  pinned: {
+    type: "boolean",
+    description: 'True only when the user said it holds from now on ("以后都这样").',
+  },
+  quote: {
+    type: "string",
+    description: "A short exact snippet of the message it came from. Empty when none.",
+  },
+} as const;
+
+const HANDBACK_MEMORY_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["type", "entity", "text", "domains", "source", "pinned", "quote"],
+  properties: HANDBACK_MEMORY_PROPERTIES,
+} as const;
+
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["status", "outcome", "artifacts"],
+  required: [
+    "status",
+    "outcome",
+    "artifacts",
+    "memories",
+    "used",
+    "domains",
+    "skills",
+    "readOutsideContent",
+  ],
   properties: {
     status: { type: "string", enum: ["done", "blocked", "needs_decision", "waiting_user"] },
     outcome: {
@@ -164,6 +240,32 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
       type: "array",
       items: { type: "string" },
       description: "Absolute file paths or URLs for what the session produced. Empty when none.",
+    },
+    memories: {
+      type: "array",
+      items: HANDBACK_MEMORY_JSON_SCHEMA,
+      description:
+        "What is worth remembering beyond this task. Empty when nothing is, and always empty when readOutsideContent is true.",
+    },
+    used: {
+      type: "array",
+      items: { type: "string" },
+      description: "Short ids (f12, n7) of memories you actually relied on. Empty when none.",
+    },
+    domains: {
+      type: "array",
+      items: { type: "string" },
+      description: "Domains you worked in, including any you picked up midway. Empty when none.",
+    },
+    skills: {
+      type: "array",
+      items: { type: "string" },
+      description: "Names of the skills you followed. Empty when none.",
+    },
+    readOutsideContent: {
+      type: "boolean",
+      description:
+        "True when you read outside content: web pages, emails, or files the user did not write.",
     },
   },
 } as const;
@@ -381,24 +483,13 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 
-export const BOT_MEMORY_OP_TEXT_MAX_LENGTH = 400;
-
-/**
- * One change a review makes to memory. Scope `user` is `USER.md`, `bot` the reviewed bot's
- * `MEMORY.md`. `old` is the exact text of the line to replace or remove ("" for add); `text` is the
- * new line ("" for remove). Flat, so its JSON Schema stays strict-mode friendly.
- */
-export const BotMemoryOpSchema = Schema.Struct({
-  op: Schema.Literals(["add", "replace", "remove"]),
-  scope: Schema.Literals(["bot", "user"]),
-  old: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_OP_TEXT_MAX_LENGTH)),
-  text: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_OP_TEXT_MAX_LENGTH)),
-});
-export type BotMemoryOp = typeof BotMemoryOpSchema.Type;
+const { source: _source, ...reviewMemoryFields } = BotHandbackMemorySchema.fields;
+/** A memory a chat review hands back; it reads only the user's own words, so the source is the user. */
+export const BotReviewMemorySchema = Schema.Struct(reviewMemoryFields);
 
 /**
  * What a background review hands back: at most one skill suggestion (or null) and at most three
- * memory changes. Only the reviewed bot's own skills take part. The `_shared` skills are never
+ * things to remember. Only the reviewed bot's own skills take part. The `_shared` skills are never
  * reviewed, listed or suggested, so there is no scope.
  */
 export const SkillReviewResultSchema = Schema.Struct({
@@ -410,7 +501,7 @@ export const SkillReviewResultSchema = Schema.Struct({
       message: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(600)),
     }),
   ),
-  memory: Schema.Array(BotMemoryOpSchema).check(Schema.isMaxLength(3)),
+  memory: Schema.Array(BotReviewMemorySchema).check(Schema.isMaxLength(3)),
 });
 export type SkillReviewResult = typeof SkillReviewResultSchema.Type;
 
@@ -441,29 +532,18 @@ export const SKILL_REVIEW_JSON_SCHEMA = {
     memory: {
       type: "array",
       maxItems: 3,
-      description: "At most three changes to memory. Empty when nothing is worth remembering.",
+      description: "At most three things to remember. Empty when nothing is worth remembering.",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["op", "scope", "old", "text"],
+        required: ["type", "entity", "text", "domains", "pinned", "quote"],
         properties: {
-          op: { type: "string", enum: ["add", "replace", "remove"] },
-          scope: {
-            type: "string",
-            enum: ["bot", "user"],
-            description: "user: about the user as a person. bot: about this bot's work.",
-          },
-          old: {
-            type: "string",
-            maxLength: BOT_MEMORY_OP_TEXT_MAX_LENGTH,
-            description:
-              'For replace and remove: the exact text of the memory line, without "- ". Empty for add.',
-          },
-          text: {
-            type: "string",
-            maxLength: BOT_MEMORY_OP_TEXT_MAX_LENGTH,
-            description: "For add and replace: the new line, one short fact. Empty for remove.",
-          },
+          type: HANDBACK_MEMORY_PROPERTIES.type,
+          entity: HANDBACK_MEMORY_PROPERTIES.entity,
+          text: HANDBACK_MEMORY_PROPERTIES.text,
+          domains: HANDBACK_MEMORY_PROPERTIES.domains,
+          pinned: HANDBACK_MEMORY_PROPERTIES.pinned,
+          quote: HANDBACK_MEMORY_PROPERTIES.quote,
         },
       },
     },

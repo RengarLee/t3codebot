@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -11,6 +12,7 @@ import {
   SKILL_REVIEW_TITLE_PREFIX,
   type BotSessionReceipt,
 } from "../contracts.ts";
+import { ingestHandback } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -243,6 +245,16 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
+      yield* ingestHandback(
+        deps,
+        event.threadId,
+        receipt.value,
+        DateTime.formatIso(yield* DateTime.now),
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("bot session memories skipped", { threadId: event.threadId, cause }),
+        ),
+      );
       if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
       yield* writeOpenSessionLedger(deps);
       yield* deliverReceipt(deps, delivery, {

@@ -8,8 +8,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { BotFileResponseSchema } from "../contracts.ts";
-import { makeBotFileService, runBotFileCommand } from "./botFiles.ts";
-import { openBotStore } from "./db.ts";
+import { runBotFileCommand } from "./botFiles.ts";
 import { createBotInStateDir } from "./registry.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -116,62 +115,3 @@ describe("bot file commands", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
-
-it.effect("serializes manual saves, review, shared memory and restore with real history", () =>
-  Effect.gen(function* () {
-    const { stateDir, bot } = yield* setup;
-    const path = yield* Path.Path;
-    const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-    const service = yield* makeBotFileService(stateDir, store);
-    const initial = yield* service.read(bot.id, "MEMORY.md");
-    const request = {
-      botId: bot.id,
-      path: "MEMORY.md",
-      expectedVersion: initial.version,
-      content: "- manual\n",
-    };
-    const results = yield* Effect.all(
-      [
-        service.command("save", request).pipe(Effect.result),
-        service.command("save", { ...request, content: "- second\n" }).pipe(Effect.result),
-      ],
-      { concurrency: "unbounded" },
-    );
-    expect(results.filter((result) => result._tag === "Success")).toHaveLength(1);
-    const saved = yield* service.read(bot.id, "MEMORY.md");
-    const conflict = yield* service
-      .applyOperations(
-        bot.id,
-        "bot",
-        initial.version,
-        [{ scope: "bot", op: "add", old: "", text: "late" }],
-        "review",
-        "thread",
-      )
-      .pipe(Effect.flip);
-    expect(conflict._tag).toBe("BotFileConflictError");
-    expect((yield* service.read(bot.id, "MEMORY.md")).content).toBe(saved.content);
-    const history = yield* store.listMemoryRevisions(`bot:${bot.id}`, 50);
-    expect(history).toHaveLength(2);
-    yield* service.command("restore", {
-      botId: bot.id,
-      path: "MEMORY.md",
-      revision: 1,
-      expectedVersion: saved.version,
-    });
-    expect((yield* service.read(bot.id, "MEMORY.md")).content).toBe(initial.content);
-    expect((yield* store.latestMemoryRevision(`bot:${bot.id}`))?.reason).toBe("restore");
-    const other = yield* createBotInStateDir(stateDir, { name: "Other", summary: "Other" });
-    const shared = yield* service.read(bot.id, "USER.md");
-    yield* service.applyOperations(
-      bot.id,
-      "user",
-      shared.version,
-      [{ scope: "user", op: "add", old: "", text: "shared preference" }],
-      "remember",
-      "thread",
-    );
-    expect((yield* service.read(other.id, "USER.md")).content).toContain("shared preference");
-    expect((yield* store.latestMemoryRevision("shared"))?.trigger).toBe("review");
-  }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
-);

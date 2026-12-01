@@ -1,0 +1,185 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodePath from "@effect/platform-node/NodePath";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+
+import type { BotHandbackMemory } from "../contracts.ts";
+import { openBotStore } from "./db.ts";
+import { applyThreadLifecycleEvent } from "./eventSync.ts";
+import { findQuotedMessage, readOriginalTurn, toTempItem } from "./handback.ts";
+import type { BotHostOrchestrationShape, BotHostThreadMessage } from "./host.ts";
+
+const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
+const NOW = "2026-12-01T00:00:00.000Z";
+
+const item = (extra: Partial<BotHandbackMemory> = {}): BotHandbackMemory => ({
+  type: "note",
+  entity: "",
+  text: "Stock reports go out on Friday.",
+  domains: ["stock"],
+  source: "user",
+  pinned: false,
+  quote: "",
+  ...extra,
+});
+
+const MESSAGES: ReadonlyArray<BotHostThreadMessage> = [
+  { id: "d1", role: "user", createdBy: "agent", text: "[Bot session] Send the stock report." },
+  { id: "a1", role: "assistant", createdBy: "agent", text: "Sent.  老王 said the B 库 moved." },
+  { id: "u2", role: "user", createdBy: "user", text: "以后周报都周五发。" },
+  { id: "a2", role: "assistant", createdBy: "agent", text: "好的。" },
+];
+
+const fakeOrchestration = (receipt: unknown): BotHostOrchestrationShape => ({
+  isThreadBusy: () => Effect.succeed(false),
+  readOpenSessions: () => Effect.succeed([]),
+  readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
+  ensureProject: () => Effect.die("unused"),
+  syncProjectFolders: () => Effect.void,
+  updateProjectTitle: () => Effect.void,
+  getThread: (threadId) => Effect.succeed({ threadId, projectId: "p1", title: "Stock report" }),
+  launchThread: () => Effect.die("unused"),
+  sendMessage: (input) => Effect.succeed({ threadId: input.threadId, messageId: "m", sequence: 1 }),
+  settleThread: () => Effect.void,
+  readRunResult: (threadId, runId) =>
+    Effect.succeed({
+      threadId,
+      runId,
+      isLatestRun: true,
+      status: "completed",
+      createdBy: "agent",
+      hasOutputSchema: true,
+      assistantText: "",
+      output: receipt,
+    }),
+  readThreadMessages: (threadId) => Effect.succeed(threadId === "gone" ? null : MESSAGES),
+  subscribeThreadEvents: () => Stream.empty,
+});
+
+describe("handback memories", () => {
+  it("keeps only self-contained, safe items in the shape their type allows", () => {
+    expect(toTempItem(item({ pinned: true }), "t", "m")).toEqual({
+      kind: "note",
+      text: "Stock reports go out on Friday.",
+      domains: ["stock"],
+      source: "user",
+      status: "temp",
+      pinned: true,
+      threadId: "t",
+      messageId: "m",
+    });
+    expect(toTempItem(item({ source: "inferred", pinned: true }), null, null)?.pinned).toBe(false);
+    expect(toTempItem(item({ source: "external" }), null, null)).toBeNull();
+    expect(
+      toTempItem(item({ type: "fact", source: "external", entity: " 老王 " }), null, null),
+    ).toMatchObject({ kind: "fact", entity: "老王", source: "external" });
+    expect(toTempItem(item({ type: "fact", entity: "  " }), null, null)).toBeNull();
+    expect(toTempItem(item({ text: "two\nlines" }), null, null)).toBeNull();
+    expect(toTempItem(item({ text: "长".repeat(301) }), null, null)).toBeNull();
+    expect(toTempItem(item({ text: "长".repeat(300) }), null, null)).not.toBeNull();
+    expect(toTempItem(item({ text: "The API key: sk-abcdefghijklmnop" }), null, null)).toBeNull();
+    expect(toTempItem(item({ domains: [" stock ", "stock", ""] }), null, null)?.domains).toEqual([
+      "stock",
+    ]);
+  });
+
+  it("finds the newest message holding the quote, whitespace aside", () => {
+    expect(findQuotedMessage(MESSAGES, "老王 said the B 库")).toBe("a1");
+    expect(findQuotedMessage(MESSAGES, "周五发")).toBe("u2");
+    expect(findQuotedMessage(MESSAGES, "")).toBeNull();
+    expect(findQuotedMessage(MESSAGES, "never said")).toBeNull();
+  });
+
+  it.effect("reads the original turn next to a remembered message", () =>
+    Effect.gen(function* () {
+      const orchestration = fakeOrchestration(null);
+      expect(yield* readOriginalTurn(orchestration, "t", "u2")).toMatchObject({
+        message: { id: "u2" },
+        neighbor: { id: "a2" },
+      });
+      expect(yield* readOriginalTurn(orchestration, "t", "a1")).toMatchObject({
+        message: { id: "a1" },
+        neighbor: { id: "d1" },
+      });
+      expect(yield* readOriginalTurn(orchestration, "t", "nope")).toBeNull();
+      expect(yield* readOriginalTurn(orchestration, "gone", "u2")).toBeNull();
+    }),
+  );
+
+  it.effect("stores a session's handback with the receipt and skips it after outside content", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
+      const [known] = yield* store.memory.insert(
+        [{ ...toTempItem(item({ text: "Known rule." }), null, null)!, status: "active" }],
+        NOW,
+      );
+      const receipt = {
+        status: "done",
+        outcome: "Sent the stock report.",
+        artifacts: [],
+        memories: [
+          item({
+            text: "Weekly reports go out on Friday.",
+            quote: "以后周报都周五发",
+            pinned: true,
+          }),
+          item({ type: "fact", entity: "B 库", text: "The B 库 moved.", source: "inferred" }),
+          item({ text: "Known rule." }),
+        ],
+        used: [`n${known?.id}`, "r1", "zz"],
+        domains: ["stock"],
+        skills: ["weekly-report"],
+        readOutsideContent: false,
+      };
+      const deps = { stateDir, store, orchestration: fakeOrchestration(receipt) };
+      yield* applyThreadLifecycleEvent(deps, {
+        type: "run_output",
+        threadId: "session",
+        runId: "run-1",
+        output: receipt,
+      });
+
+      expect(yield* store.memory.list("note", ["temp"], NOW)).toEqual([
+        expect.objectContaining({
+          text: "Weekly reports go out on Friday.",
+          pinned: true,
+          threadId: "session",
+          messageId: "u2",
+        }),
+      ]);
+      expect(yield* store.memory.list("fact", ["temp"], NOW)).toEqual([
+        expect.objectContaining({ entity: "B 库", source: "inferred", messageId: null }),
+      ]);
+      expect((yield* store.memory.get("note", known?.id ?? 0))?.uses).toBe(1);
+      expect(yield* store.memory.listReceiptTags()).toEqual([
+        expect.objectContaining({
+          threadId: "session",
+          domains: ["stock"],
+          skills: ["weekly-report"],
+        }),
+      ]);
+
+      const outside = {
+        ...receipt,
+        memories: [item({ text: "Something a web page said." })],
+        readOutsideContent: true,
+      };
+      yield* applyThreadLifecycleEvent(
+        { ...deps, orchestration: fakeOrchestration(outside) },
+        { type: "run_output", threadId: "session-2", runId: "run-2", output: outside },
+      );
+      expect((yield* store.memory.list("note", ["temp"], NOW)).map((row) => row.text)).toEqual([
+        "Weekly reports go out on Friday.",
+      ]);
+      expect((yield* store.memory.get("note", known?.id ?? 0))?.uses).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+});
