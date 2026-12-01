@@ -1,5 +1,10 @@
-import { configureBotHttpAuthorization } from "@t3tools/bot/web/apiClient";
-import { useBotList, useBotReceipts, useBotProjectIds } from "@t3tools/bot/web/botList";
+import { configureBotHttpFetch } from "@t3tools/bot/web/apiClient";
+import {
+  isThreadOutsideBotProjects,
+  useBotList,
+  useBotReceipts,
+  useBotProjectIds,
+} from "@t3tools/bot/web/botList";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { useBotClientPreferences } from "@t3tools/bot/web/preferences";
 import { SidebarMainBotEntry } from "@t3tools/bot/web/SidebarMainBotEntry";
@@ -9,7 +14,7 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useSyncExternalStore } from "react";
 
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
-import { readBotHttpAuthorization } from "../bots/botHttpAuthorization";
+import { fetchBotHttp } from "../bots/botHttpAuthorization";
 import {
   useProject,
   useServerConfigs,
@@ -32,6 +37,7 @@ import {
 import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { useSnoozeWakeClock } from "../Sidebar.logic";
 import { BotSessionStatusPills, countBotActiveSessionStatuses } from "../bots/BotThreadDetails";
+import { isBotTicketThread } from "../bots/botTicketStatus";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -40,7 +46,7 @@ import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 
 // Both bot entry points load with the app, so the first bot request already carries a credential.
-configureBotHttpAuthorization(readBotHttpAuthorization);
+configureBotHttpFetch(fetchBotHttp);
 
 export function SidebarBotsBar() {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
@@ -71,7 +77,7 @@ export function SidebarBotsBar() {
           activeProjectId={
             routeThread !== null &&
             routeThread.environmentId === environmentId &&
-            botProjectIds.has(routeThread.projectId)
+            botProjectIds?.has(routeThread.projectId)
               ? (mainBot?.projectId ?? routeThread.projectId)
               : null
           }
@@ -125,7 +131,7 @@ function BotSidebarStatusPills({
   );
   const activeSessions = useThreadShellsForProjectRefs(projectRefs).filter(
     (thread) =>
-      thread.archivedAt === null &&
+      isBotTicketThread(thread) &&
       thread.id !== bot.homeThreadId &&
       thread.settledOverride !== "settled",
   );
@@ -232,13 +238,14 @@ function BotHoverCard({
 
 /** Bot sessions are opened from the Bots section, so the thread list leaves them out. */
 export function useThreadsWithoutBotSessions<
-  T extends { readonly environmentId: string; readonly projectId: string },
+  T extends { readonly environmentId: string; readonly projectId: string; readonly title: string },
 >(threads: readonly T[]): readonly T[] {
   const environmentId = usePrimaryEnvironmentId();
   const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const botProjectIds = useBotProjectIds(httpBaseUrl);
-  if (botProjectIds.size === 0) return threads;
+  if (botProjectIds?.size === 0) return threads;
   return threads.filter(
-    (thread) => thread.environmentId !== environmentId || !botProjectIds.has(thread.projectId),
+    (thread) =>
+      thread.environmentId !== environmentId || isThreadOutsideBotProjects(botProjectIds, thread),
   );
 }

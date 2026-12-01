@@ -23,7 +23,7 @@ import { InlineButton } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { isBotSessionThread } from "./useBotSessionChip";
-import { resolveBotTicketStatus } from "./botTicketStatus";
+import { resolveBotTicket } from "./botTicketStatus";
 
 export function BotSessionFooterSettle({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const shell = useThreadShell(threadRef);
@@ -129,7 +129,7 @@ export function BotSessionChipActions({
     shell !== null,
   );
   if (shell === null) return children;
-  const status = resolveBotTicketStatus(shell, receipts.get(threadRef.threadId));
+  const { status } = resolveBotTicket(shell, receipts.get(threadRef.threadId));
   if (status !== "done" && status !== "settled") return children;
   const settled = status === "settled";
   return (

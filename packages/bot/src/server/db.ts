@@ -19,7 +19,7 @@ import {
   type SkillReviewSettings,
   type SkillTrigger,
 } from "../contracts.ts";
-import { BotServerHost } from "./host.ts";
+import { BotServerHost, type BotDeliveryMemoryContext } from "./host.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
@@ -112,6 +112,13 @@ export type NewMemoryRevision = Omit<MemoryRevisionRecord, "createdAt">;
 export interface BotSessionReceiptRecord extends BotSessionReceipt {
   readonly threadId: string;
   readonly receivedAt: string;
+  readonly runId?: string;
+}
+
+export interface MemoryLineChange {
+  readonly sourceMessageId: string;
+  readonly line: string;
+  readonly added: boolean;
 }
 
 export type BotBanAction = "open_url" | "delete" | "send" | "pay";
@@ -167,11 +174,36 @@ export interface BotStoreShape {
     botId: string,
     threadId: string,
     receipt: BotSessionReceipt,
+    runId?: string,
   ) => Effect.Effect<void, BotStoreError>;
   readonly listSessionReceipts: (
     botId: string,
     threadIds?: readonly string[],
   ) => Effect.Effect<ReadonlyArray<BotSessionReceiptRecord>, BotStoreError>;
+  readonly lastDeliveryOrdinal: (threadId: string) => Effect.Effect<number, BotStoreError>;
+  readonly recordDeliveryMemory: (
+    threadId: string,
+    deliveryId: string,
+    recalled: readonly string[],
+    context: BotDeliveryMemoryContext | null,
+  ) => Effect.Effect<void, BotStoreError>;
+  readonly readDeliveryTallies: (ids: readonly string[]) => Effect.Effect<
+    ReadonlyArray<{
+      readonly deliveryId: string;
+      readonly recalled: ReadonlyArray<string>;
+      readonly saved: ReadonlyArray<string>;
+    }>,
+    BotStoreError
+  >;
+  readonly getSetting: (key: string) => Effect.Effect<string | null, BotStoreError>;
+  /** `null` deletes the key. */
+  readonly setSetting: (key: string, value: string | null) => Effect.Effect<void, BotStoreError>;
+  readonly listSettings: (
+    prefix: string,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly key: string; readonly value: string }>,
+    BotStoreError
+  >;
   readonly queueHomeNotice: (
     notice: Omit<BotHomeNotice, "batchId">,
   ) => Effect.Effect<void, BotStoreError>;
@@ -261,6 +293,7 @@ export interface BotStoreShape {
   /** Fails when `(scopeKey, revision)` already exists, so two writers cannot both claim a number. */
   readonly insertMemoryRevision: (
     input: NewMemoryRevision,
+    changes?: readonly MemoryLineChange[],
   ) => Effect.Effect<MemoryRevisionRecord, BotStoreError>;
   readonly latestMemoryRevision: (
     scopeKey: string,
@@ -496,6 +529,48 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
   },
   {
     version: 10,
+    name: "session_receipt_recalled",
+    sql: `
+      ALTER TABLE bot_session_receipts ADD COLUMN recalled_json TEXT NOT NULL DEFAULT '[]';
+      CREATE INDEX idx_bot_memory_revisions_thread ON bot_memory_revisions (thread_id)
+        WHERE thread_id IS NOT NULL;
+    `,
+  },
+  {
+    version: 11,
+    name: "delivery_memory_sources",
+    sql: `
+      ALTER TABLE bot_session_receipts ADD COLUMN run_id TEXT;
+      CREATE TABLE bot_delivery_memory (
+        delivery_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER,
+        recalled_json TEXT NOT NULL, sources_json TEXT NOT NULL
+      );
+      CREATE INDEX idx_bot_delivery_thread_ordinal ON bot_delivery_memory(thread_id, ordinal);
+      CREATE TABLE bot_memory_line_changes (
+        scope_key TEXT NOT NULL, revision INTEGER NOT NULL, line TEXT NOT NULL,
+        source_message_id TEXT NOT NULL, added INTEGER NOT NULL,
+        PRIMARY KEY (scope_key, revision, line),
+        FOREIGN KEY (scope_key, revision) REFERENCES bot_memory_revisions(scope_key, revision)
+      );
+      CREATE INDEX idx_bot_memory_line_source ON bot_memory_line_changes(source_message_id);
+    `,
+  },
+  {
+    version: 12,
+    name: "reset_escalated_retry_budgets",
+    sql: `
+      UPDATE bot_settings AS state SET value = json_set(value, '$.attempts', 0)
+      WHERE key GLOB 'session_recovery:*' AND json_valid(value)
+        AND json_extract(value, '$.attempts') > 0 AND json_extract(value, '$.silenceStop') IS NULL
+        AND EXISTS (
+          SELECT 1 FROM bot_home_notices n
+          WHERE n.id = 'bot:receipt:' || json_extract(state.value, '$.handledRunId')
+            AND state.key = 'session_recovery:' || n.thread_id AND n.outcome = 'failed'
+        );
+    `,
+  },
+  {
+    version: 13,
     name: "bans",
     sql: `
       CREATE TABLE IF NOT EXISTS bot_bans (
@@ -656,7 +731,7 @@ interface RawHomeRow {
   readonly updated_at: string;
 }
 
-const decodeArtifacts = Schema.decodeUnknownSync(
+const decodeStringArray = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Array(Schema.String)),
 );
 
@@ -822,18 +897,19 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
     }),
 
     upsertSessionReceipt: Effect.fn("bot.db.upsertSessionReceipt")(
-      function* (botId, threadId, receipt) {
+      function* (botId, threadId, receipt, runId) {
         const now = yield* currentIsoNow;
         yield* tryOp("upsertSessionReceipt", () => {
           db.prepare(
             `INSERT INTO bot_session_receipts
-               (thread_id, bot_id, status, outcome, artifacts_json, received_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+               (thread_id, bot_id, status, outcome, artifacts_json, received_at, run_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(thread_id) DO UPDATE SET
                status = excluded.status,
                outcome = excluded.outcome,
                artifacts_json = excluded.artifacts_json,
-               received_at = excluded.received_at`,
+               received_at = excluded.received_at,
+               run_id = excluded.run_id`,
           ).run(
             threadId,
             botId,
@@ -841,6 +917,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
             receipt.outcome,
             JSON.stringify(receipt.artifacts),
             now,
+            runId ?? null,
           );
         });
       },
@@ -850,7 +927,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       tryOp("listSessionReceipts", () => {
         const rows = db
           .prepare(
-            `SELECT thread_id, status, outcome, artifacts_json, received_at
+            `SELECT thread_id, status, outcome, artifacts_json, received_at, run_id
                FROM bot_session_receipts
               WHERE bot_id = ?
                 ${threadIds === undefined ? "" : "AND thread_id IN (SELECT value FROM json_each(?))"}
@@ -865,14 +942,106 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           outcome: string;
           artifacts_json: string;
           received_at: string;
+          run_id: string | null;
         }>;
         return rows.map((row) => ({
           threadId: row.thread_id,
           status: row.status,
           outcome: row.outcome,
-          artifacts: decodeArtifacts(row.artifacts_json),
+          artifacts: decodeStringArray(row.artifacts_json),
           receivedAt: row.received_at,
+          ...(row.run_id === null ? {} : { runId: row.run_id }),
         }));
+      }),
+
+    lastDeliveryOrdinal: (threadId) =>
+      tryOp("lastDeliveryOrdinal", () => {
+        const row = db
+          .prepare(
+            "SELECT COALESCE(MAX(ordinal), 0) AS ordinal FROM bot_delivery_memory WHERE thread_id = ?",
+          )
+          .get(threadId);
+        return Number(row?.ordinal ?? 0);
+      }),
+    recordDeliveryMemory: (threadId, deliveryId, recalled, context) =>
+      tryOp("recordDeliveryMemory", () => {
+        db.prepare(`INSERT INTO bot_delivery_memory (delivery_id, thread_id, ordinal, recalled_json, sources_json)
+          VALUES (?, ?, ?, ?, ?) ON CONFLICT(delivery_id) DO UPDATE
+          SET ordinal = excluded.ordinal, sources_json = excluded.sources_json
+          WHERE bot_delivery_memory.ordinal IS NULL AND excluded.ordinal IS NOT NULL`).run(
+          deliveryId,
+          threadId,
+          context?.ordinal ?? null,
+          JSON.stringify(recalled),
+          JSON.stringify(context?.sources ?? []),
+        );
+      }),
+    readDeliveryTallies: (ids) =>
+      tryOp("readDeliveryTallies", () => {
+        const query = JSON.stringify(ids);
+        const receipts = db
+          .prepare(`SELECT delivery_id, recalled_json FROM bot_delivery_memory
+        WHERE delivery_id IN (SELECT value FROM json_each(?))`)
+          .all(query) as unknown as ReadonlyArray<{ delivery_id: string; recalled_json: string }>;
+        const recalled = new Map(
+          receipts.map((row) => [row.delivery_id, decodeStringArray(row.recalled_json)]),
+        );
+        const changes = db
+          .prepare(`
+        WITH sources AS (
+          SELECT d.delivery_id, json_extract(s.value, '$.messageId') AS message_id
+          FROM bot_delivery_memory d, json_each(d.sources_json) s
+          WHERE d.delivery_id IN (SELECT value FROM json_each(?))
+            AND json_extract(s.value, '$.ordinal') > COALESCE((
+              SELECT MAX(p.ordinal) FROM bot_delivery_memory p WHERE p.thread_id = d.thread_id AND p.ordinal < d.ordinal
+            ), 0)
+        ), changes AS (
+          SELECT s.delivery_id, c.line, c.added, ROW_NUMBER() OVER (
+            PARTITION BY s.delivery_id, c.scope_key, c.line ORDER BY c.revision DESC
+          ) AS most_recent FROM sources s JOIN bot_memory_line_changes c ON c.source_message_id = s.message_id
+        )
+        SELECT DISTINCT delivery_id, line FROM changes WHERE most_recent = 1 AND added = 1
+        ORDER BY delivery_id, line`)
+          .all(query) as unknown as ReadonlyArray<{ delivery_id: string; line: string }>;
+        const saved = new Map<string, string[]>();
+        for (const { delivery_id, line } of changes) {
+          const lines = saved.get(delivery_id) ?? [];
+          lines.push(line);
+          saved.set(delivery_id, lines);
+        }
+        return [...new Set(ids)].map((deliveryId) => ({
+          deliveryId,
+          recalled: recalled.get(deliveryId) ?? [],
+          saved: saved.get(deliveryId) ?? [],
+        }));
+      }),
+
+    getSetting: (key) =>
+      tryOp("getSetting", () => {
+        const row = db
+          .prepare("SELECT value FROM bot_settings WHERE key = ?")
+          .get(key) as unknown as { readonly value: string } | undefined;
+        return row?.value ?? null;
+      }),
+
+    setSetting: (key, value) =>
+      tryOp("setSetting", () => {
+        if (value === null) {
+          db.prepare("DELETE FROM bot_settings WHERE key = ?").run(key);
+          return;
+        }
+        db.prepare(
+          `INSERT INTO bot_settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        ).run(key, value);
+      }),
+
+    listSettings: (prefix) =>
+      tryOp("listSettings", () => {
+        const rows = db
+          .prepare("SELECT key, value FROM bot_settings WHERE substr(key, 1, ?) = ? ORDER BY key")
+          .all(prefix.length, prefix) as unknown as ReadonlyArray<{ key: string; value: string }>;
+        return rows.map((row) => ({ key: row.key, value: row.value }));
       }),
 
     queueHomeNotice: (notice) =>
@@ -881,7 +1050,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           INSERT OR IGNORE INTO bot_home_notices
             (id, thread_id, kind, title, text, outcome, available_at)
           SELECT ?, ?, ?, ?, ?, ?, ?
-          WHERE ? = 'reminder' OR COALESCE((
+          WHERE ? = 'reminder' OR ? = 'failed' OR COALESCE((
             SELECT text = ? AND outcome = ?
             FROM bot_home_notices WHERE thread_id = ? AND kind != 'reminder'
             ORDER BY rowid DESC LIMIT 1
@@ -895,6 +1064,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           notice.outcome,
           notice.availableAt,
           notice.kind,
+          notice.outcome,
           notice.text,
           notice.outcome,
           notice.threadId,
@@ -910,7 +1080,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
             available_at AS "availableAt", batch_id AS "batchId"
           FROM bot_home_notices
           WHERE finished = 0 AND (available_at <= ? OR kind = 'delivery')
-          ORDER BY available_at, rowid
+          ORDER BY rowid
         `)
             .all(now),
         ),
@@ -1176,23 +1346,43 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
         db.prepare("DELETE FROM bot_skill_reviews WHERE review_thread_id = ?").run(reviewThreadId);
       }),
 
-    insertMemoryRevision: Effect.fn("bot.db.insertMemoryRevision")(function* (input) {
+    insertMemoryRevision: Effect.fn("bot.db.insertMemoryRevision")(function* (input, changes = []) {
       const createdAt = yield* currentIsoNow;
       return yield* tryOp("insertMemoryRevision", () => {
-        db.prepare(
-          `INSERT INTO bot_memory_revisions
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          db.prepare(
+            `INSERT INTO bot_memory_revisions
              (scope_key, revision, content, content_hash, "trigger", reason, thread_id, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          input.scopeKey,
-          input.revision,
-          input.content,
-          input.contentHash,
-          input.trigger,
-          input.reason,
-          input.threadId,
-          createdAt,
-        );
+          ).run(
+            input.scopeKey,
+            input.revision,
+            input.content,
+            input.contentHash,
+            input.trigger,
+            input.reason,
+            input.threadId,
+            createdAt,
+          );
+          if (changes.length > 0) {
+            const insert = db.prepare(
+              "INSERT INTO bot_memory_line_changes (scope_key, revision, line, source_message_id, added) VALUES (?, ?, ?, ?, ?)",
+            );
+            for (const change of changes)
+              insert.run(
+                input.scopeKey,
+                input.revision,
+                change.line,
+                change.sourceMessageId,
+                Number(change.added),
+              );
+          }
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
         return { ...input, createdAt } satisfies MemoryRevisionRecord;
       });
     }),

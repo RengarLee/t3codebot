@@ -2,8 +2,85 @@ import { SCHEDULE_MESSAGES } from "./i18nSchedules.ts";
 import { MEMORY_MESSAGES } from "./i18nMemory.ts";
 import { SKILL_MESSAGES } from "./i18nSkills.ts";
 import { SESSION_MESSAGES } from "./i18nSessions.ts";
+import {
+  BOT_SESSION_RETRY_TEXT,
+  BOT_SILENCE_RETRY_TEXT,
+  BOT_SILENCE_STOP_REASON,
+} from "../contracts.ts";
 
 export const BOT_MESSAGES = {
+  "bots.report.memoryTally": {
+    en: "Recalled {recalled} · Saved {saved}",
+    zh: "想起 {recalled} 条 · 记下 {saved} 条",
+    de: "{recalled} wieder eingefallen · {saved} gemerkt",
+    es: "Recordé {recalled} · Guardé {saved}",
+    fr: "{recalled} retrouvés · {saved} notés",
+    ja: "思い出した {recalled} 件 · 覚えた {saved} 件",
+    ko: "떠올린 기억 {recalled}개 · 새로 기억한 것 {saved}개",
+    "pt-BR": "Lembrei {recalled} · Guardei {saved}",
+    ru: "Вспомнил {recalled} · Запомнил {saved}",
+    sv: "Kom ihåg {recalled} · Sparade {saved}",
+  },
+  "bots.report.memoryRecalled": {
+    en: "Recalled",
+    zh: "想起的",
+    de: "Wieder eingefallen",
+    es: "Lo que recordé",
+    fr: "Retrouvé",
+    ja: "思い出したこと",
+    ko: "떠올린 기억",
+    "pt-BR": "O que lembrei",
+    ru: "Вспомнил",
+    sv: "Kom ihåg",
+  },
+  "bots.report.memorySaved": {
+    en: "Saved",
+    zh: "记下的",
+    de: "Gemerkt",
+    es: "Lo que guardé",
+    fr: "Noté",
+    ja: "覚えたこと",
+    ko: "새로 기억한 것",
+    "pt-BR": "O que guardei",
+    ru: "Запомнил",
+    sv: "Sparade",
+  },
+  "bots.session.retry": {
+    en: "The last run hit an error. Check what’s already done and pick up where you left off.",
+    zh: "上一轮出错了，先看看已经做完了啥，再从停下的地方接着来。",
+    de: "Der letzte Lauf ist mit einem Fehler abgebrochen. Schau, was schon erledigt ist, und mach da weiter.",
+    es: "La última vuelta dio error. Mira lo que ya está hecho y sigue desde donde lo dejaste.",
+    fr: "Le dernier passage a planté. Regarde ce qui est déjà fait et reprends là où tu t’étais arrêté.",
+    ja: "前回はエラーで止まっちゃった。終わったところを確認して、続きからお願い。",
+    ko: "지난번에 오류로 멈췄어요. 이미 끝난 걸 확인하고 멈춘 데서부터 이어서 해 주세요.",
+    "pt-BR": "A última rodada deu erro. Veja o que já foi feito e continue de onde parou.",
+    ru: "Прошлый запуск упал с ошибкой. Глянь, что уже сделано, и продолжай с того места.",
+    sv: "Förra körningen stötte på ett fel. Kolla vad som redan är klart och fortsätt där du slutade.",
+  },
+  "bots.session.silentRetry": {
+    en: "Nothing moved for an hour. Check what’s already done and pick up where you left off.",
+    zh: "一小时没动静了，先看看已经做完了啥，再从停下的地方接着来。",
+    de: "Seit einer Stunde tut sich nichts. Schau, was schon erledigt ist, und mach da weiter.",
+    es: "Lleva una hora sin moverse. Mira lo que ya está hecho y sigue desde donde lo dejaste.",
+    fr: "Rien n’a bougé depuis une heure. Regarde ce qui est déjà fait et reprends là où tu t’étais arrêté.",
+    ja: "1 時間動きがなかったよ。終わったところを確認して、続きからお願い。",
+    ko: "한 시간 동안 진전이 없었어요. 이미 끝난 걸 확인하고 멈춘 데서부터 이어서 해 주세요.",
+    "pt-BR": "Ficou uma hora parado. Veja o que já foi feito e continue de onde parou.",
+    ru: "Целый час ничего не происходило. Глянь, что уже сделано, и продолжай с того места.",
+    sv: "Inget har hänt på en timme. Kolla vad som redan är klart och fortsätt där du slutade.",
+  },
+  "bots.session.silentStop": {
+    en: "Nothing moved for an hour",
+    zh: "一小时没动静",
+    de: "Seit einer Stunde tut sich nichts",
+    es: "Una hora sin moverse",
+    fr: "Rien n’a bougé depuis une heure",
+    ja: "1 時間動きなし",
+    ko: "한 시간 동안 진전 없음",
+    "pt-BR": "Uma hora parado",
+    ru: "Час без движения",
+    sv: "Inget hänt på en timme",
+  },
   "bots.title": {
     en: "Bots",
     zh: "机器人",
@@ -660,6 +737,23 @@ export function translateBotMessage(
 }
 
 export type BotTranslator = (key: BotMessageKey, params?: BotMessageParams) => string;
+
+const BOT_SESSION_MESSAGE_KEYS = new Map<string, BotMessageKey>([
+  [BOT_SESSION_RETRY_TEXT, "bots.session.retry"],
+  [BOT_SILENCE_RETRY_TEXT, "bots.session.silentRetry"],
+]);
+
+/** The bot server writes its continuation prompts in English; the transcript shows them translated. */
+export function botSessionMessageText(locale: string | undefined, messageId: string, text: string) {
+  const key = messageId.startsWith("bot:msg:") ? BOT_SESSION_MESSAGE_KEYS.get(text) : undefined;
+  return key === undefined ? text : translateBotMessage(locale, key);
+}
+
+export function botInterruptDetail(locale: string | undefined, detail: string | undefined) {
+  return detail === BOT_SILENCE_STOP_REASON
+    ? translateBotMessage(locale, "bots.session.silentStop")
+    : detail;
+}
 
 export function createBotTranslator(locale: string | undefined): BotTranslator {
   return (key, params) => translateBotMessage(locale, key, params);

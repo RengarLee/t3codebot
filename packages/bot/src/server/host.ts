@@ -106,9 +106,12 @@ export interface BotHostThreadRunResult {
   readonly runId: string;
   readonly isLatestRun: boolean;
   readonly status: string | null;
+  /** An external stop takes precedence if it races the silence detector's stop. */
+  readonly stopSource?: "external" | "silence" | undefined;
   readonly createdBy?: "user" | "agent" | null | undefined;
   readonly scheduledTaskId?: string | undefined;
-  readonly hasOutputSchema?: boolean | undefined;
+  /** The structured output the run must hand back, so a continuation can ask for the same. */
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
   readonly assistantText: string | null;
   readonly output: unknown | null;
 }
@@ -120,6 +123,11 @@ export interface BotHostThreadMessage {
   readonly text: string;
   /** Who wrote it: the person, an agent (a dispatched task, say), or unknown. */
   readonly createdBy: "user" | "agent" | null;
+}
+
+export interface BotDeliveryMemoryContext {
+  readonly ordinal: number;
+  readonly sources: ReadonlyArray<{ readonly ordinal: number; readonly messageId: string }>;
 }
 
 export type BotHostThreadLifecycleEvent =
@@ -172,6 +180,8 @@ export interface BotHostOrchestrationShape {
       readonly title: string;
       readonly updatedAt: string;
       readonly snoozedUntil: string | null;
+      readonly runId: string | null;
+      readonly requestedAt: string | null;
       readonly runStatus: string | null;
     }>,
     BotHostError
@@ -197,6 +207,28 @@ export interface BotHostOrchestrationShape {
     input: BotHostSendMessageInput,
   ) => Effect.Effect<BotHostSendMessageResult, BotHostError>;
   readonly settleThread: (input: BotHostSettleThreadInput) => Effect.Effect<void, BotHostError>;
+  /**
+   * Runs still active and latest in these projects whose thread recorded no progress since
+   * `inactiveBefore` (ISO), not waiting on an approval, a runtime request or another thread.
+   */
+  readonly findSilentRuns: (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly runId: string;
+      /** The title of the run's last tool step, when it had one. */
+      readonly lastStep: string | null;
+    }>,
+    BotHostError
+  >;
+  readonly interruptRun: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly clientRequestId: string;
+    readonly reason: string;
+  }) => Effect.Effect<void, BotHostError>;
   readonly readRunResult: (
     threadId: string,
     runId: string,
@@ -205,6 +237,12 @@ export interface BotHostOrchestrationShape {
   readonly readThreadMessages: (
     threadId: string,
   ) => Effect.Effect<ReadonlyArray<BotHostThreadMessage> | null, BotHostError>;
+  readonly readDeliveryMemoryContext: (
+    threadId: string,
+    runId: string,
+    homeThreadId: string,
+    afterOrdinal: number,
+  ) => Effect.Effect<BotDeliveryMemoryContext | null, BotHostError>;
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 

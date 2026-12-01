@@ -13,13 +13,16 @@ import {
   BOT_FILES_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE,
   BOT_INSTRUCTIONS_FILE,
+  BOT_MEMORY_TALLY_ROUTE,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
+import { openBotStore } from "./db.ts";
 import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
 import {
@@ -28,7 +31,6 @@ import {
   listStateDirBots,
   parseBotYaml,
 } from "./registry.ts";
-import { openBotStore } from "./db.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 const decodeHealthResponse = Schema.decodeSync(BotHealthResponseSchema);
@@ -242,6 +244,12 @@ describe("bot server module", () => {
             expect(
               (await handler(send(BOT_LIST_ROUTE, { method: "GET", token: "reader" }))).status,
             ).toBe(200);
+            expect((await handler(send(BOT_MEMORY_ROUTE, { method: "GET" }))).status).toBe(401);
+            const memory = await handler(
+              send(BOT_MEMORY_ROUTE, { method: "GET", token: "reader" }),
+            );
+            expect(memory.status).toBe(200);
+            expect(await memory.json()).toEqual({ facts: [], notes: [], domains: [], bans: [] });
 
             const read = await handler(
               send(`${BOT_FILES_ROUTE_PREFIX}/read`, {
@@ -251,6 +259,64 @@ describe("bot server module", () => {
             );
             expect(read.status).toBe(200);
             expect(JSON.stringify(await read.json())).not.toContain("pwned");
+          }),
+        ({ dispose }) => Effect.promise(() => dispose()),
+      );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("tallies what each matter recalled and what its review saved to memory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore((yield* resolveBotStoragePaths(stateDir)).sqlitePath);
+      yield* store.recordDeliveryMemory("matter", "bot:receipt:one", ["Reports go to Alice"], {
+        ordinal: 1,
+        sources: [],
+      });
+
+      const routes = botHttpRoutesLayer.pipe(
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize: () => Effect.void,
+            readHomeBanEvidence: () => Effect.die("unused"),
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+          }),
+        ),
+        Layer.provide(nodeLayer),
+      );
+      const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+      const tally = (body: unknown) =>
+        new Request(`http://localhost${BOT_MEMORY_TALLY_ROUTE}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+        (web) =>
+          Effect.promise(async () => {
+            const response = await web.handler(
+              tally({ deliveryIds: ["bot:receipt:one", "quiet"] }),
+              services,
+            );
+            expect(await response.json()).toEqual({
+              tallies: [
+                {
+                  deliveryId: "bot:receipt:one",
+                  recalled: ["Reports go to Alice"],
+                  saved: [],
+                },
+                { deliveryId: "quiet", recalled: [], saved: [] },
+              ],
+            });
+            expect(
+              await (await web.handler(tally({ threadIds: ["matter"] }), services)).json(),
+            ).toEqual({ tallies: [] });
+            const tooMany = Array.from({ length: 21 }, (_, index) => `t${index}`);
+            expect((await web.handler(tally({ deliveryIds: tooMany }), services)).status).toBe(400);
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );

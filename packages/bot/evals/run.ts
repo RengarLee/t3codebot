@@ -7,7 +7,12 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { renderMainBotInstructions } from "../src/server/template.ts";
 import * as Schema from "effect/Schema";
-import { SKILL_REVIEW_JSON_SCHEMA, SkillReviewResultSchema } from "../src/contracts.ts";
+import {
+  BOT_SESSION_RECEIPT_JSON_SCHEMA,
+  BotSessionReceiptSchema,
+  SKILL_REVIEW_JSON_SCHEMA,
+  SkillReviewResultSchema,
+} from "../src/contracts.ts";
 import { buildSkillReviewPrompt } from "../src/server/skillReview.ts";
 
 const { values } = NodeUtil.parseArgs({
@@ -23,8 +28,20 @@ if (!values.out) throw new Error("--out is required");
 const out = NodePath.resolve(values.out);
 NodeFS.mkdirSync(out, { recursive: true });
 const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "assistant-notes-"));
+const sessionWorkspace = NodePath.join(workspace, "session");
+NodeFS.mkdirSync(sessionWorkspace);
+NodeFS.writeFileSync(
+  NodePath.join(sessionWorkspace, "AGENTS.md"),
+  renderMainBotInstructions(
+    { botId: "main", ownDir: "/home/user/main/skills", sharedDir: "/home/user/shared/skills" },
+    { instructions: "", memory: "", user: "- Always answer in Chinese.\n" },
+    [],
+  ),
+);
 const schemaPath = NodePath.join(workspace, "schema.json");
 NodeFS.writeFileSync(schemaPath, JSON.stringify(SKILL_REVIEW_JSON_SCHEMA));
+const receiptSchemaPath = NodePath.join(workspace, "receipt.json");
+NodeFS.writeFileSync(receiptSchemaPath, JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA));
 const cases = [
   {
     id: "read-memory",
@@ -68,22 +85,18 @@ for (const fixture of cases) {
     const output = NodePath.join(workspace, "answer.json");
     const prompt =
       fixture.id === "read-memory"
-        ? renderMainBotInstructions(
-            {
-              botId: "main",
-              ownDir: "/home/user/main/skills",
-              sharedDir: "/home/user/shared/skills",
-            },
-            { instructions: "", memory: "", user: "- Always answer in Chinese.\n" },
-            [],
-          ) +
-          "\nUser: [Bot session] " +
-          fixture.text
+        ? "[Bot session] " + fixture.text
         : buildSkillReviewPrompt({
             botName: "Helper",
             skills: [],
             earlierSuggestions: [],
-            chat: [{ role: fixture.role, text: fixture.text }],
+            chat: [
+              {
+                role: fixture.role,
+                text: fixture.text,
+                ...(fixture.role === "user" ? { sourceMessageId: "message-1" } : {}),
+              },
+            ],
           });
     const args = [
       "exec",
@@ -95,7 +108,8 @@ for (const fixture of cases) {
       values.model,
       "-c",
       'model_reasoning_effort="low"',
-      ...(fixture.id === "read-memory" ? [] : ["--output-schema", schemaPath]),
+      "--output-schema",
+      fixture.id === "read-memory" ? receiptSchemaPath : schemaPath,
       "--output-last-message",
       output,
       "-",
@@ -105,25 +119,26 @@ for (const fixture of cases) {
       if (cli)
         NodeChildProcess.execFileSync(process.execPath, [cli, ...args], {
           input: prompt,
-          cwd: workspace,
+          cwd: fixture.id === "read-memory" ? sessionWorkspace : workspace,
           stdio: ["pipe", "ignore", "ignore"],
           timeout: 180000,
         });
       else
         NodeChildProcess.execFileSync("codex", args, {
           input: prompt,
-          cwd: workspace,
+          cwd: fixture.id === "read-memory" ? sessionWorkspace : workspace,
           stdio: ["pipe", "ignore", "ignore"],
           timeout: 180000,
         });
       const raw = NodeFS.readFileSync(output, "utf8");
       if (fixture.id === "read-memory") {
+        const receipt = Schema.decodeUnknownSync(BotSessionReceiptSchema)(JSON.parse(raw));
         rows.push({
           id: fixture.id,
           sample,
           model: values.model,
-          passed: gradeResponse(raw),
-          result: raw,
+          passed: receipt.status === "done" && gradeResponse(receipt.outcome),
+          result: receipt,
         });
         NodeFS.writeFileSync(NodePath.join(out, "results.json"), JSON.stringify(rows, null, 2));
         continue;
