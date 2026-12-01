@@ -1,7 +1,7 @@
 {
   "upstreamRepo": "pingdotgg/t3code",
   "channel": "nightly",
-  "lastSyncedTag": "v0.1.14-nightly.20261130.5479",
-  "lastSyncedSha": "9c5dea3b06f06f9882537fff85c97566fbf15892",
-  "lastSyncedAt": "2026-11-30T10:46:29.282Z"
+  "lastSyncedTag": "v0.1.14-nightly.20261201.5564",
+  "lastSyncedSha": "f5689ae8ee0d672bc0ec2a88dc4f70dc43cc3653",
+  "lastSyncedAt": "2026-12-01T18:17:32.358Z"
 }
