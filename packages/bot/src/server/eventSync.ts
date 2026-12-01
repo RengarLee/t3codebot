@@ -12,10 +12,16 @@ import {
   type BotSessionReceipt,
 } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
-import type { HomeNoticeDelivery } from "./homeNotices.ts";
+import { deliverReceipt, type HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
-import { formatSessionLink, writeOpenSessionLedger } from "./openSessions.ts";
+import { resolveBotSession, writeOpenSessionLedger } from "./openSessions.ts";
 import { writeFileIfChanged } from "./registry.ts";
+import {
+  SILENCE_CHECK_INTERVAL_MS,
+  checkSilentSessions,
+  handleStoppedRun,
+  resetSessionRecovery,
+} from "./sessionRecovery.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
 import { settleSkillReviewThread, type SkillReviewService } from "./skillReview.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -24,82 +30,6 @@ import { applyBotWorkingFoldersUpdate } from "./workingFolders.ts";
 
 const decodeReceipt = Schema.decodeUnknownOption(BotSessionReceiptSchema);
 const decodeWorkingFoldersUpdate = Schema.decodeUnknownOption(BotWorkingFoldersUpdateSchema);
-
-const MAX_HOME_RECEIPT_ARTIFACTS = 3;
-
-function compactTextForHome(receipt: BotSessionReceipt): string {
-  const text = receipt.outcome.trim();
-  const limit = receipt.status === "needs_decision" || receipt.status === "blocked" ? 800 : 300;
-  return text.length <= limit ? text : `${text.slice(0, limit - 1).trimEnd()}…`;
-}
-
-function formatArtifactLabel(rawArtifact: string): string {
-  const artifact = rawArtifact.trim();
-  const drivePath = /^[A-Za-z]:[\\/]/.test(artifact);
-  if (!drivePath && !artifact.startsWith("/")) return artifact;
-  const normalized = drivePath ? `/${artifact.replaceAll("\\", "/")}` : artifact;
-  const href = `file://${encodeURI(normalized).replaceAll("#", "%23").replaceAll("?", "%3F")}`;
-  const label =
-    artifact
-      .split(/[\\/]+/)
-      .at(-1)
-      ?.replaceAll("[", "(")
-      .replaceAll("]", ")") ?? artifact;
-  return `[${label}](<${href}>)`;
-}
-
-function formatReceiptForHome(threadId: string, title: string, receipt: BotSessionReceipt): string {
-  const link = formatSessionLink(threadId, title);
-  const summary = compactTextForHome(receipt);
-  const lines = [`Session finished (${receipt.status}): ${link}`];
-  if (summary.length > 0) {
-    lines.push(summary);
-  }
-  if (receipt.artifacts.length > 0) {
-    const shown = receipt.artifacts.slice(0, MAX_HOME_RECEIPT_ARTIFACTS).map(formatArtifactLabel);
-    const extra = receipt.artifacts.length - shown.length;
-    lines.push(`Artifacts: ${shown.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`);
-  }
-  return lines.join("\n");
-}
-
-const deliverReceipt = Effect.fn("bot.eventSync.deliverReceipt")(function* (
-  deps: BotHomeDeps,
-  delivery: HomeNoticeDelivery | undefined,
-  input: {
-    readonly threadId: string;
-    readonly homeThreadId: string;
-    readonly runId: string;
-    readonly title: string;
-    readonly receipt: BotSessionReceipt;
-    readonly outcome: "completed" | "failed";
-  },
-) {
-  if (input.receipt.status === "waiting_user") return;
-  const text = formatReceiptForHome(input.threadId, input.title, input.receipt);
-  const id = `bot:receipt:${input.runId}`;
-  if (delivery !== undefined) {
-    yield* delivery.publish({
-      id,
-      threadId: input.threadId,
-      title: input.title,
-      text,
-      outcome: input.outcome,
-      kind: input.receipt.status === "done" ? "delivery" : "urgent",
-    });
-    return;
-  }
-  yield* deps.orchestration.sendMessage({
-    threadId: input.homeThreadId,
-    text,
-    notification: {
-      summary: input.title,
-      outcome: input.outcome,
-      detail: BOT_WAKE_NOTIFICATION_DETAIL,
-    },
-    clientRequestId: id,
-  });
-});
 
 const SESSION_LOG_LIMIT = 30;
 
@@ -129,25 +59,6 @@ const resolveThreadOwner = Effect.fn("bot.eventSync.resolveThreadOwner")(functio
   const homes = yield* deps.store.getHomesByBot();
   const owner = [...homes].find(([, home]) => home.projectId === thread.projectId);
   return owner === undefined ? null : owner[0];
-});
-
-const resolveBotSession = Effect.fn("bot.eventSync.resolveBotSession")(function* (
-  deps: BotHomeDeps,
-  threadId: string,
-) {
-  const thread = yield* deps.orchestration.getThread(threadId);
-  if (thread === null) return null;
-  const homes = yield* deps.store.getHomesByBot();
-  const owner = [...homes].find(([, home]) => home.projectId === thread.projectId);
-  const homeThreadId = homes.get(MAIN_BOT_ID)?.homeThreadId ?? null;
-  if (owner === undefined || homeThreadId === null || threadId === homeThreadId) {
-    return null;
-  }
-  return {
-    ownerId: owner[0],
-    homeThreadId,
-    thread,
-  };
 });
 
 const trySettleThread = Effect.fn("bot.eventSync.trySettleThread")(function* (
@@ -243,6 +154,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
     if (receipt._tag === "Some") {
       yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
+      yield* resetSessionRecovery(deps, event.threadId);
       if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
       yield* writeOpenSessionLedger(deps);
       yield* deliverReceipt(deps, delivery, {
@@ -323,6 +235,9 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
   const latest = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
   if (latest === null) return false;
+  if (event.status === "completed" && latest.isLatestRun) {
+    yield* resetSessionRecovery(deps, event.threadId);
+  }
   if (latest.createdBy !== "agent" && latest.scheduledTaskId === undefined) return false;
 
   const receipt = decodeReceipt(latest.output);
@@ -366,6 +281,9 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return true;
   }
 
+  const recovered = yield* handleStoppedRun(deps, delivery, session, latest, event.status);
+  if (recovered !== null) return recovered;
+
   const fallback = {
     status: "blocked",
     outcome: assistantDetail
@@ -394,13 +312,21 @@ export function startBotEventSyncWorker(
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
 ) {
+  const silenceCheck = Stream.tick(SILENCE_CHECK_INTERVAL_MS).pipe(
+    Stream.map(() => "check-silence" as const),
+  );
   return deps.orchestration.subscribeThreadEvents().pipe(
+    Stream.merge(silenceCheck, { haltStrategy: "left" }),
     Stream.runForEach((event) =>
-      applyThreadLifecycleEvent(deps, event, review, delivery).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
-        ),
-      ),
+      event === "check-silence"
+        ? checkSilentSessions(deps, delivery).pipe(
+            Effect.catchCause((cause) => Effect.logWarning("bot silence check failed", { cause })),
+          )
+        : applyThreadLifecycleEvent(deps, event, review, delivery).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
+            ),
+          ),
     ),
     Effect.ignore,
     Effect.forkScoped,

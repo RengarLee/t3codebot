@@ -17,6 +17,7 @@ import {
   makeBotRequestAuthorizer,
   mapDomainEvent,
   readBotSessionRows,
+  readSilentRunCandidates,
   toHostThreadMessages,
 } from "./botHostAdapter.ts";
 
@@ -25,20 +26,40 @@ const message = (fields: Record<string, unknown>) =>
 
 describe("bot host adapter", () => {
   it.effect(
+    "finds only idle running sessions; visiting does not mask silence and tool output resets it",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, archived_at TEXT, deleted_at TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, requested_at TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_turn_items (run_id TEXT, type TEXT, ordinal INTEGER, payload_json TEXT)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items VALUES ('r1','command_execution',2,'{"title":"Run tests"}')`;
+        yield* sql`CREATE TABLE orchestration_events (stream_id TEXT, sequence INTEGER, event_type TEXT, occurred_at TEXT, application_event_version INTEGER, aggregate_kind TEXT)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('stuck','bot',NULL,NULL), ('build','bot',NULL,NULL), ('approval','bot',NULL,NULL), ('other','elsewhere',NULL,NULL), ('archived','bot','01',NULL)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES ('r1','stuck','running','01'), ('r2','build','running','01'), ('r3','approval','waiting','01'), ('r4','other','running','01'), ('r5','archived','running','01')`;
+        yield* sql`INSERT INTO orchestration_events VALUES ('stuck',1,'run.updated','01',2,'thread'), ('stuck',2,'thread.visit-recorded','03',2,'thread'), ('build',3,'turn-item.updated','03',2,'thread')`;
+        expect(
+          yield* readSilentRunCandidates({ projectIds: ["bot"], inactiveBefore: "02" }),
+        ).toEqual([{ threadId: "stuck", runId: "r1", lastStep: "Run tests" }]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+  it.effect(
     "reads cross-project creation chains, preserves the original sender, and pages history",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT, title TEXT NOT NULL DEFAULT 'Session')`;
         yield* sql`CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER, payload_json TEXT)`;
         yield* sql`CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)`;
-        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json) VALUES
         ('a','bot-a','01',NULL,'{"createdBy":"agent"}'),
         ('b','bot-b','02',NULL,'{"createdBy":"agent"}'),
         ('native','bot-b','03',NULL,'{"lineage":{"parentThreadId":"b"}}'),
         ('unrelated','other-project','04',NULL,'{"lineage":{"parentThreadId":"home"}}'),
         ('person','bot-a','05',NULL,'{"createdBy":"user"}'),
         ('deleted','bot-a','06','07','{"lineage":{"parentThreadId":"home"}}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json, title) VALUES
+        ('review','bot-a','09',NULL,'{"lineage":{"parentThreadId":"home"}}','Skill review: weekly report')`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES
         ('a',0,'{"userMessageId":"m1"}'),('a',1,'{"userMessageId":"m2"}'),
         ('b',0,'{"userMessageId":"m3"}'),('person',0,'{"userMessageId":"m1"}')`;
@@ -60,11 +81,11 @@ describe("bot host adapter", () => {
           ["b", "a"],
           ["native", "b"],
         ]);
-        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('missing-first','bot-a','08',NULL,'{"createdBy":"agent"}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json) VALUES ('missing-first','bot-a','08',NULL,'{"createdBy":"agent"}')`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES ('missing-first',0,'{"userMessageId":"missing"}'),('missing-first',1,'{"userMessageId":"m1"}')`;
         expect((yield* readBotSessionRows(input)).rows.map((row) => row.thread_id)).toEqual(["a"]);
         for (let index = 0; index < 42; index++) {
-          yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${`history-${index.toString().padStart(2, "0")}`},'bot-a','10',NULL,'{"lineage":{"parentThreadId":"home"}}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, created_at, deleted_at, payload_json) VALUES (${`history-${index.toString().padStart(2, "0")}`},'bot-a','10',NULL,'{"lineage":{"parentThreadId":"home"}}')`;
         }
         const first = yield* readBotSessionRows(input);
         expect(first.hasMore).toBe(true);

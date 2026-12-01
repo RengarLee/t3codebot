@@ -17,6 +17,9 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
+  BOT_MEMORY_TALLY_ROUTE,
+  BotMemoryTallyRequestSchema,
+  BotMemoryTallyResponseSchema,
   BOT_SESSION_RECEIPTS_ROUTE,
   BotSessionReceiptsResponseSchema,
   BOT_SESSIONS_ROUTE,
@@ -38,6 +41,7 @@ import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
+import { readMemoryTallies } from "./memoryTally.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
 import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
@@ -101,6 +105,8 @@ const decodeSessionsRequest = Schema.decodeUnknownEffect(BotSessionsRequestSchem
 const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
 const encodeReceiptsResponse = Schema.encodeEffect(BotSessionReceiptsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
+const decodeMemoryTallyRequest = Schema.decodeUnknownEffect(BotMemoryTallyRequestSchema);
+const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -265,6 +271,26 @@ export const botHttpRoutesLayer = Layer.unwrap(
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const memoryTallyRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_MEMORY_TALLY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const input = yield* request.json.pipe(
+          Effect.flatMap(decodeMemoryTallyRequest),
+          Effect.option,
+        );
+        if (input._tag === "None") return jsonError("Invalid memory tally query.");
+        const tallies = yield* readMemoryTallies(store, input.value.threadIds);
+        return jsonOk(yield* encodeMemoryTallyResponse({ tallies }));
+      }).pipe(
+        Effect.catchTags({
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
         }),
       ),
@@ -481,6 +507,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       healthRoute,
       sessionsRoute,
       receiptsRoute,
+      memoryTallyRoute,
       listBotsRoute,
       homeRoute,
       workingFoldersRoute,

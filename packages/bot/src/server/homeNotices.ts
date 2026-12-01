@@ -3,7 +3,12 @@ import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
-import { BOT_WAKE_NOTIFICATION_DETAIL, MAIN_BOT_ID } from "../contracts.ts";
+import {
+  BOT_WAKE_NOTIFICATION_DETAIL,
+  MAIN_BOT_ID,
+  botMattersWakeDetail,
+  type BotSessionReceipt,
+} from "../contracts.ts";
 import type { BotHomeNotice } from "./db.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -67,6 +72,9 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
           Effect.catchCause((cause) => Effect.logWarning("bot ledger refresh failed", { cause })),
         );
       }
+      const matters = notices.flatMap((notice) =>
+        notice.kind === "reminder" ? [] : [notice.threadId],
+      );
       const text = notices
         .map((notice) =>
           notice.kind === "reminder"
@@ -81,7 +89,7 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
           summary:
             notices.length === 1 ? (byId.get(first.threadId)?.title ?? first.title) : "Bot tickets",
           outcome: notices.some((notice) => notice.outcome === "failed") ? "failed" : "updated",
-          detail: BOT_WAKE_NOTIFICATION_DETAIL,
+          detail: matters.length > 0 ? botMattersWakeDetail(matters) : BOT_WAKE_NOTIFICATION_DETAIL,
         },
         clientRequestId: batchId,
       });
@@ -152,3 +160,84 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
 });
 
 export type HomeNoticeDelivery = Effect.Success<ReturnType<typeof makeHomeNoticeDelivery>>;
+
+const MAX_HOME_RECEIPT_ARTIFACTS = 3;
+
+function compactTextForHome(receipt: BotSessionReceipt): string {
+  const text = receipt.outcome.trim();
+  const limit = receipt.status === "needs_decision" || receipt.status === "blocked" ? 800 : 300;
+  return text.length <= limit ? text : `${text.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function formatArtifactLabel(rawArtifact: string): string {
+  const artifact = rawArtifact.trim();
+  const drivePath = /^[A-Za-z]:[\\/]/.test(artifact);
+  if (!drivePath && !artifact.startsWith("/")) return artifact;
+  const normalized = drivePath ? `/${artifact.replaceAll("\\", "/")}` : artifact;
+  const href = `file://${encodeURI(normalized).replaceAll("#", "%23").replaceAll("?", "%3F")}`;
+  const label =
+    artifact
+      .split(/[\\/]+/)
+      .at(-1)
+      ?.replaceAll("[", "(")
+      .replaceAll("]", ")") ?? artifact;
+  return `[${label}](<${href}>)`;
+}
+
+function formatReceiptForHome(threadId: string, title: string, receipt: BotSessionReceipt): string {
+  const link = formatSessionLink(threadId, title);
+  const summary = compactTextForHome(receipt);
+  const lines = [`Session finished (${receipt.status}): ${link}`];
+  if (summary.length > 0) {
+    lines.push(summary);
+  }
+  if (receipt.artifacts.length > 0) {
+    const shown = receipt.artifacts.slice(0, MAX_HOME_RECEIPT_ARTIFACTS).map(formatArtifactLabel);
+    const extra = receipt.artifacts.length - shown.length;
+    lines.push(`Artifacts: ${shown.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`);
+  }
+  return lines.join("\n");
+}
+
+/** A matter's result reaches Home only here, as a ticket notice (or directly without the queue). */
+export const deliverReceipt = Effect.fn("bot.deliverReceipt")(function* (
+  deps: BotHomeDeps,
+  delivery: HomeNoticeDelivery | undefined,
+  input: {
+    readonly threadId: string;
+    readonly homeThreadId: string;
+    readonly runId: string;
+    readonly title: string;
+    readonly receipt: BotSessionReceipt;
+    readonly outcome: "completed" | "failed";
+    /** Guidance for Home appended after the receipt. */
+    readonly note?: string | undefined;
+  },
+) {
+  if (input.receipt.status === "waiting_user") return;
+  const text = [formatReceiptForHome(input.threadId, input.title, input.receipt)]
+    .concat(input.note === undefined ? [] : [input.note])
+    .join("\n");
+  const id = `bot:receipt:${input.runId}`;
+  if (delivery !== undefined) {
+    yield* delivery.publish({
+      id,
+      threadId: input.threadId,
+      title: input.title,
+      text,
+      outcome: input.outcome,
+      kind: input.receipt.status === "done" ? "delivery" : "urgent",
+    });
+    return;
+  }
+  yield* deps.orchestration.sendMessage({
+    threadId: input.homeThreadId,
+    text,
+    notification: {
+      summary: input.title,
+      outcome: input.outcome,
+      detail: botMattersWakeDetail([input.threadId]),
+    },
+    clientRequestId: id,
+  });
+});

@@ -106,7 +106,8 @@ export interface BotHostThreadRunResult {
   readonly status: string | null;
   readonly createdBy?: "user" | "agent" | null | undefined;
   readonly scheduledTaskId?: string | undefined;
-  readonly hasOutputSchema?: boolean | undefined;
+  /** The structured output the run must hand back, so a continuation can ask for the same. */
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
   readonly assistantText: string | null;
   readonly output: unknown | null;
 }
@@ -189,6 +190,28 @@ export interface BotHostOrchestrationShape {
     input: BotHostSendMessageInput,
   ) => Effect.Effect<BotHostSendMessageResult, BotHostError>;
   readonly settleThread: (input: BotHostSettleThreadInput) => Effect.Effect<void, BotHostError>;
+  /**
+   * Runs still active and latest in these projects whose thread recorded no progress since
+   * `inactiveBefore` (ISO), not waiting on an approval, a runtime request or another thread.
+   */
+  readonly findSilentRuns: (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly runId: string;
+      /** The title of the run's last tool step, when it had one. */
+      readonly lastStep: string | null;
+    }>,
+    BotHostError
+  >;
+  readonly interruptRun: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly clientRequestId: string;
+    readonly reason: string;
+  }) => Effect.Effect<void, BotHostError>;
   readonly readRunResult: (
     threadId: string,
     runId: string,

@@ -1,4 +1,4 @@
-import { SKILL_REVIEW_TITLE_PREFIX, type BotSessionReceipt } from "@t3tools/bot/contracts";
+import { isBotBackgroundThreadTitle, type BotSessionReceipt } from "@t3tools/bot/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
 import { resolveSidebarThreadStatus } from "../Sidebar.logic";
@@ -21,7 +21,7 @@ export const BOT_TICKET_PRIORITY = {
 export type BotTicketStatus = keyof typeof BOT_TICKET_PRIORITY;
 
 export function isBotTicketThread(thread: Pick<EnvironmentThreadShell, "archivedAt" | "title">) {
-  return thread.archivedAt === null && !thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX);
+  return thread.archivedAt === null && !isBotBackgroundThreadTitle(thread.title);
 }
 
 export function isBotTicketSnoozed(
@@ -38,9 +38,13 @@ export function resolveBotTicketStatus(
 ): BotTicketStatus | null {
   if (thread.settledOverride === "settled") return "settled";
   const nativeStatus = resolveSidebarThreadStatus(thread);
-  if (nativeStatus !== "ready" && nativeStatus !== "waiting") return nativeStatus;
+  if (nativeStatus !== "ready" && nativeStatus !== "waiting" && nativeStatus !== "failed") {
+    return nativeStatus;
+  }
   if (thread.runtime?.status === "running") return "waiting";
-  if (thread.latestRun?.status === "failed") return "failed";
+  if (nativeStatus === "failed" || thread.latestRun?.status === "failed") {
+    return receipt?.status === "needs_decision" ? "needs_decision" : "failed";
+  }
   if (receipt?.status === "waiting_user") return "waiting";
   if (receipt !== undefined) return receipt.status;
   if (thread.latestRun?.status === "completed") return "done";

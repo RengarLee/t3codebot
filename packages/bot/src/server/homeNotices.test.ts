@@ -58,6 +58,8 @@ function fixture() {
         }),
       settleThread: () => Effect.die("must leave user tickets open"),
       readRunResult: () => Effect.die("unused"),
+      findSilentRuns: () => Effect.succeed([]),
+      interruptRun: () => Effect.void,
       readThreadMessages: () => Effect.die("unused"),
       subscribeThreadEvents: () => Stream.empty,
     };

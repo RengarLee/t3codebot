@@ -118,6 +118,8 @@ const setup = Effect.fn("test.setup")(function* (
         settled.push(input);
       }),
     readRunResult: () => Effect.succeed(null),
+    findSilentRuns: () => Effect.succeed([]),
+    interruptRun: () => Effect.void,
     readThreadMessages: (threadId) =>
       Effect.sync(() => {
         return chats.get(threadId) ?? null;

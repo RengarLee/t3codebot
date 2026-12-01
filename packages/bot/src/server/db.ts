@@ -155,6 +155,31 @@ export interface BotStoreShape {
     botId: string,
     threadIds?: readonly string[],
   ) => Effect.Effect<ReadonlyArray<BotSessionReceiptRecord>, BotStoreError>;
+  /** What each session reported looking up across all its receipts, whichever bot owns it. */
+  readonly listRecalledMemories: (
+    threadIds: readonly string[],
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: string; readonly recalled: ReadonlyArray<string> }>,
+    BotStoreError
+  >;
+  /** Each memory revision written for one of these threads, with the content it replaced. */
+  readonly listThreadMemoryChanges: (threadIds: readonly string[]) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly before: string | null;
+      readonly after: string;
+    }>,
+    BotStoreError
+  >;
+  readonly getSetting: (key: string) => Effect.Effect<string | null, BotStoreError>;
+  /** `null` deletes the key. */
+  readonly setSetting: (key: string, value: string | null) => Effect.Effect<void, BotStoreError>;
+  readonly listSettings: (
+    prefix: string,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly key: string; readonly value: string }>,
+    BotStoreError
+  >;
   readonly queueHomeNotice: (
     notice: Omit<BotHomeNotice, "batchId">,
   ) => Effect.Effect<void, BotStoreError>;
@@ -471,7 +496,28 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       CREATE INDEX idx_bot_home_notices_thread ON bot_home_notices (thread_id);
     `,
   },
+  {
+    version: 10,
+    name: "session_receipt_recalled",
+    sql: `
+      ALTER TABLE bot_session_receipts ADD COLUMN recalled_json TEXT NOT NULL DEFAULT '[]';
+      CREATE INDEX idx_bot_memory_revisions_thread ON bot_memory_revisions (thread_id)
+        WHERE thread_id IS NOT NULL;
+    `,
+  },
 ];
+
+const MAX_RECALLED_MEMORIES = 12;
+const MAX_RECALLED_MEMORY_LENGTH = 300;
+
+function mergeRecalled(existing: ReadonlyArray<string>, added: ReadonlyArray<string>): string[] {
+  const merged = new Set(existing);
+  for (const entry of added) {
+    const text = entry.trim().replaceAll(/\s+/g, " ").slice(0, MAX_RECALLED_MEMORY_LENGTH);
+    if (text.length > 0) merged.add(text);
+  }
+  return [...merged].slice(0, MAX_RECALLED_MEMORIES);
+}
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
 
@@ -613,7 +659,7 @@ interface RawHomeRow {
   readonly updated_at: string;
 }
 
-const decodeArtifacts = Schema.decodeUnknownSync(
+const decodeStringArray = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Array(Schema.String)),
 );
 
@@ -782,15 +828,23 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       function* (botId, threadId, receipt) {
         const now = yield* currentIsoNow;
         yield* tryOp("upsertSessionReceipt", () => {
+          const existing = db
+            .prepare("SELECT recalled_json FROM bot_session_receipts WHERE thread_id = ?")
+            .get(threadId) as unknown as { readonly recalled_json: string } | undefined;
+          const recalled = mergeRecalled(
+            existing === undefined ? [] : decodeStringArray(existing.recalled_json),
+            receipt.memoriesRecalled ?? [],
+          );
           db.prepare(
             `INSERT INTO bot_session_receipts
-               (thread_id, bot_id, status, outcome, artifacts_json, received_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+               (thread_id, bot_id, status, outcome, artifacts_json, received_at, recalled_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(thread_id) DO UPDATE SET
                status = excluded.status,
                outcome = excluded.outcome,
                artifacts_json = excluded.artifacts_json,
-               received_at = excluded.received_at`,
+               received_at = excluded.received_at,
+               recalled_json = excluded.recalled_json`,
           ).run(
             threadId,
             botId,
@@ -798,6 +852,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
             receipt.outcome,
             JSON.stringify(receipt.artifacts),
             now,
+            JSON.stringify(recalled),
           );
         });
       },
@@ -827,9 +882,77 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           threadId: row.thread_id,
           status: row.status,
           outcome: row.outcome,
-          artifacts: decodeArtifacts(row.artifacts_json),
+          artifacts: decodeStringArray(row.artifacts_json),
           receivedAt: row.received_at,
         }));
+      }),
+
+    listRecalledMemories: (threadIds) =>
+      tryOp("listRecalledMemories", () => {
+        const rows = db
+          .prepare(
+            `SELECT thread_id, recalled_json FROM bot_session_receipts
+              WHERE thread_id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(threadIds)) as unknown as ReadonlyArray<{
+          thread_id: string;
+          recalled_json: string;
+        }>;
+        return rows.map((row) => ({
+          threadId: row.thread_id,
+          recalled: decodeStringArray(row.recalled_json),
+        }));
+      }),
+
+    listThreadMemoryChanges: (threadIds) =>
+      tryOp("listThreadMemoryChanges", () => {
+        const rows = db
+          .prepare(
+            `SELECT r.thread_id, previous.content AS before, r.content AS after
+               FROM bot_memory_revisions r
+               LEFT JOIN bot_memory_revisions previous
+                 ON previous.scope_key = r.scope_key AND previous.revision = r.revision - 1
+              WHERE r.thread_id IN (SELECT value FROM json_each(?))
+              ORDER BY r.created_at, r.scope_key, r.revision`,
+          )
+          .all(JSON.stringify(threadIds)) as unknown as ReadonlyArray<{
+          thread_id: string;
+          before: string | null;
+          after: string;
+        }>;
+        return rows.map((row) => ({
+          threadId: row.thread_id,
+          before: row.before,
+          after: row.after,
+        }));
+      }),
+
+    getSetting: (key) =>
+      tryOp("getSetting", () => {
+        const row = db
+          .prepare("SELECT value FROM bot_settings WHERE key = ?")
+          .get(key) as unknown as { readonly value: string } | undefined;
+        return row?.value ?? null;
+      }),
+
+    setSetting: (key, value) =>
+      tryOp("setSetting", () => {
+        if (value === null) {
+          db.prepare("DELETE FROM bot_settings WHERE key = ?").run(key);
+          return;
+        }
+        db.prepare(
+          `INSERT INTO bot_settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        ).run(key, value);
+      }),
+
+    listSettings: (prefix) =>
+      tryOp("listSettings", () => {
+        const rows = db
+          .prepare("SELECT key, value FROM bot_settings WHERE substr(key, 1, ?) = ? ORDER BY key")
+          .all(prefix.length, prefix) as unknown as ReadonlyArray<{ key: string; value: string }>;
+        return rows.map((row) => ({ key: row.key, value: row.value }));
       }),
 
     queueHomeNotice: (notice) =>

@@ -1,4 +1,4 @@
-import { isHiddenBotWakeNotification } from "@t3tools/bot/contracts";
+import { isHiddenBotWakeNotification, readBotWakeMatters } from "@t3tools/bot/contracts";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
@@ -628,6 +628,7 @@ type MessagesTimelineRowContent =
       message: ChatMessage;
       projectedItem?: OrchestrationV2ProjectedTurnItem;
       showAssistantMeta: boolean;
+      botMatterThreadIds?: ReadonlyArray<string> | undefined;
       suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
       assistantCopyStreaming: boolean;
@@ -1635,7 +1636,13 @@ export function deriveMessagesTimelineRows(
 ): MessagesTimelineRow[] {
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
+  const botMattersByRun = new Map<RunId, ReadonlyArray<string>>();
   for (const entry of timelineEntries) {
+    const item = entry.kind === "work" ? entry.entry.projectedItem?.item : undefined;
+    if (entry.kind === "work" && entry.entry.runId && item?.type === "notification") {
+      const matters = readBotWakeMatters(item.detail);
+      if (matters.length > 0) botMattersByRun.set(entry.entry.runId, matters);
+    }
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
       embeddedResultRunIds.add(entry.runId);
     }
@@ -2324,6 +2331,10 @@ export function deriveMessagesTimelineRows(
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
       showAssistantMeta,
+      botMatterThreadIds:
+        showAssistantMeta && timelineEntry.message.runId
+          ? botMattersByRun.get(timelineEntry.message.runId)
+          : undefined,
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
         timelineEntry.message.runId != null &&
@@ -2916,6 +2927,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.message === bm.message &&
         a.projectedItem === bm.projectedItem &&
         a.showAssistantMeta === bm.showAssistantMeta &&
+        a.botMatterThreadIds?.join() === bm.botMatterThreadIds?.join() &&
         a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&

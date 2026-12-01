@@ -14,12 +14,14 @@ import {
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
   BOT_INSTRUCTIONS_FILE,
+  BOT_MEMORY_TALLY_ROUTE,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
+import { openBotStore } from "./db.ts";
 import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
 import {
@@ -241,6 +243,71 @@ describe("bot server module", () => {
             );
             expect(read.status).toBe(200);
             expect(JSON.stringify(await read.json())).not.toContain("pwned");
+          }),
+        ({ dispose }) => Effect.promise(() => dispose()),
+      );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("tallies what each matter recalled and what its review saved to memory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore((yield* resolveBotStoragePaths(stateDir)).sqlitePath);
+      yield* store.upsertSessionReceipt(MAIN_BOT_ID, "matter", {
+        status: "done",
+        outcome: "Sent the report.",
+        artifacts: [],
+        memoriesRecalled: ["Reports go to Alice"],
+      });
+      const revision = (
+        scopeKey: string,
+        revision: number,
+        content: string,
+        threadId: string | null,
+      ) =>
+        store.insertMemoryRevision({
+          scopeKey,
+          revision,
+          content,
+          contentHash: `${scopeKey}:${revision}`,
+          trigger: threadId === null ? "user_manual" : "review",
+          reason: "",
+          threadId,
+        });
+      yield* revision("bot:main", 1, "- Old fact\n- Weekly at 9\n", null);
+      yield* revision("bot:main", 2, "- Old fact\n- Weekly at 10\n- Alice wants PDFs\n", "matter");
+      yield* revision("shared", 1, "- Lives in Berlin\n", "matter");
+      yield* revision("bot:main", 3, "- Weekly at 10\n- Alice wants PDFs\n- Other\n", "other");
+
+      const routes = botHttpRoutesLayer.pipe(
+        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize: () => Effect.void })),
+        Layer.provide(nodeLayer),
+      );
+      const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+      const tally = (body: unknown) =>
+        new Request(`http://localhost${BOT_MEMORY_TALLY_ROUTE}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+        (web) =>
+          Effect.promise(async () => {
+            const response = await web.handler(tally({ threadIds: ["matter", "quiet"] }), services);
+            expect(await response.json()).toEqual({
+              tallies: [
+                {
+                  threadId: "matter",
+                  recalled: ["Reports go to Alice"],
+                  saved: ["Weekly at 10", "Alice wants PDFs", "Lives in Berlin"],
+                },
+                { threadId: "quiet", recalled: [], saved: [] },
+              ],
+            });
+            const tooMany = Array.from({ length: 21 }, (_, index) => `t${index}`);
+            expect((await web.handler(tally({ threadIds: tooMany }), services)).status).toBe(400);
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );

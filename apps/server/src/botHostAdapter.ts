@@ -29,7 +29,11 @@ import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { HttpServerRequest } from "effect/http";
-import type { BotScheduleUpdate, BotSessionsRequest } from "@t3tools/bot/contracts";
+import {
+  BOT_BACKGROUND_TITLE_PREFIXES,
+  type BotScheduleUpdate,
+  type BotSessionsRequest,
+} from "@t3tools/bot/contracts";
 
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 
@@ -75,6 +79,7 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
       FROM orchestration_v2_projection_threads t
       WHERE t.deleted_at IS NULL
         AND t.project_id IN ${sql.in(input.projectIds)}
+        AND ${sql.and(BOT_BACKGROUND_TITLE_PREFIXES.map((prefix) => sql`substr(t.title, 1, ${prefix.length}) != ${prefix}`))}
     ), descendants(thread_id) AS (
       SELECT thread_id FROM sessions WHERE parent_id = ${input.parentThreadId}
       UNION
@@ -96,6 +101,37 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
   `;
   return { rows: rows.slice(0, 40), hasMore: rows.length > 40 };
 });
+
+/** Running runs whose thread recorded no progress since `inactiveBefore`; a visit is not progress. */
+export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCandidates")(
+  function* (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql<{
+      readonly threadId: string;
+      readonly runId: string;
+      readonly lastStep: string | null;
+    }>`
+      SELECT t.thread_id AS "threadId", r.run_id AS "runId",
+        (SELECT json_extract(item.payload_json, '$.title')
+         FROM orchestration_v2_projection_turn_items item
+         WHERE item.run_id = r.run_id AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+         ORDER BY item.ordinal DESC LIMIT 1) AS "lastStep"
+      FROM orchestration_v2_projection_threads t
+      JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.status = 'running'
+      WHERE t.project_id IN ${sql.in(input.projectIds)}
+        AND t.archived_at IS NULL AND t.deleted_at IS NULL
+        AND COALESCE((SELECT e.occurred_at FROM orchestration_events e
+             WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+               AND e.stream_id = r.thread_id
+               AND e.event_type IN ('run.updated', 'turn-item.updated', 'message.updated',
+                 'provider-turn.updated', 'node.updated', 'subagent.updated', 'runtime-request.updated')
+             ORDER BY e.sequence DESC LIMIT 1), r.requested_at) <= ${input.inactiveBefore}
+    `;
+  },
+);
 
 function mapRunStatus(
   status: string,
@@ -460,6 +496,42 @@ const layerBotServerHostLive = Layer.effect(
           .pipe(Effect.mapError((cause) => toHostError("settleThread", cause)));
       }),
 
+      findSilentRuns: Effect.fn("botHostAdapter.findSilentRuns")(
+        function* (input) {
+          if (input.projectIds.length === 0) return [];
+          const candidates = yield* readSilentRunCandidates(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+          const silent = [];
+          for (const run of candidates) {
+            const shell = yield* projections.getThreadShell(ThreadId.make(run.threadId));
+            if (
+              shell?.activeRunId === run.runId &&
+              shell.latestRunId === run.runId &&
+              shell.latestRunStopRequested !== true &&
+              shell.blockedOnThreadWait !== true &&
+              shell.pendingRuntimeRequest === null
+            ) {
+              silent.push(run);
+            }
+          }
+          return silent;
+        },
+        Effect.mapError((cause) => toHostError("findSilentRuns", cause)),
+      ),
+
+      interruptRun: Effect.fn("botHostAdapter.interruptRun")(function* (input) {
+        yield* orchestrator
+          .dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(input.clientRequestId),
+            threadId: ThreadId.make(input.threadId),
+            runId: RunId.make(input.runId),
+            reason: input.reason,
+          })
+          .pipe(Effect.mapError((cause) => toHostError("interruptRun", cause)));
+      }),
+
       readRunResult: Effect.fn("botHostAdapter.readRunResult")(function* (threadId, runId) {
         const records = yield* projections
           .getThreadRecords(ThreadId.make(threadId), ["runs", "messages"], {
@@ -494,7 +566,7 @@ const layerBotServerHostLive = Layer.effect(
               ? runUserMessage.createdBy
               : null,
           scheduledTaskId: runUserMessage?.scheduledTaskId,
-          hasOutputSchema: run.outputSchema !== undefined,
+          outputSchema: run.outputSchema,
           assistantText: assistant?.text ?? null,
           output: run.output?.value ?? null,
         };

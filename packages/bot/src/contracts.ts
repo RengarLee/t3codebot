@@ -62,14 +62,57 @@ export const MAIN_BOT_ID = "main";
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
 
+const BOT_WAKE_MATTERS_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:matters:`;
+
+/** A wake that reports matters' results names their session threads, so Home can show their memory use. */
+export function botMattersWakeDetail(threadIds: ReadonlyArray<string>): string {
+  return `${BOT_WAKE_MATTERS_PREFIX}${threadIds.join(",")}`;
+}
+
+export function readBotWakeMatters(detail: string | undefined): ReadonlyArray<string> {
+  if (!detail?.startsWith(BOT_WAKE_MATTERS_PREFIX)) return [];
+  return detail
+    .slice(BOT_WAKE_MATTERS_PREFIX.length)
+    .split(",")
+    .filter((id) => id.length > 0);
+}
+
 export function isHiddenBotWakeNotification(
   item:
     | { readonly type?: string | undefined; readonly detail?: string | undefined }
     | null
     | undefined,
 ): boolean {
-  return item?.type === "notification" && item.detail === BOT_WAKE_NOTIFICATION_DETAIL;
+  return (
+    item?.type === "notification" &&
+    (item.detail === BOT_WAKE_NOTIFICATION_DETAIL ||
+      item.detail?.startsWith(BOT_WAKE_MATTERS_PREFIX) === true)
+  );
 }
+
+/** What the bot server says into a session it quietly continues; translated only when displayed. */
+export const BOT_SESSION_RETRY_TEXT =
+  "[Bot session] The last run stopped with an error. Check what you already did, continue from where you stopped, and finish with the handback.";
+export const BOT_SILENCE_RETRY_TEXT =
+  "[Bot session] No progress for an hour. Check what is already done, continue from where you stopped, and finish with the handback.";
+export const BOT_SILENCE_STOP_REASON = "Session stopped after an hour without progress.";
+
+export const BOT_MEMORY_TALLY_ROUTE = `${BOT_API_PREFIX}/memory-tally` as const;
+export const BOT_MEMORY_TALLY_MAX_THREADS = 20;
+export const BotMemoryTallyRequestSchema = Schema.Struct({
+  threadIds: Schema.Array(Schema.String).check(Schema.isMaxLength(BOT_MEMORY_TALLY_MAX_THREADS)),
+});
+export const BotMemoryTallySchema = Schema.Struct({
+  threadId: Schema.String,
+  /** Memory the session went back to look up while it worked. */
+  recalled: Schema.Array(Schema.String),
+  /** Memory lines the review after the session added or rewrote. */
+  saved: Schema.Array(Schema.String),
+});
+export type BotMemoryTally = typeof BotMemoryTallySchema.Type;
+export const BotMemoryTallyResponseSchema = Schema.Struct({
+  tallies: Schema.Array(BotMemoryTallySchema),
+});
 
 export const BotSummarySchema = Schema.Struct({
   id: Schema.String,
@@ -136,6 +179,8 @@ export const BotSessionReceiptSchema = Schema.Struct({
   status: Schema.Literals(["done", "blocked", "needs_decision", "waiting_user"]),
   outcome: Schema.String,
   artifacts: Schema.Array(Schema.String),
+  /** Optional so older receipts and program-built fallbacks stay valid. */
+  memoriesRecalled: Schema.optional(Schema.Array(Schema.String)),
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
@@ -152,7 +197,7 @@ export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptVi
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["status", "outcome", "artifacts"],
+  required: ["status", "outcome", "artifacts", "memoriesRecalled"],
   properties: {
     status: { type: "string", enum: ["done", "blocked", "needs_decision", "waiting_user"] },
     outcome: {
@@ -164,6 +209,12 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
       type: "array",
       items: { type: "string" },
       description: "Absolute file paths or URLs for what the session produced. Empty when none.",
+    },
+    memoriesRecalled: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Memory you actively went back to look up during the work (searched or re-read), one sentence each. Only what you actively looked up, not what you were given at the start. Empty when none.",
     },
   },
 } as const;
@@ -380,6 +431,16 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
+
+/** The bot's own upkeep threads: they sit in its project but are nobody's matter, so lists hide them. */
+export const BOT_BACKGROUND_TITLE_PREFIXES: ReadonlyArray<string> = [
+  SKILL_REVIEW_TITLE_PREFIX,
+  "Dream: ",
+];
+
+export function isBotBackgroundThreadTitle(title: string): boolean {
+  return BOT_BACKGROUND_TITLE_PREFIXES.some((prefix) => title.startsWith(prefix));
+}
 
 export const BOT_MEMORY_OP_TEXT_MAX_LENGTH = 400;
 

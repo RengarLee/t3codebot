@@ -8,7 +8,11 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
-import { BOT_WAKE_NOTIFICATION_DETAIL } from "../contracts.ts";
+import {
+  BOT_SESSION_RETRY_TEXT,
+  BOT_WAKE_NOTIFICATION_DETAIL,
+  botMattersWakeDetail,
+} from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent, startBotEventSyncWorker } from "./eventSync.ts";
 import { createBotInStateDir, ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
@@ -66,10 +70,12 @@ describe("bot session receipts", () => {
             isLatestRun: true,
             status: "completed",
             createdBy: "agent",
-            hasOutputSchema: true,
+            outputSchema: { type: "object" },
             assistantText: receipt.outcome,
             output: receipt,
           }),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
         subscribeThreadEvents: () => Stream.empty,
       };
@@ -133,10 +139,12 @@ describe("bot session receipts", () => {
                 isLatestRun: runId === "user-new",
                 status: "completed",
                 createdBy: runId === "bot-old" ? "agent" : "user",
-                hasOutputSchema: true,
+                outputSchema: { type: "object" },
                 assistantText: "Answer",
                 output: receipt,
               }),
+            findSilentRuns: () => Effect.succeed([]),
+            interruptRun: () => Effect.void,
             readThreadMessages: () => Effect.succeed(null),
             subscribeThreadEvents: () => Stream.empty,
           };
@@ -191,7 +199,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Fixed the parser.",
               output: receipt,
             },
@@ -204,7 +212,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Choose between option A and B.",
               output: needsDecision,
             },
@@ -261,6 +269,8 @@ describe("bot session receipts", () => {
               settled.push(input);
             }),
           readRunResult: (threadId) => Effect.succeed(resultsByThread.get(threadId) ?? null),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
@@ -313,7 +323,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of fix",
               outcome: "completed",
-              detail: BOT_WAKE_NOTIFICATION_DETAIL,
+              detail: botMattersWakeDetail(["fix"]),
             },
             clientRequestId: "bot:receipt:r1",
           },
@@ -323,7 +333,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of survey",
               outcome: "completed",
-              detail: BOT_WAKE_NOTIFICATION_DETAIL,
+              detail: botMattersWakeDetail(["survey"]),
             },
             clientRequestId: "bot:receipt:r5",
           },
@@ -394,6 +404,8 @@ describe("bot session receipts", () => {
               syncedFolders.push({ projectId, paths: folders.map((folder) => folder.path) });
             }),
           updateProjectTitle: () => Effect.void,
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
           getThread: (threadId) =>
             Effect.succeed({ threadId, projectId: "p1", title: `Update ${threadId}` }),
@@ -418,7 +430,7 @@ describe("bot session receipts", () => {
                     isLatestRun: true,
                     status: "completed",
                     createdBy: entry.createdBy,
-                    hasOutputSchema: true,
+                    outputSchema: { type: "object" },
                     assistantText: null,
                     output: entry.output,
                   },
@@ -510,7 +522,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Full weekly report...",
               output: longReceipt,
             },
@@ -523,7 +535,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Finished checking upstream PRs without calling submit output.",
               output: null,
             },
@@ -536,7 +548,6 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "failed",
               createdBy: "agent",
-              hasOutputSchema: false,
               assistantText: "Rate limit exceeded.",
               output: null,
             },
@@ -549,7 +560,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "user",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Great pronunciation! Try the next sentence.",
               output: { status: "done", outcome: "Direct answer", artifacts: [] },
             },
@@ -582,6 +593,8 @@ describe("bot session receipts", () => {
               });
             }),
           readRunResult: (threadId) => Effect.succeed(resultsByThread.get(threadId) ?? null),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
@@ -613,7 +626,7 @@ describe("bot session receipts", () => {
         expect(eventsOrder).toEqual([
           "send:bot:receipt:r-report",
           "send:bot:receipt:r-forgot",
-          "send:bot:receipt:r-crashed",
+          "send:bot:retry:r-crashed",
         ]);
 
         expect(sent).toHaveLength(3);
@@ -625,11 +638,7 @@ describe("bot session receipts", () => {
         expect(sent[1]?.text).toBe(
           "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
         );
-        // Failed bot run wakes Home with failed outcome.
-        expect(sent[2]).toMatchObject({
-          text: "Session finished (blocked): [crashed](t3-thread://v1/crashed)\nSession failed: Rate limit exceeded.",
-          notification: { outcome: "failed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
-        });
+        expect(sent[2]).toMatchObject({ threadId: "crashed", text: BOT_SESSION_RETRY_TEXT });
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
@@ -654,6 +663,8 @@ describe("skill review feed", () => {
         sendMessage: () => Effect.die("unused"),
         settleThread: () => Effect.void,
         readRunResult: () => Effect.succeed(null),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
         subscribeThreadEvents: () => Stream.empty,
       };

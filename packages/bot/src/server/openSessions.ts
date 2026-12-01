@@ -2,7 +2,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
-import { MAIN_BOT_ID, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
+import { MAIN_BOT_ID, isBotBackgroundThreadTitle } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -12,10 +12,31 @@ export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (
   const projectIds = [...homes.values()].flatMap((home) => home.projectId ?? []);
   const homeIds = new Set([...homes.values()].map((home) => home.homeThreadId));
   return (yield* deps.orchestration.readOpenSessions(projectIds)).filter(
-    (thread) =>
-      !homeIds.has(thread.threadId) && !thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX),
+    (thread) => !homeIds.has(thread.threadId) && !isBotBackgroundThreadTitle(thread.title),
   );
 });
+
+/** A thread in some bot's project other than Home, with the bot that owns it and Home's thread. */
+export const resolveBotSession = Effect.fn("bot.resolveBotSession")(function* (
+  deps: BotHomeDeps,
+  threadId: string,
+) {
+  const thread = yield* deps.orchestration.getThread(threadId);
+  if (thread === null) return null;
+  const homes = yield* deps.store.getHomesByBot();
+  const owner = [...homes].find(([, home]) => home.projectId === thread.projectId);
+  const homeThreadId = homes.get(MAIN_BOT_ID)?.homeThreadId ?? null;
+  if (owner === undefined || homeThreadId === null || threadId === homeThreadId) {
+    return null;
+  }
+  return {
+    ownerId: owner[0],
+    homeThreadId,
+    thread,
+  };
+});
+
+export type BotSession = NonNullable<Effect.Success<ReturnType<typeof resolveBotSession>>>;
 
 const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (deps: BotHomeDeps) {
   const threads = yield* readOpenBotSessions(deps);
