@@ -17,9 +17,11 @@ export const BOT_SETTINGS_SEARCH_ITEMS = [
       "Home",
       "Working folders",
       "Folders",
+      "Memory",
       "机器人",
       "工作文件夹",
       "目录",
+      "记忆",
     ],
   },
 ] as const;

@@ -1,4 +1,4 @@
-import { configureBotHttpAuthorization } from "@t3tools/bot/web/apiClient";
+import { configureBotHttpFetch } from "@t3tools/bot/web/apiClient";
 import {
   isThreadOutsideBotProjects,
   useBotList,
@@ -14,7 +14,7 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useSyncExternalStore } from "react";
 
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
-import { readBotHttpAuthorization } from "../bots/botHttpAuthorization";
+import { fetchBotHttp } from "../bots/botHttpAuthorization";
 import {
   useProject,
   useServerConfigs,
@@ -46,7 +46,7 @@ import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 
 // Both bot entry points load with the app, so the first bot request already carries a credential.
-configureBotHttpAuthorization(readBotHttpAuthorization);
+configureBotHttpFetch(fetchBotHttp);
 
 export function SidebarBotsBar() {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
