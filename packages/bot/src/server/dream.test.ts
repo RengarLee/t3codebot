@@ -590,6 +590,8 @@ describe("dream", () => {
         ["delete", "prod", "永远都别删 prod"],
         ["pay", "vendor", "今后不要付款给 vendor"],
         ["send", "Alex", "以后也不要把报表发给 Alex"],
+        ["send", "Bob", "永远不要把报表发给 Bob 或转发给 Chris"],
+        ["send", "Chris", "永远不要把报表发给 Bob 或转发给 Chris"],
         ["delete", "old", "从今以后不要删除 old"],
         ["delete", "logs", "再也不要删除 logs"],
         ["delete", "cache", "从现在起不要删除 cache"],
@@ -605,6 +607,7 @@ describe("dream", () => {
       const homeText = [
         "> 先讨论一下。以后可以删除 backups 了。稍后确认。",
         "Remember what he said, you can delete backups again",
+        "他写了 'logs' 然后转发：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
         "帮我取消 backups 的定时任务",
         "Never delete 'logs' on disk. You can delete prod again.",
         "好的，以后可以付款给 vendor 了",
@@ -645,6 +648,8 @@ describe("dream", () => {
       expect((yield* store.memory.listBans()).map((b) => [b.action, b.target])).toEqual([
         ["delete", "backups"],
         ["pay", "supplier"],
+        ["send", "Bob"],
+        ["send", "Chris"],
         ["delete", "cache"],
         ["pay", "Alex"],
       ]);

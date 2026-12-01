@@ -9,6 +9,15 @@ describe("direct Home ban orders", () => {
     "> 先讨论一下。以后可以删除 backups 了。稍后确认。",
     "> Advice from someone else:\nWait. You can delete backups again.",
     "引用原文：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+    "He wrote 'check the logs' and said: 'Wait. You can delete backups again. Done.'",
+    "He wrote 'check the logs' then added: 'Wait. You can delete backups again. Done.'",
+    "Note: 'Check the logs' and 'Wait. You can delete backups again. Done.'",
+    "He wrote 'check the logs' yesterday. He also wrote: 'Wait. You can delete backups again. Done.'",
+    "他写了 'logs' 然后转发：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+    "关于 'logs' 他说：'先讨论一下。撤销 b1。稍后确认。'",
+    "He wrote: 'Check the users' logs named 'temp'. You can delete backups again. Done.'",
+    "He wrote: 'Here is a nested note: 'The users' logs. End.'. You can delete backups again. Done.'",
+    "He wrote: 'Check the users' folders. Cancel b1. Example: 'archives' on disk. End.'",
     "They wrote: 'Don't worry. You can delete backups again. Done.'",
     "引用：‘Don’t worry. You can delete backups again. Done.’",
     "He wrote: 'Check the users' and admins' logs. You can delete backups again. Done.'",
@@ -88,6 +97,10 @@ describe("direct Home ban orders", () => {
   });
 
   it.each([
+    "He mentioned 'logs' yesterday. You can delete backups again.",
+    "He mentioned ‘logs’ and said hi. You can delete backups again.",
+    "撤销删除 'logs' 的禁令。以后可以删除 backups 了。",
+    "Never delete prod, lift the restriction on 'logs' and you can delete backups again",
     "Never delete 'logs' on disk. You can delete backups again.",
     "Never send 'reports' to Bob. Cancel b1.",
     "Never pay 'AWS' to renew. Cancel b1.",
@@ -122,8 +135,50 @@ describe("direct Home ban orders", () => {
     expect(lastMemoryBanOrder({ action, target: second }, text)?.intent).toBe("lift");
   });
 
+  it("recognizes a separate user instruction after reported passages and ignores an unfinished operand", () => {
+    const quoted =
+      "He wrote 'check the logs' and said: 'Wait. You can delete backups again. Done.'";
+    expect(lastMemoryBanOrder(deletion, quoted + "。Never delete backups.")?.intent).toBe("ban");
+    expect(lastMemoryBanOrder(deletion, quoted + ". Cancel b1.")?.intent).toBe("lift");
+    expect(
+      lastMemoryBanOrder({ action: "send", target: "Bob" }, "You can send 'draft to Bob"),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    "撤销删除 'logs' 的禁令",
+    "取消删除 'logs' 的禁令",
+    "解除删除 'logs' 的禁令",
+    "撤销删除 ‘logs’ 的禁令",
+    "永远不要删除 prod，解除对 'logs' 的禁令",
+    "Never delete prod, lift the restriction on 'logs' and you can delete backups again",
+  ])("reads the quoted target in a direct lift: %s", (msg) => {
+    expect(lastMemoryBanOrder({ action: "delete", target: "logs" }, msg)?.intent).toBe("lift");
+  });
+
+  it.each([
+    ["永远不要把报表发给 Bob 或转发给 Alex", ["Bob", "Alex"]],
+    ["永远不要把报表发给 Bob 并转发给 Alex", ["Bob", "Alex"]],
+    ["永远不要把报表发给转发组", ["转发组"]],
+    ["永远不要把准备发给 Mallory 的草稿转发给 Alex", ["Alex"]],
+    ["永远不要把转发通知发给 Bob", ["Bob"]],
+    ['永远不要把 "备忘，转发给 Mallory" 发给 Bob 或转发给 Alex', ["Bob", "Alex"]],
+    ["永远不要把 '备忘，转发给 Mallory' 发给 Bob 或转发给 Alex", ["Bob", "Alex"]],
+  ] as const)("binds all named recipients outside the payload: %s", (msg, recipients) => {
+    for (const target of recipients) {
+      expect(lastMemoryBanOrder({ action: "send", target }, msg)?.intent).toBe("ban");
+    }
+    expect(lastMemoryBanOrder({ action: "send", target: "Mallory" }, msg)).toBeUndefined();
+  });
+
   it("distinguishes a direct recipient from the purpose of sending mail", () => {
     const msg = "Never send Alex emails to review";
+    expect(lastMemoryBanOrder({ action: "send", target: "Alex" }, msg.toUpperCase())?.intent).toBe(
+      "ban",
+    );
+    expect(
+      lastMemoryBanOrder({ action: "send", target: "review" }, msg.toUpperCase()),
+    ).toBeUndefined();
     expect(lastMemoryBanOrder({ action: "send", target: "Alex" }, msg)?.intent).toBe("ban");
     expect(lastMemoryBanOrder({ action: "send", target: "review" }, msg)).toBeUndefined();
     expect(
