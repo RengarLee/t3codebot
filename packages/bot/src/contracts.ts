@@ -298,6 +298,71 @@ export const BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA = {
   },
 } as const;
 
+/**
+ * One change the user asked for in Home. `remember` adds a temporary row (the dream confirms it);
+ * `edit` replaces the text of row `id`, voiding the old one; `void` soft-deletes; `pin`/`unpin`
+ * set whether it holds from now on. Fields a change does not use are empty.
+ */
+export const BotMemoryChangeSchema = Schema.Struct({
+  op: Schema.Literals(["remember", "edit", "void", "pin", "unpin"]),
+  id: Schema.String,
+  type: Schema.Literals(["fact", "note"]),
+  entity: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  pinned: Schema.Boolean,
+  quote: Schema.String,
+});
+export type BotMemoryChange = typeof BotMemoryChangeSchema.Type;
+
+/** What an "Update memory" session hands back; the bot server applies it at once. */
+export const BotMemoryUpdateSchema = Schema.Struct({
+  changes: Schema.Array(BotMemoryChangeSchema),
+});
+export type BotMemoryUpdate = typeof BotMemoryUpdateSchema.Type;
+
+/** `BotMemoryUpdateSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
+export const BOT_MEMORY_UPDATE_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["changes"],
+  properties: {
+    changes: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["op", "id", "type", "entity", "text", "domains", "pinned", "quote"],
+        properties: {
+          op: {
+            type: "string",
+            enum: ["remember", "edit", "void", "pin", "unpin"],
+            description:
+              "remember: something new. edit: new wording for row id. void: the user cancelled row id. pin/unpin: row id holds from now on, or no longer.",
+          },
+          id: {
+            type: "string",
+            description: "The short id (f12, n7) of the row to change. Empty for remember.",
+          },
+          type: HANDBACK_MEMORY_PROPERTIES.type,
+          entity: HANDBACK_MEMORY_PROPERTIES.entity,
+          text: {
+            type: "string",
+            description:
+              "For remember and edit: one self-contained line of at most 300 characters. Empty otherwise.",
+          },
+          domains: HANDBACK_MEMORY_PROPERTIES.domains,
+          pinned: HANDBACK_MEMORY_PROPERTIES.pinned,
+          quote: {
+            type: "string",
+            description: "A short exact snippet of the user's message asking for it.",
+          },
+        },
+      },
+    },
+  },
+} as const;
+
 /** `POST /api/bots/skills/<command>` carries every skill command; see `BOT_SKILL_COMMANDS`. */
 export const BOT_SKILLS_ROUTE_PREFIX = `${BOT_API_PREFIX}/skills` as const;
 

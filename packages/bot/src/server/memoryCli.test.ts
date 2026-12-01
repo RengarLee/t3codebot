@@ -41,7 +41,7 @@ describe("workspace memory CLI", () => {
           },
           {
             kind: "note",
-            text: 'Stock reports use the "B" 数据库, never A.',
+            text: 'Reports use the "B" store, never A.',
             domains: [],
             source: "inferred",
             status: "temp",
@@ -56,6 +56,17 @@ describe("workspace memory CLI", () => {
             source: "user",
             status: "active",
             pinned: true,
+            threadId: null,
+            messageId: null,
+          },
+          {
+            kind: "fact",
+            entity: "小李",
+            text: "小李 joined in May.",
+            domains: [],
+            source: "user",
+            status: "active",
+            pinned: false,
             threadId: null,
             messageId: null,
           },
@@ -77,7 +88,8 @@ describe("workspace memory CLI", () => {
           ]).then(({ stdout }) => stdout.trimEnd().split("\n")),
         );
 
-      const queries = ["stock 数据库", "老王", '"B"', "nothing-here"];
+      // Each query finds its own rows, so one run's use counts never reorder another's hits.
+      const queries = ["stock 数据库", "小李", '"B"', "nothing-here"];
       const expected = yield* Effect.forEach(queries, (query) =>
         store.memory.search(query, { touch: false, now: NOW }),
       );
@@ -93,7 +105,8 @@ describe("workspace memory CLI", () => {
         const server = expected[index] ?? [];
         expect(cli).toEqual(server.length === 0 ? ["No matches."] : server.map((hit) => hit.line));
       });
-      expect((yield* store.memory.get("fact", 1))?.uses).toBe(2);
+      expect((yield* store.memory.get("fact", 1))?.uses).toBe(1);
+      expect((yield* store.memory.get("fact", 2))?.uses).toBe(1);
       expect((yield* store.memory.get("note", 2))?.uses).toBe(1);
 
       expect(shown[0]).toMatch(/^f1 \{.*"source":"user".*"thread_id":"t1","message_id":"m1"/);

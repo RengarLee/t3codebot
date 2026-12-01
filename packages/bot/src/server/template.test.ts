@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
+import { BOT_MEMORY_UPDATE_JSON_SCHEMA, BOT_SESSION_RECEIPT_JSON_SCHEMA } from "../contracts.ts";
 import { renderBotFiles, renderMainBotInstructions, type BotStandingNotes } from "./template.ts";
 
 const skillRoots = {
@@ -59,6 +60,16 @@ describe("bot prompt templates", () => {
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
     expect(main).toContain("Do not invent unasked progress recaps");
     expect(main.toLowerCase()).not.toContain("sub-bot");
+  });
+
+  it("tells every thread how to search memory and Home how to change it", () => {
+    const main = renderMainBotInstructions(skillRoots, emptyNotes);
+    expect(main).toContain("node .bot/memory.mjs search <words>");
+    expect(main).toContain("`Domains: a, b` line");
+    expect(main).toContain("Read `./domains/<name>.md` for each one before\nanything else.");
+    expect(main).toContain(JSON.stringify(BOT_MEMORY_UPDATE_JSON_SCHEMA));
+    expect(main).toContain(JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA));
+    expect(main.indexOf("<!-- memory:end -->")).toBeLessThan(main.indexOf("### Using memory"));
   });
 
   it("injects custom instructions when present and keeps natural response style and system boundaries", () => {

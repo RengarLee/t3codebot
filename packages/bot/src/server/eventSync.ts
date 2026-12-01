@@ -7,12 +7,14 @@ import * as Stream from "effect/Stream";
 import {
   BOT_WAKE_NOTIFICATION_DETAIL,
   BotSessionReceiptSchema,
+  BotMemoryUpdateSchema,
   BotWorkingFoldersUpdateSchema,
   MAIN_BOT_ID,
   SKILL_REVIEW_TITLE_PREFIX,
   type BotSessionReceipt,
 } from "../contracts.ts";
 import { ingestHandback } from "./handback.ts";
+import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -26,6 +28,7 @@ import { applyBotWorkingFoldersUpdate } from "./workingFolders.ts";
 
 const decodeReceipt = Schema.decodeUnknownOption(BotSessionReceiptSchema);
 const decodeWorkingFoldersUpdate = Schema.decodeUnknownOption(BotWorkingFoldersUpdateSchema);
+const decodeMemoryUpdate = Schema.decodeUnknownOption(BotMemoryUpdateSchema);
 
 const MAX_HOME_RECEIPT_ARTIFACTS = 3;
 
@@ -235,7 +238,13 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     const receipt = decodeReceipt(event.output);
     const workingFoldersUpdate =
       receipt._tag === "None" ? decodeWorkingFoldersUpdate(event.output) : undefined;
-    if (receipt._tag === "None" && workingFoldersUpdate?._tag !== "Some") return false;
+    const memoryUpdate = receipt._tag === "None" ? decodeMemoryUpdate(event.output) : undefined;
+    if (
+      receipt._tag === "None" &&
+      workingFoldersUpdate?._tag !== "Some" &&
+      memoryUpdate?._tag !== "Some"
+    )
+      return false;
 
     const session = yield* resolveBotSession(deps, event.threadId);
     if (session === null) return false;
@@ -269,6 +278,34 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     }
 
     if (session.ownerId !== MAIN_BOT_ID) return false;
+
+    if (memoryUpdate?._tag === "Some") {
+      const applied = yield* applyMemoryUpdate(deps, session.homeThreadId, memoryUpdate.value).pipe(
+        Effect.map((report) => ({
+          ok: true,
+          text: ["Memory updated:", ...report.map((line) => `- ${line}`)].join("\n"),
+        })),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("bot memory update failed", { threadId: event.threadId, cause }).pipe(
+            Effect.as({
+              ok: false,
+              text: "Memory was not updated: the bot server could not apply it.",
+            }),
+          ),
+        ),
+      );
+      yield* deps.orchestration.sendMessage({
+        threadId: session.homeThreadId,
+        text: applied.text,
+        notification: {
+          summary: session.thread.title,
+          outcome: applied.ok ? "completed" : "failed",
+          detail: BOT_WAKE_NOTIFICATION_DETAIL,
+        },
+        clientRequestId: `bot:memory-update:${event.runId}`,
+      });
+      return true;
+    }
 
     if (workingFoldersUpdate?._tag !== "Some") return false;
     const updated = yield* applyBotWorkingFoldersUpdate(deps, workingFoldersUpdate.value).pipe(
@@ -343,8 +380,10 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return false;
   }
 
-  const workingFoldersUpdate = decodeWorkingFoldersUpdate(latest.output);
-  if (workingFoldersUpdate._tag === "Some" && session.ownerId === MAIN_BOT_ID) {
+  const appliedByServer =
+    decodeWorkingFoldersUpdate(latest.output)._tag === "Some" ||
+    decodeMemoryUpdate(latest.output)._tag === "Some";
+  if (appliedByServer && session.ownerId === MAIN_BOT_ID) {
     if (latest.isLatestRun && event.status === "completed") {
       yield* trySettleThread(deps, event.threadId, event.runId);
       return true;
