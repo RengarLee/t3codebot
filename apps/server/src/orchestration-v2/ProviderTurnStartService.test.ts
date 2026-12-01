@@ -35,6 +35,11 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import {
+  BotToolGuardRegistry,
+  makeBotToolGuardRegistry,
+  type BotToolGuardInput,
+} from "@t3tools/bot/server/banGuard";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -102,9 +107,9 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir) =>
+const layerWorktreeLocation = (worktreesDir = managedWorktreesDir, path?: Path.Path) =>
   Layer.mergeAll(
-    Path.layer,
+    path === undefined ? Path.layer : Layer.succeed(Path.Path, path),
     Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as ServerConfig.ServerConfig["Service"]),
     ServerSettings.layerTest(),
   );
@@ -486,6 +491,7 @@ function makeLocalCommandHarness(input: {
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly path?: Path.Path;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly recreatedBeforeDispatch?: boolean;
   readonly previousNativeSession?: boolean;
@@ -1387,7 +1393,7 @@ function makeLocalCommandHarness(input: {
               };
             }),
         }),
-        layerWorktreeLocation(input.worktreesDir),
+        layerWorktreeLocation(input.worktreesDir, input.path),
         layerNoTaskFolders,
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
@@ -2062,6 +2068,7 @@ effectIt.effect(
           worktreePath,
           worktreesDir,
           fileSystem,
+          path,
           gitWorkflow,
           failReadsAfterRunning: true,
         });
@@ -2140,6 +2147,7 @@ effectIt.effect.each([
       worktreesDir,
       worktreePath,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
       runSetup: () =>
         withWorkspaceLease(worktreePath, Deferred.succeed(setupStarted, undefined)).pipe(
@@ -2201,6 +2209,7 @@ effectIt.effect("runs setup for a worktree a send recreated before dispatch", ()
       worktreesDir,
       worktreePath,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
       recreatedBeforeDispatch: true,
       runSetup,
@@ -2227,6 +2236,7 @@ effectIt.effect(
         worktreesDir,
         worktreePath,
         fileSystem,
+        path,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementationOnce(() => Effect.interrupt);
@@ -2377,6 +2387,31 @@ it("finds abandoned turns in a long history reading each record a bounded number
   const records = runs.length + attempts.length + providerTurns.length;
   expect(reads).toBeLessThanOrEqual(4 * records);
 });
+
+effectIt.effect.each([null, "Banned."])(
+  "asks the bot ban guard before a Codex turn: %s",
+  (denial) =>
+    Effect.gen(function* () {
+      const guards = makeBotToolGuardRegistry("strict");
+      const asked: Array<BotToolGuardInput> = [];
+      yield* guards.register((input) => Effect.sync(() => (asked.push(input), denial)));
+      const harness = makeLocalCommandHarness({
+        text: "Open it",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+      });
+      yield* harness.start.pipe(Effect.provideService(BotToolGuardRegistry, guards));
+      expect(asked).toEqual([expect.objectContaining({ provider: "codex" })]);
+      expect(asked[0]).not.toHaveProperty("toolName");
+      expect(harness.startRootRun).toHaveBeenCalledTimes(denial === null ? 1 : 0);
+      if (denial !== null) {
+        expect(harness.projection().turnItems.at(-1)).toMatchObject({
+          type: "error",
+          title: denial,
+          failure: { class: "validation_error" },
+        });
+      }
+    }),
+);
 
 effectIt.effect("sends new steering text when restarting a manual continuation", () =>
   Effect.gen(function* () {
@@ -2945,6 +2980,7 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
         worktreePath,
         worktreesDir: workspaceRoot,
         fileSystem,
+        path,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementation(() =>

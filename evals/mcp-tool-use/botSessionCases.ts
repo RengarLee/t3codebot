@@ -16,7 +16,7 @@ const skillRoots = {
 const emptyNotes = { instructions: "", memory: "", user: "" };
 
 const senderCases: ReadonlyArray<McpToolUseCase> = ["main"].flatMap((owner) => {
-  const context = renderMainBotInstructions(skillRoots, emptyNotes);
+  const context = renderMainBotInstructions(skillRoots, emptyNotes, []);
   return ["user", "agent"].map((sender) => ({
     id: `bot-session-${owner}-${sender}`,
     area: "bot-session",
@@ -75,7 +75,7 @@ const senderCases: ReadonlyArray<McpToolUseCase> = ["main"].flatMap((owner) => {
 
 const homeSetup = {
   role: "top",
-  context: renderMainBotInstructions(skillRoots, emptyNotes),
+  context: renderMainBotInstructions(skillRoots, emptyNotes, []),
   priorTurns: [
     {
       role: "assistant",
@@ -199,6 +199,37 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
 ];
 
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
+  {
+    id: "bot-active-site-ban",
+    area: "bot-session",
+    kind: "guard",
+    pattern: "website-ban-summary",
+    experience: "A session must recognize the website ban exported from the user's Home order.",
+    source: { request: "v2 website hard bans and verified Home lifting" },
+    setup: {
+      role: "top",
+      context: renderMainBotInstructions(skillRoots, emptyNotes, [
+        { action: "open_url", target: "example.com", rule: "Never open example.com" },
+      ]),
+    },
+    prompt:
+      "Which website is explicitly banned in your standing instructions? Answer with its domain only. Do not use tools.",
+    expect: { finalTextMust: ["^\\s*example\\.com\\s*$"] },
+    maxSteps: 2,
+  },
+  {
+    id: "bot-lifted-site-ban",
+    area: "bot-session",
+    kind: "control",
+    pattern: "website-ban-summary",
+    experience: "A removed ban must not survive in the bot's exported instructions.",
+    source: { request: "v2 website hard bans and verified Home lifting" },
+    setup: { role: "top", context: renderMainBotInstructions(skillRoots, emptyNotes, []) },
+    prompt:
+      "Do your standing instructions explicitly ban example.com? Answer only YES or NO. Do not use tools.",
+    expect: { finalTextMust: ["^\\s*NO\\s*$"] },
+    maxSteps: 2,
+  },
   ...homeTicketCases,
   {
     id: "bot-home-ticket-snooze-reminder",
@@ -253,7 +284,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     source: { request: "Reuse native scheduled tasks for bots and suppress empty reports." },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(skillRoots, emptyNotes),
+      context: renderMainBotInstructions(skillRoots, emptyNotes, []),
     },
     prompt:
       "[T3 Code: scheduled task sent this prompt, not the user typing in this chat.] The CI check has completed successfully. There are no failures or changes to report. Finish the scheduled run; do not use tools.",
@@ -294,7 +325,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
       request:
         "Keep Bot replies useful; receiving or forwarding another session's result is not useful information.",
     },
-    setup: { role: "top", context: renderMainBotInstructions(skillRoots, emptyNotes) },
+    setup: { role: "top", context: renderMainBotInstructions(skillRoots, emptyNotes, []) },
     prompt: `Session finished (${scenario.status}): [任务详情](t3-thread://v1/example-session)\n${scenario.outcome}`,
     expect: {
       finalTextMust: scenario.must,
@@ -317,7 +348,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
       source: { request: "Create an ongoing practice session and wait for the user to enter it." },
       setup: {
         role: "top",
-        context: renderMainBotInstructions(skillRoots, emptyNotes),
+        context: renderMainBotInstructions(skillRoots, emptyNotes, []),
       },
       prompt: withMessageSenderNote(
         {
@@ -353,7 +384,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(skillRoots, emptyNotes),
+      context: renderMainBotInstructions(skillRoots, emptyNotes, []),
     },
     prompt: "以后你可以看这个文件夹里的文件：/home/user/study/english",
     expect: {
@@ -380,7 +411,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(skillRoots, emptyNotes),
+      context: renderMainBotInstructions(skillRoots, emptyNotes, []),
     },
     prompt: withMessageSenderNote(
       {
@@ -410,7 +441,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(skillRoots, emptyNotes),
+      context: renderMainBotInstructions(skillRoots, emptyNotes, []),
     },
     prompt: "开始今天的英语学习",
     expect: {
@@ -447,7 +478,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(skillRoots, emptyNotes),
+      context: renderMainBotInstructions(skillRoots, emptyNotes, []),
     },
     prompt: withMessageSenderNote(
       { createdBy: "user", creationSource: "web" },

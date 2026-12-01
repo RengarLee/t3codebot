@@ -1516,6 +1516,9 @@ importers:
       react:
         specifier: 'catalog:'
         version: 19.3.0
+      tldts:
+        specifier: 'catalog:'
+        version: 7.4.2
     devDependencies:
       '@effect/platform-node':
         specifier: 4.1.5

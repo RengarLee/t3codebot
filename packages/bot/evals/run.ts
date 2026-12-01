@@ -35,6 +35,7 @@ NodeFS.writeFileSync(
   renderMainBotInstructions(
     { botId: "main", ownDir: "/home/user/main/skills", sharedDir: "/home/user/shared/skills" },
     { instructions: "", memory: "", user: "- Always answer in Chinese.\n" },
+    [],
   ),
 );
 const schemaPath = NodePath.join(workspace, "schema.json");

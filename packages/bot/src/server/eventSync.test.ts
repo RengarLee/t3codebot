@@ -387,7 +387,7 @@ describe("bot session receipts", () => {
         const path = yield* Path.Path;
         const stateDir = yield* fs.makeTempDirectoryScoped();
         const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-        yield* ensureMainBotInStateDir(stateDir);
+        yield* ensureMainBotInStateDir(stateDir, store);
         yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
 
         const studyDir = path.join(stateDir, "study");

@@ -46,7 +46,7 @@ describe("bot prompt templates", () => {
   });
 
   it("compiles system boundaries, natural style, and faithful Home dispatch without boilerplate blocks", () => {
-    const main = renderMainBotInstructions(skillRoots, emptyNotes);
+    const main = renderMainBotInstructions(skillRoots, emptyNotes, []);
     expect(main).toContain("## Custom instructions and memory");
     expect(main).not.toContain("<instructions>");
     expect(main).not.toContain("<persona>");
@@ -57,14 +57,41 @@ describe("bot prompt templates", () => {
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
     expect(main).toContain("Do not invent unasked progress recaps");
     expect(main.toLowerCase()).not.toContain("sub-bot");
+    expect(main).not.toContain("## Hard bans");
+  });
+
+  it("puts the user's website bans at the very top, before the standing notes", () => {
+    const main = renderMainBotInstructions(skillRoots, emptyNotes, [
+      { action: "open_url", target: "example.com", rule: "以后永远不要\n打开 example.com" },
+      { action: "send", target: "boss@example.com", rule: "Never email my boss" },
+    ]);
+    expect(main.slice(0, main.indexOf("## Custom instructions and memory"))).toBe(
+      `# Bot
+
+This project belongs to Bot, the user's single front desk in T3 Code.
+
+## Hard bans
+
+- Never open example.com or its subdomains. The user said: "以后永远不要 打开 example.com"
+
+The bot server enforces these before tools run, and records or lifts one only from the user's own
+words in Home. Never claim that you added or lifted one yourself.
+
+`,
+    );
+    expect(main).not.toContain("boss@example.com");
   });
 
   it("injects custom instructions when present and keeps natural response style and system boundaries", () => {
-    const sub = renderMainBotInstructions(skillRoots, {
-      instructions: "Teach in plain, friendly sentences.",
-      user: "",
-      memory: "",
-    });
+    const sub = renderMainBotInstructions(
+      skillRoots,
+      {
+        instructions: "Teach in plain, friendly sentences.",
+        user: "",
+        memory: "",
+      },
+      [],
+    );
 
     expect(sub).toContain("## Custom instructions and memory");
     expect(sub).toContain("<instructions>\nTeach in plain, friendly sentences.\n</instructions>");

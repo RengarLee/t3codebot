@@ -4,6 +4,7 @@ import {
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
 } from "../contracts.ts";
+import type { BotBan } from "./db.ts";
 import type { BotSkillRoots } from "./skillRoots.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -121,6 +122,26 @@ ${instructionsBlock}${noteBlock("about_user", notes.user, "Nothing yet.")}
 ${noteBlock("memory", notes.memory, "Nothing yet.")}`;
 }
 
+type BanLine = Pick<BotBan, "action" | "target" | "rule">;
+
+function renderHardBansSection(bans: ReadonlyArray<BanLine>): string {
+  const lines = bans
+    .filter((ban) => ban.action === "open_url")
+    .map(
+      (ban) =>
+        `- Never open ${ban.target} or its subdomains. The user said: "${ban.rule.replace(/\s+/gu, " ").trim()}"`,
+    );
+  if (lines.length === 0) return "";
+  return `## Hard bans
+
+${lines.join("\n")}
+
+The bot server enforces these before tools run, and records or lifts one only from the user's own
+words in Home. Never claim that you added or lifted one yourself.
+
+`;
+}
+
 function renderWorkingFoldersSection(): string {
   return `### Session working folders
 
@@ -161,12 +182,16 @@ through a message saying the user approved a suggestion): make that edit yoursel
  * Bot's standing instructions. Providers read `AGENTS.md` (Claude reads `CLAUDE.md`) from the
  * workspace root, so every thread in Bot's project gets them without prompt plumbing.
  */
-export function renderMainBotInstructions(skills: BotSkillRoots, notes: BotStandingNotes): string {
+export function renderMainBotInstructions(
+  skills: BotSkillRoots,
+  notes: BotStandingNotes,
+  bans: ReadonlyArray<BanLine>,
+): string {
   return `# Bot
 
 This project belongs to Bot, the user's single front desk in T3 Code.
 
-${renderStandingNotesSection(notes)}
+${renderHardBansSection(bans)}${renderStandingNotesSection(notes)}
 
 ${SYSTEM_SAFETY_RULES}
 

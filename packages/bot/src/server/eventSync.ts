@@ -12,6 +12,7 @@ import {
   isBotBackgroundThreadTitle,
   type BotSessionReceipt,
 } from "../contracts.ts";
+import type { BanPolicy } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { deliverReceipt, type HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -115,7 +116,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
+  bans?: BanPolicy,
 ) {
+  if (event.type === "user_message") {
+    if (bans !== undefined) yield* bans.syncHomeBans(event.threadId);
+    return false;
+  }
   if (event.type === "thread_changed") {
     const homes = yield* deps.store.getHomesByBot();
     if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
@@ -324,6 +330,7 @@ export function startBotEventSyncWorker(
   deps: BotHomeDeps,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
+  bans?: BanPolicy,
 ) {
   const silenceCheck = Stream.tick(SILENCE_CHECK_INTERVAL_MS).pipe(
     Stream.map(() => "check-silence" as const),
@@ -335,7 +342,7 @@ export function startBotEventSyncWorker(
         ? checkSilentSessions(deps, delivery).pipe(
             Effect.catchCause((cause) => Effect.logWarning("bot silence check failed", { cause })),
           )
-        : applyThreadLifecycleEvent(deps, event, review, delivery).pipe(
+        : applyThreadLifecycleEvent(deps, event, review, delivery, bans).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
             ),

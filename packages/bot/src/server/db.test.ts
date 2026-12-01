@@ -55,6 +55,37 @@ describe("bot sqlite store (bots.sqlite)", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("keeps one active ban per action and target, and voids instead of deleting", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped();
+      const sqlitePath = path.join(tempDir, "bots", "bots.sqlite");
+      const store = yield* openBotStore(sqlitePath);
+      const words = { rule: "以后永远不要打开 example.com", threadId: "home", messageId: "m1" };
+
+      const site = yield* store.addBan({ action: "open_url", target: "example.com", ...words });
+      expect(site).toMatchObject({ action: "open_url", target: "example.com", status: "active" });
+      expect(
+        yield* store.addBan({ action: "open_url", target: "example.com", ...words }),
+      ).toBeNull();
+      const send = yield* store.addBan({ action: "send", target: "example.com", ...words });
+      expect((yield* store.listActiveBans()).map((ban) => ban.id)).toEqual([site?.id, send?.id]);
+
+      expect(yield* store.voidBans([site?.id ?? "", "unknown"])).toBe(1);
+      expect(yield* store.voidBans([site?.id ?? ""])).toBe(0);
+      expect((yield* store.listActiveBans()).map((ban) => ban.id)).toEqual([send?.id]);
+      const again = yield* store.addBan({ action: "open_url", target: "example.com", ...words });
+      expect(again?.id).not.toBe(site?.id);
+
+      const reopened = yield* openBotStore(sqlitePath);
+      expect((yield* reopened.listActiveBans()).map((ban) => ban.id)).toEqual([
+        send?.id,
+        again?.id,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect(
     "migrates old receipts without inventing run provenance and keeps recalled entries per delivery",
     () =>

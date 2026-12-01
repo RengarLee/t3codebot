@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 import type { HttpServerRequest } from "effect/http";
 import type {
@@ -9,6 +10,7 @@ import type {
   BotSessionsRequest,
   BotSessionsResponse,
 } from "../contracts.ts";
+import type { BotToolGuard } from "./banGuard.ts";
 
 export class BotHostError extends Schema.TaggedError<
   BotHostError,
@@ -129,6 +131,12 @@ export interface BotDeliveryMemoryContext {
 }
 
 export type BotHostThreadLifecycleEvent =
+  | {
+      readonly type: "user_message";
+      readonly threadId: string;
+      readonly messageId: string;
+      readonly text: string;
+    }
   | {
       readonly type: "thread_changed";
       readonly threadId: string;
@@ -253,6 +261,11 @@ export class BotHostAuthError extends Schema.TaggedError<
   }
 }
 
+export interface HomeBanEvidence {
+  readonly cursor: number;
+  readonly messages: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+}
+
 export interface BotServerHostShape {
   readonly schedules?: {
     readonly list: (projectId: string) => Effect.Effect<BotSchedulesResponse, BotHostError>;
@@ -268,6 +281,22 @@ export interface BotServerHostShape {
     request: HttpServerRequest.HttpServerRequest,
     access: BotRequestAccess,
   ) => Effect.Effect<void, BotHostAuthError>;
+  /** Reads verified Home input after a committed host cursor, or the visible history on first use. */
+  readonly readHomeBanEvidence: (
+    threadId: string,
+    after: number | null,
+  ) => Effect.Effect<HomeBanEvidence, BotHostError>;
+  /**
+   * Consults the guard before every tool call the host can intercept, in every permission mode,
+   * and before each turn on a provider it cannot, until the scope closes.
+   */
+  readonly registerToolGuard: (guard: BotToolGuard) => Effect.Effect<void, never, Scope.Scope>;
+  /** Writes a timeline notice without starting a provider turn. */
+  readonly postNotice: (input: {
+    readonly threadId: string;
+    readonly text: string;
+    readonly clientRequestId?: string | undefined;
+  }) => Effect.Effect<void, BotHostError>;
 }
 
 /**
