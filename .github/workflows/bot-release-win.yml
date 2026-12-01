@@ -369,6 +369,14 @@ jobs:
             done
           done
 
+          installers=(release-publish/Steward-*.exe)
+          unrebranded=(release-publish/T3-Code-*.exe)
+          if [[ ${#installers[@]} -eq 0 || ${#unrebranded[@]} -gt 0 ]]; then
+            echo "::error::Expected rebranded Steward-*.exe installer without T3-Code-*.exe." >&2
+            ls -la release-publish >&2
+            exit 1
+          fi
+
           # Suffix per-arch updater metadata so x64 and arm64 can be merged into
           # one channel feed (e.g. nightly.yml or latest.yml) in publish_release.
           for manifest in release-publish/*.yml; do
