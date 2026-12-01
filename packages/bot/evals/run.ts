@@ -5,7 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { renderSubBotInstructions } from "../src/server/template.ts";
+import { renderMainBotInstructions } from "../src/server/template.ts";
 import * as Schema from "effect/Schema";
 import { SKILL_REVIEW_JSON_SCHEMA, SkillReviewResultSchema } from "../src/contracts.ts";
 import { buildSkillReviewPrompt } from "../src/server/skillReview.ts";
@@ -68,17 +68,15 @@ for (const fixture of cases) {
     const output = NodePath.join(workspace, "answer.json");
     const prompt =
       fixture.id === "read-memory"
-        ? renderSubBotInstructions(
-            { name: "Helper", summary: "General assistant", inScope: [], outOfScope: [] },
-            [],
+        ? renderMainBotInstructions(
             {
-              botId: "helper",
-              ownDir: "/home/user/helper/skills",
+              botId: "main",
+              ownDir: "/home/user/main/skills",
               sharedDir: "/home/user/shared/skills",
             },
             { instructions: "", memory: "", user: "- Always answer in Chinese.\n" },
           ) +
-          "\nUser: " +
+          "\nUser: [Bot session] " +
           fixture.text
         : buildSkillReviewPrompt({
             botName: "Helper",

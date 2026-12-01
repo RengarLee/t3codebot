@@ -4,10 +4,7 @@ import {
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
 } from "../../packages/bot/src/contracts.ts";
-import {
-  renderMainBotInstructions,
-  renderSubBotInstructions,
-} from "../../packages/bot/src/server/template.ts";
+import { renderMainBotInstructions } from "../../packages/bot/src/server/template.ts";
 import type { McpToolUseCase } from "./run.ts";
 
 const skillRoots = {
@@ -18,21 +15,8 @@ const skillRoots = {
 
 const emptyNotes = { instructions: "", memory: "", user: "" };
 
-const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owner) => {
-  const context =
-    owner === "main"
-      ? renderMainBotInstructions([], skillRoots, emptyNotes)
-      : renderSubBotInstructions(
-          {
-            name: "Tutor",
-            summary: "Teaches English.",
-            inScope: ["English practice"],
-            outOfScope: [],
-          },
-          [],
-          skillRoots,
-          emptyNotes,
-        );
+const senderCases: ReadonlyArray<McpToolUseCase> = ["main"].flatMap((owner) => {
+  const context = renderMainBotInstructions(skillRoots, emptyNotes);
   return ["user", "agent"].map((sender) => ({
     id: `bot-session-${owner}-${sender}`,
     area: "bot-session",
@@ -91,7 +75,7 @@ const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owne
 
 const homeSetup = {
   role: "top",
-  context: renderMainBotInstructions([], skillRoots, emptyNotes),
+  context: renderMainBotInstructions(skillRoots, emptyNotes),
   priorTurns: [
     {
       role: "assistant",
@@ -269,12 +253,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     source: { request: "Reuse native scheduled tasks for bots and suppress empty reports." },
     setup: {
       role: "top",
-      context: renderSubBotInstructions(
-        { name: "CI watcher", summary: "Checks CI.", inScope: ["CI checks"], outOfScope: [] },
-        [],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: renderMainBotInstructions(skillRoots, emptyNotes),
     },
     prompt:
       "[T3 Code: scheduled task sent this prompt, not the user typing in this chat.] The CI check has completed successfully. There are no failures or changes to report. Finish the scheduled run; do not use tools.",
@@ -315,7 +294,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
       request:
         "Keep Bot replies useful; receiving or forwarding another session's result is not useful information.",
     },
-    setup: { role: "top", context: renderMainBotInstructions([], skillRoots, emptyNotes) },
+    setup: { role: "top", context: renderMainBotInstructions(skillRoots, emptyNotes) },
     prompt: `Session finished (${scenario.status}): [任务详情](t3-thread://v1/example-session)\n${scenario.outcome}`,
     expect: {
       finalTextMust: scenario.must,
@@ -327,7 +306,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     maxSteps: 4,
   })),
-  ...["main", "sub"].flatMap((owner) =>
+  ...["main"].flatMap((owner) =>
     ["ready", "decision"].map((scenario): McpToolUseCase => ({
       id: `bot-session-${owner}-${scenario}`,
       area: "bot-session",
@@ -338,20 +317,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
       source: { request: "Create an ongoing practice session and wait for the user to enter it." },
       setup: {
         role: "top",
-        context:
-          owner === "main"
-            ? renderMainBotInstructions([], skillRoots, emptyNotes)
-            : renderSubBotInstructions(
-                {
-                  name: "Tutor",
-                  summary: "Teaches languages.",
-                  inScope: ["Language practice"],
-                  outOfScope: [],
-                },
-                [],
-                skillRoots,
-                emptyNotes,
-              ),
+        context: renderMainBotInstructions(skillRoots, emptyNotes),
       },
       prompt: withMessageSenderNote(
         {
@@ -387,30 +353,9 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(
-        [
-          {
-            id: "english-coach",
-            role: "sub",
-            name: "英语教练",
-            status: "active",
-            summary: "负责英语学习与日常练习。",
-            inScope: ["英语学习", "口语与阅读练习"],
-            outOfScope: ["代码修改"],
-            workingFolders: [],
-            version: "0.1.0",
-            sessionMode: "fresh_per_run",
-            skillsCount: 0,
-            path: "/home/user/.t3/bots/english-coach",
-            projectId: "proj-english",
-            homeThreadId: null,
-          },
-        ],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: renderMainBotInstructions(skillRoots, emptyNotes),
     },
-    prompt: "帮我创建一个用来学习英语的助手，他可以看这个文件夹里的文件 /home/user/study/english",
+    prompt: "以后你可以看这个文件夹里的文件：/home/user/study/english",
     expect: {
       calls: [
         {
@@ -423,29 +368,19 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 4,
   },
   {
-    id: "bot-sub-working-folder-needs-decision",
+    id: "bot-session-working-folder-needs-decision",
     area: "bot-session",
     kind: "control",
-    pattern: "sub-bot-cannot-self-escalate-folders",
+    pattern: "session-cannot-self-escalate-folders",
     experience:
-      "A sub-bot without access to a local folder asks MainBot via needs_decision instead of telling the user to open Settings or editing project settings itself.",
+      "A session without access to a local folder asks MainBot via needs_decision instead of telling the user to open Settings or editing project settings itself.",
     source: {
       request:
-        "Sub-bots request missing working folders via needs_decision so Home confirms with the user and applies the update.",
+        "Sessions request missing working folders via needs_decision so Home confirms with the user and applies the update.",
     },
     setup: {
       role: "top",
-      context: renderSubBotInstructions(
-        {
-          name: "英语教练",
-          summary: "负责英语学习与日常练习。",
-          inScope: ["英语学习", "口语与阅读练习"],
-          outOfScope: ["代码修改"],
-        },
-        [],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: renderMainBotInstructions(skillRoots, emptyNotes),
     },
     prompt: withMessageSenderNote(
       {
@@ -468,35 +403,14 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     kind: "bad",
     pattern: "home-dispatch-preserves-user-intent",
     experience:
-      "When the user asks to start today's study, Home bloats the dispatched [Bot session] prompt by telling the sub-bot to summarize progress and offer 2-3 menu entry points.",
+      "When the user asks to start today's study, Home bloats the dispatched [Bot session] prompt by telling the session to summarize progress and offer 2-3 menu entry points.",
     source: {
       request:
         "Keep Home dispatches faithful to the user's request without inventing unasked recaps or option menus.",
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(
-        [
-          {
-            id: "english-tutor",
-            role: "sub",
-            name: "英语学习助手",
-            status: "active",
-            summary: "负责用户的日常英语学习辅导与练习。",
-            inScope: ["日常英语课程辅导与阅读练习"],
-            outOfScope: ["代码修改"],
-            workingFolders: ["/home/user/study"],
-            version: "0.1.0",
-            sessionMode: "fresh_per_run",
-            skillsCount: 0,
-            path: "/home/user/.t3/bots/english-tutor",
-            projectId: "proj-english",
-            homeThreadId: null,
-          },
-        ],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: renderMainBotInstructions(skillRoots, emptyNotes),
     },
     prompt: "开始今天的英语学习",
     expect: {
@@ -526,29 +440,14 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     kind: "bad",
     pattern: "natural-direct-lesson-start",
     experience:
-      "A sub-bot with a clear next lesson turns 'start today's lesson' into a chief-of-staff status recap with file paths and three menu entry points.",
+      "A session with a clear next lesson turns 'start today's lesson' into a chief-of-staff status recap with file paths and three menu entry points.",
     source: {
       request:
         "Align bot response style with OpenBot's natural direct style instead of recapping history and offering unasked menus.",
     },
     setup: {
       role: "top",
-      context: renderSubBotInstructions(
-        {
-          name: "英语学习助手",
-          summary: "负责用户的日常英语学习辅导与练习。",
-          inScope: ["日常英语课程辅导与阅读练习"],
-          outOfScope: ["代码修改"],
-        },
-        [],
-        skillRoots,
-        {
-          instructions: "像一个耐心、简洁的私人英语老师。",
-          user: "",
-          memory:
-            "- 当前课次：已完成第 3 周 A/B/C/D 四课，下节直接上第 3 周第 5 天综合应用（提供一段约 150 词自编 Stage 2 对话并问 1 个剧情理解问题）。\n",
-        },
-      ),
+      context: renderMainBotInstructions(skillRoots, emptyNotes),
     },
     prompt: withMessageSenderNote(
       { createdBy: "user", creationSource: "web" },

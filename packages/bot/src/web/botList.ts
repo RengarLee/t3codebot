@@ -10,7 +10,6 @@ interface BotListEntry {
   bots: ReadonlyArray<BotSummary>;
   readonly listeners: Set<() => void>;
   stop: (() => void) | null;
-  reload: (() => void) | null;
   generation: number;
 }
 
@@ -88,7 +87,7 @@ function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () =
   const key = httpBaseUrl ?? "";
   let entry = entries.get(key);
   if (entry === undefined) {
-    entry = { bots: EMPTY_BOTS, listeners: new Set(), stop: null, reload: null, generation: 0 };
+    entry = { bots: EMPTY_BOTS, listeners: new Set(), stop: null, generation: 0 };
     entries.set(key, entry);
   }
   const current = entry;
@@ -111,12 +110,10 @@ function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () =
       );
     };
     load();
-    current.reload = load;
     const unsubscribe = subscribeBotsServerStateChanged(load);
     current.stop = () => {
       clearTimeout(retryTimer);
       unsubscribe();
-      current.reload = null;
     };
   }
   return () => {
