@@ -61,19 +61,28 @@ function parseDirective(words: string, previousAction?: Action): Directive | und
 
 function chineseSendRecipientStart(body: string) {
   const syntax = maskQuotations(body);
-  const first = syntax.split(
-    /(?:或(?:者)?|并(?:且)?|再|和|及|然后|同时)\s*(?=转发|发送|发给|寄给)/u,
-    1,
-  )[0]!;
-  // In "把准备发给 A 的草稿发给 B", the first recipient belongs to the payload's relative clause.
-  const modifier = first.lastIndexOf("的");
-  const payload =
-    modifier > 1 && /\S.*?(?:发送给|转发给|发给|寄给)/u.test(first.slice(modifier + 1))
-      ? modifier + 1
-      : 1;
-  const rest = first.slice(payload);
-  const verb = /发送给|转发给|发给|寄给/u.exec(rest) ?? /发送|转发/u.exec(rest);
-  if (verb && verb.index > 0) return payload + verb.index + verb[0].length;
+  let predicate: { index: number; end: number; explicit: boolean } | undefined;
+  for (const match of syntax.matchAll(/(?:发送|转发)给?|发给|寄给/gu)) {
+    if (match.index <= 1) continue;
+    const end = match.index + match[0].length;
+    const explicit =
+      match[0].endsWith("给") || /^[\s\p{Script=Latin}\uFFFC]/u.test(syntax.slice(end));
+    if (predicate) {
+      const between = syntax.slice(predicate.end, match.index);
+      // An embedded delivery can modify the payload ("准备发给 A 的草稿").
+      // Coordinated deliveries share the ban once its main recipient is known.
+      const relative = /的\s*[^\s的]/u.test(between);
+      const embedded = /(?:准备|打算|原本|曾经|此前|之前|已经|曾|要|想)\s*$/u.test(
+        syntax.slice(1, predicate.index),
+      );
+      const coordinated = /(?:或(?:者)?|并(?:且)?|和|及|然后|同时|再)\s*$/u.test(between);
+      if (predicate.explicit && coordinated && !(relative && embedded)) break;
+      if (!relative && (predicate.explicit || !explicit)) continue;
+      if (predicate.explicit && !explicit && !embedded) continue;
+    }
+    predicate = { index: match.index, end, explicit };
+  }
+  return predicate?.end;
 }
 
 function actionRecipient(body: string, object: string, intent: Directive["intent"]) {
@@ -154,106 +163,112 @@ const QUOTATION =
 const SEPARATOR =
   /(?<comma>[，,](?:[ \t]*(?:and|but)[ \t]+)?|[ \t]+(?:and|but)\s+(?:also\s+)?(?=(?:please|you|never|do|don't|must|allow|pin|unpin|remember|rename|cancel|revoke|lift|remove|forget)\b)|(?<=[^\s，,。；;！？!?])[ \t]*(?:但是|不过|可是|但|另外|顺便|然后|同时)\s*(?=(?:以后|今后|从|现在|永远|再也|请|别|不|可以|你可以|撤销|取消|解除)))|(?<end>[。！？!?;；\n]|\.(?=\s|$))/giu;
 
-const SYNTAX_TOKENS = new RegExp(QUOTATION.source + "|" + SEPARATOR.source, "giu");
+const ORDER_TOKENS = new RegExp(QUOTATION.source + "|" + SEPARATOR.source, "giu");
+const LATIN_WORD = /[\p{Script=Latin}\p{N}]/u;
+// An apostrophe before a noun or coordinated possessors belongs to the quoted
+// speech. A return to the narrator can close a quote even after a plural noun.
+function continuesPossessive(tail: string) {
+  if (/^[ \t]+(?:and|or)\s+(?:[\p{L}\p{N}-]+\s+)*[\p{L}\p{N}-]+['’](?=\s)/iu.test(tail))
+    return true;
+  return !/^[ \t]+(?:(?:and|or|but|then|again|he|she|they|yesterday|today|tomorrow|last|earlier|later|on|in|from|to|with)(?=[\s.,;:!?'"‘’“”]|$)|然后|随后|接着|他(?:说|写)|她(?:说|写)|的(?:禁令|限制))/iu.test(
+    tail,
+  );
+}
 
-// A trailing s' can be either a closing quote or a possessive inside quoted speech.
-// Keep it as a possible end until the passage has a definite closing delimiter.
 function maskQuotations(text: string) {
-  if (!/['"‘“「『`]/u.test(text)) return text;
-  type Span = { start: number; end?: number; nestedEnd?: number; operand?: boolean };
+  type Span = { start: number; end?: number; mark?: string; argument?: boolean };
   const spans: Span[] = [];
-  const latin = /[\p{Script=Latin}\d]/u;
-  const straight: Span[] = [];
-  const curly: Span[] = [];
+  const stack: Span[] = [];
+  let previousEnd = 0;
   let clauseStart = 0;
-  let directArgument: boolean | undefined;
-  for (const match of text.matchAll(SYNTAX_TOKENS)) {
+  let actionClause: boolean | undefined;
+  for (const match of text.matchAll(ORDER_TOKENS)) {
+    const i = match.index;
+    const previous = previousEnd;
+    previousEnd = i + match[0].length;
     if (match.groups?.comma || match.groups?.end) {
-      if (!straight.length && !curly.length) {
-        clauseStart = match.index + match[0].length;
-        directArgument = undefined;
-      }
+      clauseStart = previousEnd;
+      actionClause = undefined;
       continue;
     }
-    const i = match.index;
     const mark = match.groups?.single;
     if (!mark) {
       spans.push({ start: i, end: i + match[0].length });
       continue;
     }
-    if (text[i - 1] === "\\") {
-      let slash = i - 1;
-      while (text[slash] === "\\") slash--;
-      if ((i - 1 - slash) % 2 === 1) continue;
-    }
+    let slash = i;
+    while (text[slash - 1] === "\\") slash--;
+    if ((i - slash) % 2) continue;
     const before = text[i - 1] ?? "";
     const after = text[i + 1] ?? "";
-    if (mark !== "‘" && latin.test(before) && latin.test(after)) continue;
-    const stack = mark === "'" ? straight : curly;
-    const top = stack.at(-1);
-    const leftSpace = !before || /\s/u.test(before);
-    const rightSpace = !after || /\s/u.test(after);
-    const leftPunctuation = /[\p{P}\p{S}]/u.test(before);
-    const rightPunctuation = /[\p{P}\p{S}]/u.test(after);
+    if (mark !== "‘" && LATIN_WORD.test(before) && LATIN_WORD.test(after)) continue;
+
+    let top = stack.at(-1);
+    const nested =
+      (/\s/u.test(before) || (!top?.argument && /[:：([{（]/u.test(before))) &&
+      !!after &&
+      !/\s/u.test(after);
+    const adjacent =
+      top?.end !== undefined &&
+      /[\p{L}\p{M}]/u.test(before) &&
+      !LATIN_WORD.test(before) &&
+      !!after &&
+      !/\s/u.test(after);
     const opens =
-      mark === "‘" ||
-      (mark === "'" &&
-        ((leftSpace && (!rightSpace || !top)) ||
-          (leftPunctuation && !rightSpace && (!rightPunctuation || !top)) ||
-          (/\p{Script=Han}/u.test(before) &&
-            (latin.test(after) || (!top && /\p{Script=Han}/u.test(after))))));
+      mark === "‘" || (mark === "'" && (top ? nested || adjacent : !LATIN_WORD.test(before)));
     if (opens) {
-      const span: Span = { start: i };
-      if (!straight.length && !curly.length) {
-        // A quoted argument immediately after a direct action closes even before a qualifier.
-        if (directArgument === undefined) {
-          const lead = text
-            .slice(clauseStart, i)
-            .trim()
-            .replace(CONNECTOR, "")
-            .replace(COURTESY, "");
-          const phrase = actionPhrase(lead);
-          directArgument =
-            !!phrase && Object.values(ACTION_VERBS).some((verb) => verb.test(phrase.body));
-        }
-        span.operand = directArgument;
+      const lead = text.slice(previous, i);
+      if (actionClause === undefined) {
+        const clause = text
+          .slice(clauseStart, i)
+          .trim()
+          .replace(CONNECTOR, "")
+          .replace(COURTESY, "");
+        // The quoted operand and a Chinese lift's trailing 的禁令 are outside this prefix.
+        actionClause =
+          clause.startsWith("把") ||
+          !!actionPhrase(clause + " target") ||
+          !!actionPhrase(clause + " target 的禁令");
       }
+      const reported =
+        /[:：]\s*$|\b(?:says?|said|writes?|wrote|quotes?|quoted|reads?)\s*$|(?:说|写道|提到|引用)\s*$/iu.test(
+          lead,
+        );
+      const span = {
+        start: i,
+        mark: mark === "‘" ? "’" : mark,
+        argument: !reported && actionClause,
+      };
       stack.push(span);
       spans.push(span);
-    } else if (top) {
-      if (
-        !top.operand &&
-        /[sS]/u.test(before) &&
-        /^[ \t]+\p{Script=Latin}/u.test(text.slice(i + 1))
-      ) {
-        top.end ??= i + 1;
-      } else {
-        stack.pop();
-        const parent = stack.at(-1);
-        if (parent && (top.end !== undefined || top.nestedEnd !== undefined))
-          parent.nestedEnd = i + 1;
-        top.end = i + 1;
+    } else if (top && top.mark === mark) {
+      const plural = /s/iu.test(before);
+      if (plural && /^[ \t]+[\p{L}\p{N}]/u.test(text.slice(i + 1))) {
+        const label = top.argument && !/\s/u.test(text.slice(top.start + 1, i).trim());
+        if (label || !continuesPossessive(text.slice(i + 1))) top.end = i + 1;
+        continue;
       }
+      // A nested label can close before a qualifier. Reserve the definite delimiter
+      // for its enclosing passage if that passage still needs one.
+      while (
+        top.end !== undefined &&
+        stack.at(-2)?.mark === mark &&
+        stack.at(-2)?.end === undefined
+      ) {
+        stack.pop();
+        top = stack.at(-1)!;
+      }
+      if (!(plural && top.argument && top.end !== undefined)) top.end = i + 1;
+      stack.pop();
     }
   }
-  // Only unmatched outer passages may claim a nested closer. A definite outer close takes precedence.
-  for (const stack of [straight, curly]) {
-    for (const span of stack) {
-      if (span.nestedEnd !== undefined) span.end = Math.max(span.end ?? 0, span.nestedEnd);
-    }
-  }
-  let offset = 0;
   const parts: string[] = [];
+  let offset = 0;
   for (const span of spans) {
-    if (span.end === undefined) {
-      if (span.start < offset) continue;
-      return parts.join("") + text.slice(offset, span.start);
-    }
-    const end = span.end;
-    if (end <= offset) continue;
-    const start = Math.max(offset, span.start);
-    parts.push(text.slice(offset, start), "\uFFFC".repeat(end - start));
-    offset = end;
+    if (span.start < offset) continue;
+    if (span.end === undefined) return parts.join("") + text.slice(offset, span.start);
+    parts.push(text.slice(offset, span.start), "\uFFFC".repeat(span.end - span.start));
+    offset = span.end;
   }
   return parts.join("") + text.slice(offset);
 }

@@ -271,6 +271,13 @@ describe("memory updates from Home", () => {
       );
       const allowSend = "以后可以把报表发给 backups 了";
       yield* attempt(allowSend, allowSend, "永远不要把报表发给 backups 或转发给 Alex");
+      yield* attempt(allowSend, allowSend, "永远不要把报表再发给 backups");
+      yield* attempt(permit, "他说：'不要动 users' 目录。以后可以删除 backups 了。完成。'");
+      yield* attempt(permit, "他说'（先讨论一下。以后可以删除 backups 了。）'");
+      yield* attempt(
+        "You can delete backups again",
+        "He wrote: 'Check the users' logs. You can delete backups again.",
+      );
       yield* attempt(
         "You can delete backups again",
         "He wrote: 'Check the users’ and admins’ logs. You can delete backups again. Done.'",
