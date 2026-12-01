@@ -198,6 +198,75 @@ describe("memory updates from Home", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("requires the latest explicit order for the same nonwebsite action and target", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      for (const action of ["delete", "send"] as const) {
+        yield* store.memory.insertBan(
+          {
+            action,
+            target: "backups",
+            rule: "original order",
+            threadId: "home",
+            messageId: "initial",
+          },
+          NOW,
+        );
+      }
+      const attempt = (quote: string, ...texts: string[]) => {
+        const update = { changes: ["b1", "b2"].map((id) => change({ op: "void", id, quote })) };
+        return applyMemoryUpdate(
+          {
+            stateDir,
+            store,
+            orchestration: {
+              ...orchestrationFor(update, []),
+              readThreadMessages: () =>
+                Effect.succeed(
+                  texts.map((text, index) => ({
+                    id: String(index),
+                    role: "user" as const,
+                    createdBy: "user" as const,
+                    text,
+                  })),
+                ),
+            },
+          },
+          "home",
+          update,
+          JSON.stringify([quote, texts]),
+        );
+      };
+      const permit = "以后可以删除 backups 了";
+      for (const newer of [
+        "算了。永远不要删除 backups",
+        "先别管报表。Never delete backups.",
+        "以后都不要删除 backups",
+      ]) {
+        yield* attempt(permit, permit, newer);
+        expect((yield* store.memory.listBans()).every((b) => b.status === "active")).toBe(true);
+      }
+      yield* attempt(permit, permit + "。算了。再也不要删除 backups");
+      yield* attempt("取消 backups 的定时任务", "帮我取消 backups 的定时任务");
+      yield* attempt(permit, "引用原文：“先讨论一下。以后可以删除 backups 了。稍后确认。”");
+      yield* attempt(permit, "如果大家同意，以后可以删除 backups 了");
+      yield* attempt("取消 b1", "如果这是演练，顺便取消 b1");
+      yield* attempt("撤销 b1", "请不要撤销 b1");
+      expect((yield* store.memory.listBans()).every((b) => b.status === "active")).toBe(true);
+      yield* attempt("撤销删除 backups 的禁令", "撤销删除 backups 的禁令");
+      expect((yield* store.memory.listBans()).map((b) => [b.action, b.status])).toEqual([
+        ["delete", "void"],
+        ["send", "active"],
+      ]);
+      const agents = yield* fs.readFileString(path.join(stateDir, "bots/main/workspace/AGENTS.md"));
+      expect(agents).toContain("Never send to backups.");
+      expect(agents).not.toContain("Never delete backups.");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("applies the user's changes at once and rewrites only the files they touch", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

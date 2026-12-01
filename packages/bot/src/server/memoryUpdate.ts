@@ -5,7 +5,7 @@ import type { BotMemoryChange, BotMemoryUpdate } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
 import { findQuotedMessage, toTempItem } from "./handback.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
-import { explicitlyLiftsBan, isBanInstruction } from "./memoryBans.ts";
+import { lastMemoryBanOrder } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import { formatShortId, parseShortId, type MemoryItem } from "./memoryStore.ts";
 
@@ -109,8 +109,8 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
               message.createdAt < ban.createdAt) ||
             userMessages
               .slice(index + 1)
-              .some((later) => isBanInstruction(ban.action, later.text, ban.target)) ||
-            !explicitlyLiftsBan(ban, change.quote, message.text)
+              .some((later) => lastMemoryBanOrder(ban, later.text) === "ban") ||
+            lastMemoryBanOrder(ban, message.text, change.quote) !== "lift"
           ) {
             report.push(`${change.id} needs an explicit request to lift this ban`);
             continue;

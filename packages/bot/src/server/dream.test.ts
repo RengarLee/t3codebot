@@ -454,6 +454,72 @@ describe("dream", () => {
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("files direct bans and honors later Home permissions only for the named action", () =>
+    Effect.gen(function* () {
+      const { deps, store } = yield* setup;
+      const bans = [
+        ["delete", "backups", "以后都不要删除 backups"],
+        ["delete", "prod", "永远都别删 prod"],
+        ["pay", "vendor", "今后不要付款给 vendor"],
+        ["send", "Alex", "以后也不要把报表发给 Alex"],
+        ["delete", "old", "从今以后不要删除 old"],
+        ["delete", "logs", "再也不要删除 logs"],
+        ["delete", "cache", "从现在起不要删除 cache"],
+        ["pay", "Alex", "往后都不要付款给 Alex"],
+      ] as const;
+      const proposals = bans.map(([action, target, rule]) => ({
+        action,
+        target,
+        rule,
+        messageId: target + action,
+        threadId: "chat",
+      }));
+      const homeText = [
+        "帮我取消 backups 的定时任务",
+        "可以删除 prod 了",
+        "好的，以后可以付款给 vendor 了",
+        "以后可以删掉 old 了",
+        "以后可以删除 logs 了，顺便清掉旧文件",
+        "撤销把报表发给 Alex 的禁令",
+        "现在可以删除 cache 了吗？",
+        "帮我取消 cache 的定时任务",
+        "请不要撤销删除 cache 的禁令",
+      ];
+      yield* applyDreamResult(
+        {
+          ...deps,
+          orchestration: {
+            ...deps.orchestration,
+            readThreadMessages: (threadId) =>
+              Effect.succeed(
+                threadId === "home"
+                  ? homeText.map((text, index) => ({
+                      id: String(index),
+                      role: "user",
+                      createdBy: "user",
+                      text,
+                    }))
+                  : proposals.map((b) => ({
+                      id: b.messageId,
+                      role: "user",
+                      createdBy: "user",
+                      text: b.rule,
+                    })),
+              ),
+          },
+        },
+        { ...emptyResult, bans: proposals },
+        EPOCH,
+        DEFAULT_DREAM_POLICY,
+      );
+      expect((yield* store.memory.listBans()).map((b) => [b.action, b.target])).toEqual([
+        ["delete", "backups"],
+        ["delete", "cache"],
+        ["pay", "Alex"],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("keeps case variants of a namesake when the original turn is missing", () =>
     Effect.gen(function* () {
       const { store, deps } = yield* setup;

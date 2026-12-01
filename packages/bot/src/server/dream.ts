@@ -24,7 +24,7 @@ import {
 import { readOriginalTurn, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
-import { explicitlyLiftsBan, isBanInstruction } from "./memoryBans.ts";
+import { lastMemoryBanOrder } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import {
   formatShortId,
@@ -345,7 +345,6 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
         !home?.projectId ||
         !homeMessages ||
         !target ||
-        !isBanInstruction(ban.action, rule, target) ||
         known.some(
           (one) =>
             one.action === ban.action &&
@@ -366,16 +365,7 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
         (message) =>
           message.id === ban.messageId && message.role === "user" && message.createdBy === "user",
       );
-      if (
-        !said ||
-        !said.text
-          .split(/(?<=[。！？!?;；\n])|(?<=\.)\s+/u)
-          .some(
-            (sentence) =>
-              sentence.trim().replace(/[。.!！;；]$/u, "") === rule.replace(/[。.!！;；]$/u, ""),
-          )
-      )
-        continue;
+      if (!said || lastMemoryBanOrder(ban, said.text, rule) !== "ban") continue;
       const laterHome =
         ban.threadId === home.homeThreadId
           ? homeMessages.slice(homeMessages.findIndex((message) => message.id === said.id) + 1)
@@ -388,7 +378,7 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
           (message) =>
             message.role === "user" &&
             message.createdBy === "user" &&
-            explicitlyLiftsBan(ban, message.text, message.text),
+            lastMemoryBanOrder(ban, message.text) === "lift",
         )
       )
         continue;
