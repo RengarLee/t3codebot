@@ -11,6 +11,7 @@ import {
   SKILL_REVIEW_TITLE_PREFIX,
   type BotSessionReceipt,
 } from "../contracts.ts";
+import { syncHomeBans, type BanPolicyDeps } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -203,7 +204,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
+  bans?: BanPolicyDeps,
 ) {
+  if (event.type === "user_message") {
+    if (bans !== undefined) yield* syncHomeBans(bans, event.threadId);
+    return false;
+  }
   if (event.type === "thread_changed") {
     const homes = yield* deps.store.getHomesByBot();
     if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
@@ -393,10 +399,11 @@ export function startBotEventSyncWorker(
   deps: BotHomeDeps,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
+  bans?: BanPolicyDeps,
 ) {
   return deps.orchestration.subscribeThreadEvents().pipe(
     Stream.runForEach((event) =>
-      applyThreadLifecycleEvent(deps, event, review, delivery).pipe(
+      applyThreadLifecycleEvent(deps, event, review, delivery, bans).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
         ),

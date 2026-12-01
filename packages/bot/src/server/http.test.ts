@@ -28,6 +28,7 @@ import {
   listStateDirBots,
   parseBotYaml,
 } from "./registry.ts";
+import { openBotStore } from "./db.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 const decodeHealthResponse = Schema.decodeSync(BotHealthResponseSchema);
@@ -156,8 +157,9 @@ describe("bot server module", () => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
 
-      const main = yield* ensureMainBotInStateDir(stateDir);
+      const main = yield* ensureMainBotInStateDir(stateDir, store);
       expect(main).toMatchObject({ id: MAIN_BOT_ID });
       expect(main.path).toBe(path.join(stateDir, "bots", MAIN_BOT_ID));
 
@@ -171,7 +173,7 @@ describe("bot server module", () => {
         "@AGENTS.md\n",
       );
 
-      const again = yield* ensureMainBotInStateDir(stateDir);
+      const again = yield* ensureMainBotInStateDir(stateDir, store);
       expect(again.path).toBe(main.path);
 
       const listed = yield* listStateDirBots(stateDir);
@@ -192,7 +194,14 @@ describe("bot server module", () => {
           : Effect.void;
       };
       const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize })),
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize,
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+          }),
+        ),
         Layer.provide(nodeLayer),
       );
       const send = (path: string, init: { method?: string; token?: string; body?: unknown }) =>

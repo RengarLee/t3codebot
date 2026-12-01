@@ -54,7 +54,7 @@ describe("bot profile updates", () => {
       const host = makeHost();
       const deps = { stateDir, store, orchestration: host.orchestration };
 
-      yield* ensureMainBotInStateDir(stateDir);
+      yield* ensureMainBotInStateDir(stateDir, store);
       yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: "home", projectId: "proj-main" });
 
       const renamed = yield* updateBotProfile(deps, MAIN_BOT_ID, { name: "Chief of Staff" });
@@ -80,7 +80,7 @@ describe("bot profile updates", () => {
       const host = makeHost();
       const deps = { stateDir, store, orchestration: host.orchestration };
 
-      yield* ensureMainBotInStateDir(stateDir);
+      yield* ensureMainBotInStateDir(stateDir, store);
       yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: "home", projectId: "proj-main" });
 
       const updated = yield* updateBotProfile(deps, MAIN_BOT_ID, {

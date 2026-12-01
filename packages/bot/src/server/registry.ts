@@ -9,7 +9,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { MAIN_BOT_ID, type BotListResponse, type BotSummary } from "../contracts.ts";
-import type { BotHome } from "./db.ts";
+import type { BotHome, BotStoreShape } from "./db.ts";
 import { botSkillRoots } from "./skillRoots.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 import { renderBotFiles, renderMainBotInstructions, renderSessionLog } from "./template.ts";
@@ -326,10 +326,10 @@ export const writeFileIfChanged = Effect.fn("bot.writeFileIfChanged")(function* 
  */
 export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* (
   stateDir: string,
-  homesByBot?: ReadonlyMap<string, BotHome>,
+  store: Pick<BotStoreShape, "getHomesByBot" | "listActiveBans">,
 ) {
   const path = yield* Path.Path;
-  const { bots } = yield* listStateDirBots(stateDir, homesByBot);
+  const { bots } = yield* listStateDirBots(stateDir, yield* store.getHomesByBot());
   const main =
     bots.find((bot) => bot.id === MAIN_BOT_ID) ??
     (yield* createBotInStateDir(stateDir, {
@@ -339,7 +339,11 @@ export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* 
     }));
   yield* writeFileIfChanged(
     path.join(main.path, "workspace", "AGENTS.md"),
-    renderMainBotInstructions(botSkillRoots(path, main), yield* readStandingNotes(main.path)),
+    renderMainBotInstructions(
+      botSkillRoots(path, main),
+      yield* readStandingNotes(main.path),
+      yield* store.listActiveBans(),
+    ),
   );
   const sessionLog = path.join(main.path, "workspace", "SESSIONS.md");
   if (!(yield* isFile(sessionLog))) yield* writeFileIfChanged(sessionLog, renderSessionLog([]));

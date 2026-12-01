@@ -210,8 +210,8 @@ export const updateBotWorkingFolders = Effect.fn("bot.workingFolders.update")(fu
   const nextYaml = upsertYamlStringListField(currentYaml, "working_folders", workingFolders);
   yield* writeFileIfChanged(yamlPath, nextYaml);
 
+  yield* ensureMainBotInStateDir(deps.stateDir, deps.store);
   const refreshedHomes = yield* deps.store.getHomesByBot();
-  yield* ensureMainBotInStateDir(deps.stateDir, refreshedHomes);
 
   const updated = (yield* listStateDirBots(deps.stateDir, refreshedHomes)).bots.find(
     (candidate) => candidate.id === botId,

@@ -47,7 +47,7 @@ const setup = Effect.fn("test.setup")(function* (
   const stateDir = yield* fs.makeTempDirectoryScoped();
   const sqlitePath = path.join(stateDir, "bots", "bots.sqlite");
   const store = yield* openBotStore(sqlitePath);
-  yield* ensureMainBotInStateDir(stateDir);
+  yield* ensureMainBotInStateDir(stateDir, store);
   yield* createBotInStateDir(stateDir, { name: "Helper", id: "helper" });
   yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: "main-home", projectId: "p-main" });
   yield* store.upsertHome("helper", { homeThreadId: null, projectId: "p-helper" });
@@ -188,7 +188,7 @@ describe("cross-session standing memory", () => {
       const path = yield* Path.Path;
       const agents = path.join(fixture.stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md");
       const reopened = yield* openBotStore(fixture.sqlitePath);
-      yield* ensureMainBotInStateDir(fixture.stateDir);
+      yield* ensureMainBotInStateDir(fixture.stateDir, reopened);
       expect(yield* fs.readFileString(agents)).toContain("Prefers Chinese responses.");
       const revisions = yield* reopened.listMemoryRevisions("shared", 50);
       const original = revisions.find((entry) => entry.content === "");
@@ -200,7 +200,7 @@ describe("cross-session standing memory", () => {
         expectedVersion: current.version,
         revision: original.revision,
       });
-      yield* ensureMainBotInStateDir(fixture.stateDir);
+      yield* ensureMainBotInStateDir(fixture.stateDir, reopened);
       expect(yield* fs.readFileString(agents)).not.toContain("Prefers Chinese responses.");
       fixture.addChat("t1", [
         { id: "pref2", role: "user", createdBy: "user", text: "Always answer in Chinese." },
@@ -219,7 +219,7 @@ describe("cross-session standing memory", () => {
         memory: [{ op: "add", scope: "user", old: "", text: "Prefers Chinese responses." }],
       });
       yield* fixture.review.idle;
-      yield* ensureMainBotInStateDir(fixture.stateDir);
+      yield* ensureMainBotInStateDir(fixture.stateDir, reopened);
       expect(yield* fs.readFileString(agents)).toContain("Prefers French responses.");
       expect(yield* fs.readFileString(agents)).not.toContain("Prefers Chinese responses.");
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

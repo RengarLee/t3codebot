@@ -8,7 +8,9 @@ import {
   BotSchedulesResponseSchema,
 } from "../contracts.ts";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -33,6 +35,7 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
+import { checkBotPermission, type BanPolicyDeps } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
@@ -123,15 +126,26 @@ export const botHttpRoutesLayer = Layer.unwrap(
     // Concurrent first requests must not write the main bot's directory twice.
     const mainBotLock = yield* Semaphore.make(1);
     const ensureMainBot = mainBotLock
-      .withPermits(1)(
-        store
-          .getHomesByBot()
-          .pipe(Effect.flatMap((homes) => ensureMainBotInStateDir(stateDir, homes))),
-      )
+      .withPermits(1)(ensureMainBotInStateDir(stateDir, store))
       .pipe(
         Effect.asVoid,
         Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
       );
+    const bans: BanPolicyDeps | null =
+      homeDeps === null
+        ? null
+        : {
+            store,
+            lock: yield* Semaphore.make(1),
+            orchestration: homeDeps.orchestration,
+            postNotice: host.postNotice,
+            refreshInstructions: ensureMainBot.pipe(
+              Effect.provide(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),
+            ),
+          };
+    if (bans !== null) {
+      yield* host.registerToolGuard((input) => checkBotPermission(bans, input).pipe(Effect.orDie));
+    }
     yield* ensureMainBot;
 
     for (const bot of (yield* listStateDirBots(stateDir)).bots) {
@@ -182,7 +196,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       );
       const notices = yield* makeHomeNoticeDelivery(homeDeps);
       yield* notices.start;
-      yield* startBotEventSyncWorker(homeDeps, skillReview, notices);
+      yield* startBotEventSyncWorker(homeDeps, skillReview, notices, bans ?? undefined);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))

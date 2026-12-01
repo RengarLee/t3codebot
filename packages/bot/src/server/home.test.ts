@@ -101,7 +101,7 @@ describe("bot Home", () => {
         expect(relaunched.projectId).toBe(first.projectId);
         expect((yield* store.getHome(bot.id))?.homeThreadId).toBe(relaunched.homeThreadId);
 
-        yield* ensureMainBotInStateDir(stateDir);
+        yield* ensureMainBotInStateDir(stateDir, store);
         yield* ensureBotHome(deps, MAIN_BOT_ID);
         expect(host.launches.at(-1)?.title).toBe("Home");
 

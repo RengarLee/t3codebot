@@ -75,6 +75,7 @@ for (const fixture of cases) {
               sharedDir: "/home/user/shared/skills",
             },
             { instructions: "", memory: "", user: "- Always answer in Chinese.\n" },
+            [],
           ) +
           "\nUser: [Bot session] " +
           fixture.text

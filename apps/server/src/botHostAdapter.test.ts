@@ -24,6 +24,30 @@ const message = (fields: Record<string, unknown>) =>
   ({ streaming: false, ...fields }) as unknown as OrchestrationV2ConversationMessage;
 
 describe("bot host adapter", () => {
+  it("delivers a person's finished words without waiting for their provider to start", () => {
+    const base = {
+      type: "message.updated" as const,
+      id: EventId.make("e"),
+      threadId: ThreadId.make("home"),
+      occurredAt: DateTime.makeUnsafe(0),
+    };
+    const words = { id: "m", role: "user", text: "可以打开 example.com 了" };
+    expect(mapDomainEvent({ ...base, payload: message({ ...words, createdBy: "user" }) })).toEqual({
+      type: "user_message",
+      threadId: "home",
+      messageId: "m",
+      text: words.text,
+    });
+    expect(
+      mapDomainEvent({ ...base, payload: message({ ...words, createdBy: "agent" }) }),
+    ).toBeNull();
+    expect(
+      mapDomainEvent({
+        ...base,
+        payload: message({ ...words, createdBy: "user", streaming: true }),
+      }),
+    ).toBeNull();
+  });
   it.effect(
     "reads cross-project creation chains, preserves the original sender, and pages history",
     () =>

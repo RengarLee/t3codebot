@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Isolated bot SQLite store backed by built-in node:sqlite.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -112,6 +113,22 @@ export interface BotSessionReceiptRecord extends BotSessionReceipt {
   readonly threadId: string;
   readonly receivedAt: string;
 }
+
+export type BotBanAction = "open_url" | "delete" | "send" | "pay";
+
+/** A hard ban in the user's own words. Lifting one voids it; rows are never deleted. */
+export interface BotBan {
+  readonly id: string;
+  readonly action: BotBanAction;
+  readonly target: string;
+  readonly rule: string;
+  readonly status: "active" | "void";
+  readonly threadId: string | null;
+  readonly messageId: string | null;
+  readonly createdAt: string;
+}
+
+export type NewBotBan = Pick<BotBan, "action" | "target" | "rule" | "threadId" | "messageId">;
 
 const HomeNoticeRow = Schema.Struct({
   id: Schema.String,
@@ -253,6 +270,12 @@ export interface BotStoreShape {
     scopeKey: string,
     limit: number,
   ) => Effect.Effect<ReadonlyArray<MemoryRevisionRecord>, BotStoreError>;
+  /** Oldest first. */
+  readonly listActiveBans: () => Effect.Effect<ReadonlyArray<BotBan>, BotStoreError>;
+  /** Null, writing nothing, when an active ban with the same action and target exists. */
+  readonly addBan: (input: NewBotBan) => Effect.Effect<BotBan | null, BotStoreError>;
+  /** Marks active bans void and returns how many changed. */
+  readonly voidBans: (ids: ReadonlyArray<string>) => Effect.Effect<number, BotStoreError>;
   readonly getSkillReviewSettings: () => Effect.Effect<SkillReviewSettings, BotStoreError>;
   readonly setSkillReviewSettings: (
     settings: SkillReviewSettings,
@@ -471,6 +494,23 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       CREATE INDEX idx_bot_home_notices_thread ON bot_home_notices (thread_id);
     `,
   },
+  {
+    version: 10,
+    name: "bans",
+    sql: `
+      CREATE TABLE IF NOT EXISTS bot_bans (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL CHECK (action IN ('open_url', 'delete', 'send', 'pay')),
+        target TEXT NOT NULL,
+        rule TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'void')),
+        thread_id TEXT,
+        message_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_bans_status ON bot_bans (status);
+    `,
+  },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
@@ -569,6 +609,9 @@ function mapMemoryRevisionRow(row: RawMemoryRevisionRow): MemoryRevisionRecord {
     createdAt: row.created_at,
   };
 }
+
+const BAN_COLUMNS = `id, action, target, rule, status, thread_id AS "threadId",
+  message_id AS "messageId", created_at AS "createdAt"`;
 
 const SKILL_SUGGESTION_COLUMNS = `id, scope_key, skill, action, signal, message, thread_id, bot_id,
   status, created_at, decided_at`;
@@ -1177,6 +1220,57 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           .all(scopeKey, limit) as unknown as ReadonlyArray<RawMemoryRevisionRow>;
         return rows.map(mapMemoryRevisionRow);
       }),
+
+    listActiveBans: () =>
+      tryOp(
+        "listActiveBans",
+        () =>
+          db
+            .prepare(
+              `SELECT ${BAN_COLUMNS} FROM bot_bans WHERE status = 'active' ORDER BY created_at, rowid`,
+            )
+            .all() as unknown as ReadonlyArray<BotBan>,
+      ),
+
+    addBan: Effect.fn("bot.db.addBan")(function* (input) {
+      const createdAt = yield* currentIsoNow;
+      return yield* tryOp("addBan", () => {
+        const ban: BotBan = { id: NodeCrypto.randomUUID(), ...input, status: "active", createdAt };
+        const { changes } = db
+          .prepare(
+            `INSERT INTO bot_bans
+               (id, action, target, rule, status, thread_id, message_id, created_at)
+             SELECT ?, ?, ?, ?, 'active', ?, ?, ?
+             WHERE NOT EXISTS (
+               SELECT 1 FROM bot_bans WHERE status = 'active' AND action = ? AND target = ?
+             )`,
+          )
+          .run(
+            ban.id,
+            ban.action,
+            ban.target,
+            ban.rule,
+            ban.threadId,
+            ban.messageId,
+            createdAt,
+            ban.action,
+            ban.target,
+          );
+        return changes === 0 ? null : ban;
+      });
+    }),
+
+    voidBans: (ids) =>
+      tryOp("voidBans", () =>
+        Number(
+          db
+            .prepare(
+              `UPDATE bot_bans SET status = 'void'
+                WHERE status = 'active' AND id IN (SELECT value FROM json_each(?))`,
+            )
+            .run(JSON.stringify(ids)).changes,
+        ),
+      ),
 
     getSkillReviewSettings: () =>
       tryOp("getSkillReviewSettings", () => {

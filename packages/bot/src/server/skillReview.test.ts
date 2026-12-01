@@ -65,7 +65,7 @@ const setup = Effect.fn("test.setup")(function* (
   const stateDir = yield* fs.makeTempDirectoryScoped();
   const sqlitePath = path.join(stateDir, "bots", "bots.sqlite");
   const store = yield* openBotStore(sqlitePath);
-  yield* ensureMainBotInStateDir(stateDir);
+  yield* ensureMainBotInStateDir(stateDir, store);
   yield* createBotInStateDir(stateDir, { name: "Helper", id: "helper" });
   yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: "main-home", projectId: "p-main" });
   yield* store.upsertHome("helper", { homeThreadId: null, projectId: "p-helper" });

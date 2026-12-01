@@ -12,6 +12,10 @@
       "types": "./src/contracts.ts",
       "import": "./src/contracts.ts"
     },
+    "./server/banGuard": {
+      "types": "./src/server/banGuard.ts",
+      "import": "./src/server/banGuard.ts"
+    },
     "./server/db": {
       "types": "./src/server/db.ts",
       "import": "./src/server/db.ts"

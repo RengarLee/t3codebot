@@ -87,8 +87,8 @@ export const updateBotProfile = Effect.fn("bot.profile.update")(function* (
   );
   yield* writeFileIfChanged(yamlPath, nextYaml);
 
+  yield* ensureMainBotInStateDir(deps.stateDir, deps.store);
   const refreshedHomes = yield* deps.store.getHomesByBot();
-  yield* ensureMainBotInStateDir(deps.stateDir, refreshedHomes);
 
   const updated = (yield* listStateDirBots(deps.stateDir, refreshedHomes)).bots.find(
     (candidate) => candidate.id === botId,
