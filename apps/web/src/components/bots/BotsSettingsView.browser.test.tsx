@@ -5,6 +5,8 @@ import type {
   BotUpdateProfileRequest,
 } from "@t3tools/bot/contracts";
 import { expect, it, vi } from "vite-plus/test";
+import type { BotApiClientOptions } from "@t3tools/bot/web/apiClient";
+import type { ReactNode } from "react";
 
 let currentBots: BotSummary[] = [];
 const updateWorkingFoldersMock = vi.fn(
@@ -30,7 +32,8 @@ const updateProfileMock = vi.fn(async (botId: string, input: BotUpdateProfileReq
 
 const EMPTY_MEMORY: BotMemoryView = { facts: [], notes: [], domains: [], bans: [] };
 let currentMemory: BotMemoryView = EMPTY_MEMORY;
-const fetchMemoryMock = vi.fn(async () => currentMemory);
+const fetchMemoryMock = vi.fn(async (_options?: BotApiClientOptions) => currentMemory);
+const ensureHomeMock = vi.fn<typeof import("@t3tools/bot/web/apiClient").ensureBotHome>();
 const readFileMock = vi.fn(async (_botId: string, path: BotFilePath) => ({
   file: { path, content: "", version: null },
 }));
@@ -43,12 +46,29 @@ vi.mock(import("@t3tools/bot/web/apiClient"), async (importOriginal) => ({
   updateBotWorkingFolders: (...args: Parameters<typeof updateWorkingFoldersMock>) =>
     updateWorkingFoldersMock(...args),
   updateBotProfile: (...args: Parameters<typeof updateProfileMock>) => updateProfileMock(...args),
-  fetchBotMemory: () => fetchMemoryMock(),
+  fetchBotMemory: (options) => fetchMemoryMock(options),
+  ensureBotHome: (...args) => ensureHomeMock(...args),
   readBotFile: (...args: Parameters<typeof readFileMock>) => readFileMock(...args),
 }));
 
 import { BotsSettingsView } from "@t3tools/bot/web/BotsSettingsView";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
+import { BotsSettingsPanel } from "../settings/BotsSettingsPanel";
+
+let machine = "a";
+let connected = true;
+vi.mock("../settings/SettingsScopeContext", () => ({
+  useSettingsScope: () => ({
+    environment: { environmentId: machine, entry: { target: { _tag: "DirectConnectionTarget" } } },
+  }),
+}));
+vi.mock("../../state/environments", () => ({
+  useEnvironmentHttpBaseUrl: (id: string) => (connected ? `https://${id}.test` : null),
+}));
+vi.mock("../settings/settingsLayout", () => ({
+  SettingsPageContainer: ({ children }: { children: ReactNode }) => children,
+  SettingsRow: () => null,
+}));
 
 function resetFixture() {
   updateWorkingFoldersMock.mockClear();
@@ -153,7 +173,15 @@ it("shows what the bot remembers, read-only, and returns to the detail", async (
   currentMemory = {
     facts: [
       { ...entry, id: "f-tea", entity: "Alex", text: "Prefers green tea", threadId: "thread-1" },
-      { ...entry, id: "f-city", entity: "Alex", text: "Lives in Berlin", domains: ["home"] },
+      {
+        ...entry,
+        id: "f-city",
+        entity: "Alex",
+        text: "Lives in Berlin",
+        source: "external",
+        uses: 2,
+        domains: ["home"],
+      },
       { ...entry, id: "f-ship", entity: "Acme", text: "Ships on Fridays" },
     ],
     notes: [
@@ -177,7 +205,7 @@ it("shows what the bot remembers, read-only, and returns to the detail", async (
         target: "any shop",
         rule: "Never pay without asking",
         status: "active",
-        threadId: null,
+        threadId: "ban-thread",
         createdAt: "2026-11-02T00:00:00Z",
       },
       {
@@ -207,7 +235,7 @@ it("shows what the bot remembers, read-only, and returns to the detail", async (
   const alex = screen.getByTestId("bot-memory-entity-Alex");
   await expect.element(alex.getByText("Prefers green tea")).toBeVisible();
   await expect.element(alex.getByText("Lives in Berlin")).toBeVisible();
-  await expect.element(alex.getByText("Not used yet · home")).toBeVisible();
+  await expect.element(alex.getByText("External source · Uses: 2 · home")).toBeVisible();
   await expect
     .element(screen.getByTestId("bot-memory-entity-Acme").getByText("Ships on Fridays"))
     .toBeVisible();
@@ -237,6 +265,8 @@ it("shows what the bot remembers, read-only, and returns to the detail", async (
 
   await screen.getByTestId("bot-memory-facts").getByRole("button", { name: "Source chat" }).click();
   expect(onOpenThread).toHaveBeenCalledWith("thread-1");
+  await bans.getByRole("button", { name: "Source chat" }).click();
+  expect(onOpenThread).toHaveBeenLastCalledWith("ban-thread");
 
   await screen.getByTestId("bot-memory-back").click();
   await expect.element(screen.getByTestId("bot-detail-main")).toBeVisible();
@@ -253,4 +283,56 @@ it("shows one friendly line when nothing is remembered yet", async () => {
   await expect.element(screen.getByTestId("bot-memory-empty")).toBeVisible();
   await expect.element(screen.getByTestId("bot-memory-facts")).not.toBeInTheDocument();
   expect(fetchMemoryMock).toHaveBeenCalledTimes(1);
+});
+
+it("switches memory and source navigation to the selected environment and ignores a late Home response", async () => {
+  resetFixture();
+  machine = "a";
+  connected = true;
+  fetchMemoryMock.mockImplementation(async (options) => ({
+    ...EMPTY_MEMORY,
+    notes: [
+      { ...entry, id: "n1", text: `Note from ${options?.httpBaseUrl}`, threadId: "shared-thread" },
+    ],
+  }));
+  const home = Promise.withResolvers<Awaited<ReturnType<typeof ensureHomeMock>>>();
+  ensureHomeMock.mockReturnValueOnce(home.promise);
+  await using screen = await render(<BotsSettingsPanel />);
+  const openMemory = async () => {
+    await screen.getByTestId("settings-bot-row-main").click();
+    await screen.getByTestId("bot-memory-open").click();
+  };
+  await openMemory();
+  await expect.element(screen.getByText("Note from https://a.test")).toBeVisible();
+  await screen.getByRole("button", { name: "Open Home" }).click();
+  await expect.element(screen.getByRole("button", { name: "Open Home" })).toBeDisabled();
+
+  machine = "b";
+  connected = false;
+  await screen.rerender(<BotsSettingsPanel />);
+  await expect.element(screen.getByTestId("bot-memory-view")).not.toBeInTheDocument();
+  expect(fetchMemoryMock).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    home.resolve({
+      home: {
+        botId: "main",
+        homeThreadId: "a-home",
+        projectId: "proj-main",
+        updatedAt: entry.updatedAt,
+      },
+    });
+    await home.promise;
+  });
+  expect(screen.router?.state.location.pathname).toBe("/");
+
+  connected = true;
+  await screen.rerender(<BotsSettingsPanel />);
+  await openMemory();
+  await expect.element(screen.getByText("Note from https://b.test")).toBeVisible();
+  await expect.element(screen.getByText("Note from https://a.test")).not.toBeInTheDocument();
+  ensureHomeMock.mockRejectedValueOnce(new Error("Forbidden"));
+  await screen.getByRole("button", { name: "Open Home" }).click();
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Couldn't open Home");
+  await screen.getByRole("button", { name: "Source chat" }).click();
+  await expect.poll(() => screen.router?.state.location.pathname).toBe("/b/shared-thread");
 });

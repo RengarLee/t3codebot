@@ -31,8 +31,8 @@ function stringList(value: unknown): ReadonlyArray<string> {
   }
 }
 
-const memoryEntry = (row: Row) => ({
-  id: row.id,
+const memoryEntry = (row: Row, prefix: "f" | "n") => ({
+  id: `${prefix}${row.id}`,
   text: row.text,
   domains: stringList(row.domains_json),
   source: row.source,
@@ -63,6 +63,8 @@ export function readBotMemoryView(sqlitePath: string): Effect.Effect<BotMemoryVi
     (db) =>
       Effect.try({
         try: () => {
+          db.exec("PRAGMA busy_timeout = 5000");
+          db.exec("BEGIN");
           const present = new Set(
             db
               .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -72,8 +74,11 @@ export function readBotMemoryView(sqlitePath: string): Effect.Effect<BotMemoryVi
           const read = (table: keyof typeof QUERIES): ReadonlyArray<Row> =>
             present.has(table) ? db.prepare(QUERIES[table]).all() : [];
           return {
-            facts: read("bot_facts").map((row) => ({ ...memoryEntry(row), entity: row.entity })),
-            notes: read("bot_notes").map(memoryEntry),
+            facts: read("bot_facts").map((row) => ({
+              ...memoryEntry(row, "f"),
+              entity: row.entity,
+            })),
+            notes: read("bot_notes").map((row) => memoryEntry(row, "n")),
             domains: read("bot_domains").map((row) => ({
               name: row.name,
               about: row.about,
@@ -82,7 +87,7 @@ export function readBotMemoryView(sqlitePath: string): Effect.Effect<BotMemoryVi
               updatedAt: row.updated_at,
             })),
             bans: read("bot_bans").map((row) => ({
-              id: row.id,
+              id: `b${row.id}`,
               action: row.action,
               target: row.target,
               rule: row.rule,

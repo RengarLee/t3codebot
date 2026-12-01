@@ -14,21 +14,21 @@ import { readBotMemoryView } from "./memoryView.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 
-const ENTRY_COLUMNS = `text TEXT, domains_json TEXT, source TEXT, status TEXT, superseded_by TEXT,
+const ENTRY_COLUMNS = `text TEXT, domains_json TEXT, source TEXT, status TEXT, superseded_by INTEGER,
   pinned INTEGER, uses INTEGER, last_used_at TEXT, thread_id TEXT, message_id TEXT,
   created_at TEXT, updated_at TEXT`;
 
 const MEMORY_DDL = [
-  `CREATE TABLE bot_facts (id TEXT PRIMARY KEY, entity TEXT, ${ENTRY_COLUMNS})`,
-  `CREATE TABLE bot_notes (id TEXT PRIMARY KEY, ${ENTRY_COLUMNS})`,
+  `CREATE TABLE bot_facts (id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT, ${ENTRY_COLUMNS})`,
+  `CREATE TABLE bot_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, ${ENTRY_COLUMNS})`,
   `CREATE TABLE bot_domains (name TEXT PRIMARY KEY, about TEXT, aliases_json TEXT,
     archived INTEGER, updated_at TEXT)`,
-  `CREATE TABLE bot_bans (id TEXT PRIMARY KEY, action TEXT, target TEXT, rule TEXT, status TEXT,
+  `CREATE TABLE bot_bans (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, target TEXT, rule TEXT, status TEXT,
     thread_id TEXT, message_id TEXT, created_at TEXT)`,
 ];
 
 type Entry = readonly [
-  id: string,
+  id: number,
   text: string,
   domainsJson: string | null,
   source: string,
@@ -43,7 +43,7 @@ type Entry = readonly [
 const facts: ReadonlyArray<readonly [entity: string, ...Entry]> = [
   [
     "Alex",
-    "f-tea",
+    1,
     "Prefers green tea",
     '["home"]',
     "user",
@@ -56,7 +56,7 @@ const facts: ReadonlyArray<readonly [entity: string, ...Entry]> = [
   ],
   [
     "Alex",
-    "f-city",
+    2,
     "Lives in Berlin",
     "not json",
     "inferred",
@@ -69,7 +69,7 @@ const facts: ReadonlyArray<readonly [entity: string, ...Entry]> = [
   ],
   [
     "Acme",
-    "f-ship",
+    3,
     "Ships on Fridays",
     '["work"]',
     "external",
@@ -82,7 +82,7 @@ const facts: ReadonlyArray<readonly [entity: string, ...Entry]> = [
   ],
   [
     "Alex",
-    "f-void",
+    4,
     "Lives in Paris",
     "[]",
     "user",
@@ -96,20 +96,9 @@ const facts: ReadonlyArray<readonly [entity: string, ...Entry]> = [
 ];
 
 const notes: ReadonlyArray<Entry> = [
+  [1, "Keep replies short", "[]", "user", "active", 1, 0, null, null, "2026-11-10T00:00:00Z"],
   [
-    "n-pinned",
-    "Keep replies short",
-    "[]",
-    "user",
-    "active",
-    1,
-    0,
-    null,
-    null,
-    "2026-11-10T00:00:00Z",
-  ],
-  [
-    "n-temp",
+    2,
     "Draft is due Friday",
     '["work", 7]',
     "inferred",
@@ -121,7 +110,7 @@ const notes: ReadonlyArray<Entry> = [
     "2026-11-25T00:00:00Z",
   ],
   [
-    "n-archived",
+    3,
     "Used to prefer tabs",
     null,
     "user",
@@ -132,18 +121,7 @@ const notes: ReadonlyArray<Entry> = [
     null,
     "2026-11-01T00:00:00Z",
   ],
-  [
-    "n-active",
-    "Likes weekly summaries",
-    "[]",
-    "user",
-    "active",
-    0,
-    0,
-    null,
-    null,
-    "2026-11-28T00:00:00Z",
-  ],
+  [4, "Likes weekly summaries", "[]", "user", "active", 0, 0, null, null, "2026-11-28T00:00:00Z"],
 ];
 
 function seed(sqlitePath: string, extra: ReadonlyArray<string> = []) {
@@ -163,9 +141,9 @@ function seed(sqlitePath: string, extra: ReadonlyArray<string> = []) {
       ('old-band', 'A band I left', '["gigs"]', 1, '2026-11-02T00:00:00Z'),
       ('home', 'Family and the flat', '{}', 0, '2026-11-03T00:00:00Z')`);
     db.exec(`INSERT INTO bot_bans VALUES
-      ('b-url', 'open_url', 'ads.test', 'Never open that site', 'active', 'thread-3', 'm', '2026-11-01T00:00:00Z'),
-      ('b-delete', 'delete', '~/photos', 'Do not delete my photos', 'void', NULL, NULL, '2026-11-20T00:00:00Z'),
-      ('b-wire', 'wire', 'bank', 'Never wire money', 'active', NULL, NULL, '2026-11-15T00:00:00Z')`);
+      (1, 'open_url', 'ads.test', 'Never open that site', 'active', 'thread-3', 'm', '2026-11-01T00:00:00Z'),
+      (2, 'delete', '~/photos', 'Do not delete my photos', 'void', NULL, NULL, '2026-11-20T00:00:00Z'),
+      (3, 'wire', 'bank', 'Never wire money', 'active', NULL, NULL, '2026-11-15T00:00:00Z')`);
     for (const statement of extra) db.exec(statement);
   } finally {
     db.close();
@@ -199,7 +177,7 @@ describe("bot memory view", () => {
       const view = yield* readBotMemoryView(sqlitePath);
       expect(view.facts).toEqual([
         {
-          id: "f-city",
+          id: "f2",
           entity: "Alex",
           text: "Lives in Berlin",
           domains: [],
@@ -213,7 +191,7 @@ describe("bot memory view", () => {
           updatedAt: "2026-11-20T00:00:00Z",
         },
         {
-          id: "f-tea",
+          id: "f1",
           entity: "Alex",
           text: "Prefers green tea",
           domains: ["home"],
@@ -227,7 +205,7 @@ describe("bot memory view", () => {
           updatedAt: "2026-11-02T00:00:00Z",
         },
         {
-          id: "f-ship",
+          id: "f3",
           entity: "Acme",
           text: "Ships on Fridays",
           domains: ["work"],
@@ -242,10 +220,10 @@ describe("bot memory view", () => {
         },
       ]);
       expect(view.notes.map((note) => [note.id, note.status, note.pinned, note.domains])).toEqual([
-        ["n-pinned", "active", true, []],
-        ["n-temp", "temp", false, ["work"]],
-        ["n-active", "active", false, []],
-        ["n-archived", "archived", true, []],
+        ["n1", "active", true, []],
+        ["n2", "temp", false, ["work"]],
+        ["n4", "active", false, []],
+        ["n3", "archived", true, []],
       ]);
       expect(view.notes[1]).toMatchObject({ uses: 2, threadId: "thread-2", source: "inferred" });
       expect(view.domains).toEqual([
@@ -273,7 +251,7 @@ describe("bot memory view", () => {
       ]);
       expect(view.bans).toEqual([
         {
-          id: "b-wire",
+          id: "b3",
           action: "wire",
           target: "bank",
           rule: "Never wire money",
@@ -282,7 +260,7 @@ describe("bot memory view", () => {
           createdAt: "2026-11-15T00:00:00Z",
         },
         {
-          id: "b-url",
+          id: "b1",
           action: "open_url",
           target: "ads.test",
           rule: "Never open that site",
@@ -291,7 +269,7 @@ describe("bot memory view", () => {
           createdAt: "2026-11-01T00:00:00Z",
         },
         {
-          id: "b-delete",
+          id: "b2",
           action: "delete",
           target: "~/photos",
           rule: "Do not delete my photos",
@@ -309,7 +287,7 @@ describe("bot memory view", () => {
       const path = yield* Path.Path;
       const sqlitePath = path.join(yield* fs.makeTempDirectoryScoped(), "bots.sqlite");
       seed(sqlitePath, [
-        `INSERT INTO bot_bans VALUES ('b-bad', 'send', 'x', 'y', 'pending', NULL, NULL, '2026-11-01')`,
+        `INSERT INTO bot_bans VALUES (4, 'send', 'x', 'y', 'pending', NULL, NULL, '2026-11-01')`,
       ]);
 
       const error = yield* Effect.flip(readBotMemoryView(sqlitePath));

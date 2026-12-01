@@ -88,40 +88,27 @@ export function subscribeBotsServerStateChanged(listener: () => void): () => voi
   };
 }
 
-/** How a server accepts this client: the browser's session cookie, or a bearer token. */
-export type BotHttpAuthorization =
-  | { readonly _tag: "Cookie" }
-  | { readonly _tag: "Bearer"; readonly token: string };
+type BotHttpFetch = (
+  baseUrl: string | null,
+  input: RequestInfo | URL,
+  init?: RequestInit,
+) => Promise<Response>;
 
-let resolveBotHttpAuthorization = (_httpBaseUrl: string | null): BotHttpAuthorization => ({
-  _tag: "Cookie",
-});
+let fetchFromServer: BotHttpFetch | undefined;
 
-/** The host names each server's credential; bot views pass only that server's base URL. */
-export function configureBotHttpAuthorization(
-  resolve: (httpBaseUrl: string | null) => BotHttpAuthorization,
-): void {
-  resolveBotHttpAuthorization = resolve;
+export function configureBotHttpFetch(fetch: BotHttpFetch): void {
+  fetchFromServer = fetch;
 }
 
-/** Resolved per request so a rotated token is never stale. */
 function botHttpLayer(httpBaseUrl: string | null | undefined) {
-  const authorization = resolveBotHttpAuthorization(httpBaseUrl?.trim() || null);
-  if (authorization._tag === "Cookie") {
-    return Layer.merge(
-      FetchHttpClient.layer,
-      Layer.succeed(FetchHttpClient.RequestInit, { credentials: "include" }),
-    );
-  }
+  const fetch = fetchFromServer;
   return Layer.merge(
-    Layer.effect(
-      HttpClient.HttpClient,
-      Effect.map(
-        HttpClient.HttpClient,
-        HttpClient.mapRequest(HttpClientRequest.bearerToken(authorization.token)),
-      ),
-    ).pipe(Layer.provide(FetchHttpClient.layer)),
-    Layer.succeed(FetchHttpClient.RequestInit, { credentials: "omit" }),
+    FetchHttpClient.layer,
+    fetch
+      ? Layer.succeed(FetchHttpClient.Fetch, (input, init) =>
+          fetch(httpBaseUrl ?? null, input, init),
+        )
+      : Layer.succeed(FetchHttpClient.RequestInit, { credentials: "include" }),
   );
 }
 
@@ -179,6 +166,7 @@ export function fetchBotReceipts(httpBaseUrl: string | null | undefined, signal:
 export function ensureBotHome(
   botId: string,
   options?: BotApiClientOptions,
+  signal?: AbortSignal,
 ): Promise<BotEnsureHomeResponse> {
   const route = `${BOT_HOME_ROUTE_PREFIX}/${encodeURIComponent(botId)}`;
   return Effect.runPromise(
@@ -187,6 +175,7 @@ export function ensureBotHome(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(BotEnsureHomeResponseSchema)),
       Effect.provide(botHttpLayer(options?.httpBaseUrl)),
     ),
+    { signal },
   );
 }
 

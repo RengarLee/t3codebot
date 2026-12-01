@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off - display-only relative times in a React view, outside any Effect runtime.
-import { useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 
 import type { BotMemoryBan, BotMemoryFact, BotMemoryNote } from "../contracts.ts";
 import { fetchBotMemory } from "./apiClient.ts";
@@ -20,6 +20,8 @@ export interface BotMemoryViewProps {
   readonly t: BotTranslator;
   readonly onBack: () => void;
   readonly onOpenHome: () => void;
+  readonly openingHome: boolean;
+  readonly homeFailed: boolean;
   readonly onOpenThread: (threadId: string) => void;
 }
 
@@ -77,6 +79,27 @@ function MemorySection({
   );
 }
 
+function SourceChat({
+  threadId,
+  t,
+  onOpenThread,
+}: {
+  readonly threadId: string | null;
+  readonly t: BotTranslator;
+  readonly onOpenThread: (threadId: string) => void;
+}) {
+  if (threadId === null) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenThread(threadId)}
+      className="cursor-pointer font-medium text-foreground underline-offset-2 hover:underline"
+    >
+      {t("bots.memory.sourceChat")}
+    </button>
+  );
+}
+
 function EntryRow({
   entry,
   nowMs,
@@ -91,13 +114,7 @@ function EntryRow({
   readonly onOpenThread: (threadId: string) => void;
 }) {
   const used =
-    entry.uses > 0 && entry.lastUsedAt !== null
-      ? t("bots.memory.used", {
-          count: entry.uses,
-          time: formatSkillTime(entry.lastUsedAt, nowMs, locale),
-        })
-      : t("bots.memory.unused");
-  const threadId = entry.threadId;
+    entry.uses > 0 ? t("bots.memory.used", { count: entry.uses }) : t("bots.memory.unused");
   return (
     <div className={ROW_CLASS}>
       <div className="flex min-w-0 flex-wrap items-start gap-2">
@@ -108,23 +125,30 @@ function EntryRow({
       </div>
       <div className={META_CLASS}>
         <span className="min-w-0 break-words">
-          {entry.domains.length > 0 ? `${used} · ${entry.domains.join(", ")}` : used}
+          {[
+            t(`bots.memory.source.${entry.source}`),
+            used,
+            entry.lastUsedAt && formatSkillTime(entry.lastUsedAt, nowMs, locale),
+            entry.domains.join(", "),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
-        {threadId !== null ? (
-          <button
-            type="button"
-            onClick={() => onOpenThread(threadId)}
-            className="cursor-pointer font-medium text-foreground underline-offset-2 hover:underline"
-          >
-            {t("bots.memory.sourceChat")}
-          </button>
-        ) : null}
+        <SourceChat threadId={entry.threadId} t={t} onOpenThread={onOpenThread} />
       </div>
     </div>
   );
 }
 
-function BanRow({ ban, t }: { readonly ban: BotMemoryBan; readonly t: BotTranslator }) {
+function BanRow({
+  ban,
+  t,
+  onOpenThread,
+}: {
+  readonly ban: BotMemoryBan;
+  readonly t: BotTranslator;
+  readonly onOpenThread: (threadId: string) => void;
+}) {
   const actionKey = BAN_ACTION_LABELS.get(ban.action);
   const lifted = ban.status === "void";
   return (
@@ -137,10 +161,13 @@ function BanRow({ ban, t }: { readonly ban: BotMemoryBan; readonly t: BotTransla
         </p>
         <Badge>{t(lifted ? "bots.memory.badge.lifted" : "bots.memory.badge.active")}</Badge>
       </div>
-      <p className="min-w-0 text-xs break-words text-muted-foreground">
-        {actionKey === undefined ? ban.action : t(actionKey)} ·{" "}
-        <span className="font-mono break-all">{ban.target}</span>
-      </p>
+      <div className={META_CLASS}>
+        <span>
+          {actionKey === undefined ? ban.action : t(actionKey)} ·{" "}
+          <span className="font-mono break-all">{ban.target}</span>
+        </span>
+        <SourceChat threadId={ban.threadId} t={t} onOpenThread={onOpenThread} />
+      </div>
     </div>
   );
 }
@@ -152,17 +179,22 @@ export function BotMemoryView({
   t,
   onBack,
   onOpenHome,
+  openingHome,
+  homeFailed,
   onOpenThread,
 }: BotMemoryViewProps) {
-  const memory = useSkillResource(`memory:${httpBaseUrl ?? ""}`, () =>
-    fetchBotMemory({ httpBaseUrl }),
-  );
-  const [nowMs] = useState(() => Date.now());
-  const view = memory.data;
+  const memory = useSkillResource(`memory:${httpBaseUrl ?? ""}`, async () => ({
+    view: await fetchBotMemory({ httpBaseUrl }),
+    nowMs: Date.now(),
+  }));
+  const view = memory.data?.view ?? null;
+  const nowMs = memory.data?.nowMs ?? 0;
 
   const factGroups = new Map<string, BotMemoryFact[]>();
   for (const fact of view?.facts ?? []) {
-    factGroups.set(fact.entity, [...(factGroups.get(fact.entity) ?? []), fact]);
+    const group = factGroups.get(fact.entity);
+    if (group) group.push(fact);
+    else factGroups.set(fact.entity, [fact]);
   }
   const entities = [...factGroups.keys()].sort((left, right) => left.localeCompare(right));
 
@@ -253,7 +285,7 @@ export function BotMemoryView({
           empty={t("bots.memory.bans.empty")}
         >
           {view.bans.map((ban) => (
-            <BanRow key={ban.id} ban={ban} t={t} />
+            <BanRow key={ban.id} ban={ban} t={t} onOpenThread={onOpenThread} />
           ))}
         </MemorySection>
 
@@ -318,7 +350,17 @@ export function BotMemoryView({
             {t("bots.memory.note")}
           </p>
           <div className="flex shrink-0 items-center gap-2">
-            <button type="button" className={SKILL_BUTTON_CLASS} onClick={onOpenHome}>
+            {homeFailed ? (
+              <span role="alert" className="text-xs text-destructive">
+                {t("bots.home.openFailed")}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className={SKILL_BUTTON_CLASS}
+              disabled={openingHome}
+              onClick={onOpenHome}
+            >
               {t("bots.memory.openHome")}
             </button>
             <button

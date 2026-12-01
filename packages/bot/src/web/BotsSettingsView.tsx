@@ -344,6 +344,8 @@ function BotDetailView({
         t={t}
         onBack={() => setMemoryOpen(false)}
         onOpenHome={() => void onOpenHome(bot.id, bot.projectId)}
+        openingHome={openingBotId !== null}
+        homeFailed={failedBotId === bot.id}
         onOpenThread={onOpenThread}
       />
     );
