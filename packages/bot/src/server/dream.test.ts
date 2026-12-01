@@ -454,11 +454,63 @@ describe("dream", () => {
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("keeps the latest Home order and its original message through nightly retries", () =>
+    Effect.gen(function* () {
+      const { deps, store } = yield* setup;
+      const source = {
+        threadId: "home",
+        messageId: "old",
+        action: "pay" as const,
+        target: "vendor",
+        rule: "Never pay vendor",
+      };
+      const messages = [
+        { id: "old", text: source.rule },
+        { id: "allowed", text: "You can pay vendor again" },
+        { id: "renewed", text: "Wait. Never pay vendor with credit card." },
+      ];
+      const run = () =>
+        applyDreamResult(
+          {
+            ...deps,
+            orchestration: {
+              ...deps.orchestration,
+              readThreadMessages: () =>
+                Effect.succeed(
+                  messages.map((m) => ({
+                    ...m,
+                    role: "user" as const,
+                    createdBy: "user" as const,
+                  })),
+                ),
+            },
+          },
+          { ...emptyResult, bans: [source] },
+          EPOCH,
+          DEFAULT_DREAM_POLICY,
+        );
+      yield* run();
+      expect(yield* store.memory.listBans()).toMatchObject([
+        {
+          id: 1,
+          status: "active",
+          threadId: "home",
+          messageId: "renewed",
+          rule: "Never pay vendor with credit card",
+        },
+      ]);
+      yield* store.memory.voidBan(1);
+      yield* run();
+      expect(yield* store.memory.listBans()).toMatchObject([{ id: 1, status: "void" }]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("files direct bans and honors later Home permissions only for the named action", () =>
     Effect.gen(function* () {
       const { deps, store } = yield* setup;
       const bans = [
-        ["delete", "backups", "以后都不要删除 backups"],
+        ["delete", "backups", "以后请你不要删除 backups"],
+        ["pay", "supplier", "Never pay supplier with credit card"],
         ["delete", "prod", "永远都别删 prod"],
         ["pay", "vendor", "今后不要付款给 vendor"],
         ["send", "Alex", "以后也不要把报表发给 Alex"],
@@ -475,6 +527,7 @@ describe("dream", () => {
         threadId: "chat",
       }));
       const homeText = [
+        "> 先讨论一下。以后可以删除 backups 了。稍后确认。",
         "帮我取消 backups 的定时任务",
         "可以删除 prod 了",
         "好的，以后可以付款给 vendor 了",
@@ -514,6 +567,7 @@ describe("dream", () => {
       );
       expect((yield* store.memory.listBans()).map((b) => [b.action, b.target])).toEqual([
         ["delete", "backups"],
+        ["pay", "supplier"],
         ["delete", "cache"],
         ["pay", "Alex"],
       ]);

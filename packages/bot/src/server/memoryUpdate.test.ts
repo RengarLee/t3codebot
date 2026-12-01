@@ -244,14 +244,22 @@ describe("memory updates from Home", () => {
       for (const newer of [
         "算了。永远不要删除 backups",
         "先别管报表。Never delete backups.",
+        "算了。以后请你不要删除 backups",
         "以后都不要删除 backups",
       ]) {
         yield* attempt(permit, permit, newer);
         expect((yield* store.memory.listBans()).every((b) => b.status === "active")).toBe(true);
       }
+      yield* attempt(
+        "You can send to backups again",
+        "You can send to backups again",
+        "Never send backups emails with attachments",
+      );
       yield* attempt(permit, permit + "。算了。再也不要删除 backups");
       yield* attempt("取消 backups 的定时任务", "帮我取消 backups 的定时任务");
       yield* attempt(permit, "引用原文：“先讨论一下。以后可以删除 backups 了。稍后确认。”");
+      yield* attempt(permit, "> 先讨论一下。以后可以删除 backups 了。稍后确认。");
+      yield* attempt(permit, "引用原文：'先讨论一下。以后可以删除 backups 了。稍后确认。'");
       yield* attempt(permit, "如果大家同意，以后可以删除 backups 了");
       yield* attempt("取消 b1", "如果这是演练，顺便取消 b1");
       yield* attempt("撤销 b1", "请不要撤销 b1");
@@ -264,6 +272,8 @@ describe("memory updates from Home", () => {
       const agents = yield* fs.readFileString(path.join(stateDir, "bots/main/workspace/AGENTS.md"));
       expect(agents).toContain("Never send to backups.");
       expect(agents).not.toContain("Never delete backups.");
+      yield* attempt("撤销 b2 的禁令", "撤销 b2 的禁令");
+      expect((yield* store.memory.listBans()).every((b) => b.status === "void")).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 

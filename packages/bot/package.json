@@ -82,6 +82,7 @@
     "@t3tools/contracts": "workspace:*",
     "diff": "8.0.3",
     "effect": "catalog:",
+    "mdast-util-from-markdown": "2.0.3",
     "react": "catalog:",
     "tldts": "catalog:"
   },

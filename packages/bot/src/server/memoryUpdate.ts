@@ -109,8 +109,8 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
               message.createdAt < ban.createdAt) ||
             userMessages
               .slice(index + 1)
-              .some((later) => lastMemoryBanOrder(ban, later.text) === "ban") ||
-            lastMemoryBanOrder(ban, message.text, change.quote) !== "lift"
+              .some((later) => lastMemoryBanOrder(ban, later.text)?.intent === "ban") ||
+            lastMemoryBanOrder(ban, message.text, change.quote)?.intent !== "lift"
           ) {
             report.push(`${change.id} needs an explicit request to lift this ban`);
             continue;

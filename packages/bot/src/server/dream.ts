@@ -337,20 +337,23 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
     const homeMessages = home?.homeThreadId
       ? yield* deps.orchestration.readThreadMessages(home.homeThreadId)
       : null;
+    const homeIsReadOnly = home?.homeThreadId
+      ? yield* memory.readOutsideContent(home.homeThreadId)
+      : true;
     const known = [...(yield* memory.listBans())];
     for (const ban of proposals) {
       const target = ban.target.trim();
       const rule = ban.rule.trim();
       if (
         !home?.projectId ||
+        !home.homeThreadId ||
         !homeMessages ||
         !target ||
         known.some(
           (one) =>
             one.action === ban.action &&
             one.target.toLowerCase() === target.toLowerCase() &&
-            (one.status === "active" ||
-              (one.threadId === ban.threadId && one.messageId === ban.messageId)),
+            one.status === "active",
         )
       )
         continue;
@@ -365,7 +368,7 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
         (message) =>
           message.id === ban.messageId && message.role === "user" && message.createdBy === "user",
       );
-      if (!said || lastMemoryBanOrder(ban, said.text, rule) !== "ban") continue;
+      if (!said || lastMemoryBanOrder(ban, said.text, rule)?.intent !== "ban") continue;
       const laterHome =
         ban.threadId === home.homeThreadId
           ? homeMessages.slice(homeMessages.findIndex((message) => message.id === said.id) + 1)
@@ -373,19 +376,29 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
               (message) =>
                 !said.createdAt || !message.createdAt || message.createdAt >= said.createdAt,
             );
-      if (
-        laterHome.some(
-          (message) =>
-            message.role === "user" &&
-            message.createdBy === "user" &&
-            lastMemoryBanOrder(ban, message.text) === "lift",
-        )
-      )
-        continue;
-      const saved = yield* memory.insertBan({ ...ban, target, rule }, now);
+      let source: { threadId: string; messageId: string; rule: string } | null = {
+        threadId: ban.threadId,
+        messageId: ban.messageId,
+        rule,
+      };
+      for (const message of laterHome) {
+        if (message.role !== "user" || message.createdBy !== "user") continue;
+        const order = lastMemoryBanOrder(ban, message.text);
+        if (order?.intent === "lift") source = null;
+        if (
+          order?.intent === "ban" &&
+          !homeIsReadOnly &&
+          (ban.threadId === home.homeThreadId ||
+            (said.createdAt && message.createdAt && message.createdAt > said.createdAt))
+        ) {
+          source = { threadId: home.homeThreadId, messageId: message.id, rule: order.words };
+        }
+      }
+      if (!source) continue;
+      const saved = yield* memory.insertBan({ action: ban.action, target, ...source }, now);
       if (!saved) continue;
       known.push(saved);
-      addedBans.push(`b${saved.id}: ${rule}`);
+      addedBans.push(`b${saved.id}: ${saved.rule}`);
     }
   }
   return { promoted, superseded, voided, questions, addedBans } satisfies DreamOutcome;
