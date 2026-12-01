@@ -72,6 +72,9 @@ export interface MemoryBan {
   readonly createdAt: string;
 }
 
+export const banLiftMessageKey = (homeThreadId: string, id: number) =>
+  `memory-ban-lift:${homeThreadId}:b${id}`;
+
 export const MEMORY_BAN_FIELDS = `action, target, rule, status, thread_id AS threadId,
   message_id AS messageId, created_at AS createdAt`;
 

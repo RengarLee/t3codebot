@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { readBanIdLift } from "./banEvidence.ts";
 import type { MemoryBan } from "./memoryStore.ts";
 
 type Ban = Pick<MemoryBan, "action" | "target"> & { readonly id?: number };
@@ -15,9 +16,7 @@ const PERMISSION =
   /^(?:(?:从现在起|从今以后|以后|今后|现在)(?:也|都)?)?(?:你)?可以(?:再|重新)?(.+?)(?:了|啦)?$|^(?:(?:you\s+(?:can|may)(?:\s+now)?)|allow)\s+(.+?)(?:\s+again)?$/iu;
 const LIFT_BY_ACTION =
   /^(?:请你?\s*)?(?:撤销|解除|取消|移除|去掉|作废)\s*(?:对\s*)?(.+?)\s*的?\s*(?:禁令|限制)$|^(?:please\s+)?(?:cancel|revoke|lift|remove|forget)\s+(?:the\s+)?(?:ban|restriction)\s+on\s+(.+)$/iu;
-const LIFT_BY_ID =
-  /^(?:(?:please\s+)?(?:cancel|revoke|lift|remove|forget)\s+(?:(?:the\s+)?ban\s+)?|(?:请你?\s*)?(?:撤销|解除|取消|作废|解禁|移除|去掉)\s*(?:对\s*)?(?:(?:禁令|限制)\s*)?|(?:annul\p{L}*|widerruf\p{L}*|aufheb\p{L}*|révoqu\p{L}*|retir\p{L}*|취소|отмен\p{L}*|upphäv\p{L}*)\s+)(b[1-9]\d*)(?:\s*(?:的\s*)?(?:禁令|限制))?$/iu;
-const COURTESY = /^(?:好的?|好吧|行|嗯|算了|ok(?:ay)?|sure|yes|是的)(?:[，,]\s*|\s+)/iu;
+const COURTESY = /^(?:好的?|好吧|行|嗯|算了|ok(?:ay)?|sure|yes|是的)(?:[，,]\s*|\s+|$)/iu;
 
 const trimOrder = (text: string) =>
   text
@@ -25,28 +24,51 @@ const trimOrder = (text: string) =>
     .replace(/[。.!！;；]+$/u, "")
     .trim();
 
-function actionObject(action: keyof typeof ACTION_VERBS, directive: string) {
-  const body = directive.trim();
-  const verb = ACTION_VERBS[action].exec(body);
-  return verb ? body.slice(verb[0].length).trim() : null;
+type Action = keyof typeof ACTION_VERBS;
+type Directive =
+  | { readonly intent: "lift"; readonly ref: string }
+  | { readonly intent: "ban" | "lift"; readonly action: Action; readonly object: string };
+
+function parseDirective(words: string, previousAction?: Action): Directive | undefined {
+  const ref = readBanIdLift(words);
+  if (ref) return { intent: "lift", ref };
+  const refusal = PROHIBITION.exec(words);
+  const byAction = LIFT_BY_ACTION.exec(words);
+  const permission = byAction ?? PERMISSION.exec(words);
+  const body = (
+    refusal ? words.slice(refusal[0].length) : (permission?.[1] ?? permission?.[2])
+  )?.trim();
+  if (!body) return;
+  const intent = refusal ? "ban" : "lift";
+  for (const action of ["delete", "pay", "send"] as const) {
+    const verb = ACTION_VERBS[action].exec(body);
+    if (!verb) continue;
+    const object = body.slice(verb[0].length).trim();
+    if (!object) return;
+    const recipient = /^(?:share|sharing)\b/iu.test(body)
+      ? /(?:^|\s)with\s+(.+)$/iu.exec(object)?.[1]
+      : /^(?:send(?:ing)?|forward(?:ing)?|transfer(?:ring)?)\b/iu.test(body) ||
+          /^pay(?:ing)?\s+[\p{Sc}\d]/iu.test(body)
+        ? /(?:^|\s)to\s+(.+)$/iu.exec(object)?.[1]
+        : action !== "delete"
+          ? /^to\s+(.+)$/iu.exec(object)?.[1]
+          : undefined;
+    return { intent, action, object: recipient ?? object };
+  }
+  // "Never delete prod, but lift the ban on backups" shares the first clause's action.
+  if (byAction && previousAction) return { intent: "lift", action: previousAction, object: body };
 }
 
-function permitsTarget(action: keyof typeof ACTION_VERBS, directive: string, target: string) {
-  const object = actionObject(action, directive);
-  if (object === null) return false;
-  const recipient = /^(?:share|sharing)\b/iu.test(directive)
-    ? /(?:^|\s)with\s+(.+)$/iu.exec(object)?.[1]
-    : /^(?:send|sending|forward|forwarding|transfer|transferring)\b/iu.test(directive) ||
-        /^pay(?:ing)?\s+[\p{Sc}\d]/iu.test(directive)
-      ? /(?:^|\s)to\s+(.+)$/iu.exec(object)?.[1]
-      : /^to\s+(.+)$/iu.exec(object)?.[1];
-  const value = (recipient ?? object).toLowerCase();
+function exactTarget(object: string, target: string) {
+  const value = object.toLowerCase();
   return [
     target,
     '"' + target + '"',
     "'" + target + "'",
     "“" + target + "”",
+    "‘" + target + "’",
     "「" + target + "」",
+    "『" + target + "』",
     "`" + target + "`",
   ].some((spelling) => spelling.toLowerCase() === value);
 }
@@ -60,56 +82,6 @@ function namesTarget(text: string, target: string): boolean {
   const left = /^[\w.-]/u.test(target) ? "(?<![\\w.-])" : "";
   const right = /[\w.-]$/u.test(target) ? "(?![\\w.-])" : "";
   return new RegExp(left + pattern + right, "iu").test(text);
-}
-
-function orderIntent(ban: Ban, words: string) {
-  const target = ban.target.trim();
-  if (!target || ban.action === "open_url") return;
-  const refusal = PROHIBITION.exec(words);
-  if (refusal) {
-    const object = actionObject(ban.action, words.slice(refusal[0].length));
-    if (object !== null && namesTarget(object, target)) return "ban";
-    return;
-  }
-  const liftId = LIFT_BY_ID.exec(words)?.[1];
-  if (liftId) return liftId.toLowerCase() === "b" + ban.id ? "lift" : undefined;
-  const permission = PERMISSION.exec(words) ?? LIFT_BY_ACTION.exec(words);
-  const directive = permission?.[1] ?? permission?.[2];
-  if (directive && permitsTarget(ban.action, directive.trim(), target)) {
-    return "lift";
-  }
-}
-
-function orderClauses(ban: Ban, sentence: string) {
-  const text = trimOrder(sentence);
-  if (/[?？]|(?:吗|么|呢)$/u.test(text)) return [];
-  const words = text.replace(COURTESY, "");
-  // Home can combine named memory edits in one request, e.g. "pin n1 and cancel b2".
-  if (/["“”‘’「」『』`]|(?<![\p{Script=Latin}\d])'/u.test(words)) return [words];
-  const edits = words.split(/,\s*|\s+and\s+/iu);
-  if (
-    edits.length > 1 &&
-    edits.every((edit) =>
-      /^(?:pin|unpin|remember|rename|cancel|revoke|lift|remove|forget)\s+/iu.test(edit),
-    )
-  ) {
-    return edits;
-  }
-  const clauses = words.split(/[，,]\s*/u);
-  if (clauses.length === 1) return [words];
-  if (
-    clauses.every(
-      (part) =>
-        PROHIBITION.test(part) ||
-        PERMISSION.test(part) ||
-        LIFT_BY_ACTION.test(part) ||
-        LIFT_BY_ID.test(part),
-    )
-  ) {
-    return clauses;
-  }
-  const additions = words.split(/[，,]\s*(?:顺便|另外|然后|同时)\s*/u);
-  return additions.length > 1 && orderIntent(ban, additions[0]!) ? additions : [words];
 }
 
 // Blockquotes include lazy continuation lines. Use the Markdown block positions so their punctuation
@@ -133,18 +105,54 @@ function userProse(message: string) {
   return parts.length ? parts.join("") + message.slice(start) : message;
 }
 
-// Preserve quoted filenames in a direct order, and keep punctuation inside quotations from starting an order.
-function* sentences(message: string) {
-  const boundary =
-    /(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)|“[^”]*(?:”|$)|‘(?:[^’]|(?<=\p{Script=Latin})’(?=\p{Script=Latin}))*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<![\p{Script=Latin}\d])'(?:\\[\s\S]|[^'\\]|(?<=\p{Script=Latin})'(?=\p{Script=Latin}))*(?:'|$)|(?<end>[。！？!?;；\n]|\.(?=\s|$))/gu;
+const QUOTED_TEXT =
+  /(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)|“[^”]*(?:”|$)|‘(?:[^’]|(?<=\p{Script=Latin})’(?=\p{Script=Latin})|(?<=s)’(?=[ \t]+(?!(?:again|and|but|then)\b)[a-z]))*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<![\p{Script=Latin}\d])'(?:\\[\s\S]|[^'\\]|(?<=\p{Script=Latin})'(?=\p{Script=Latin})|(?<=s)'(?=[ \t]+(?!(?:again|and|but|then)\b)[a-z]))*(?:'|$)/iu;
+const SEPARATOR =
+  /(?<comma>[，,](?:[ \t]*(?:and|but)[ \t]+)?|[ \t]+(?:and|but)\s+(?=(?:please|you|never|do|don't|must|allow|pin|unpin|remember|rename|cancel|revoke|lift|remove|forget)\b))|(?<end>[。！？!?;；\n]|\.(?=\s|$))/iu;
+const CLAUSE_TOKENS = new RegExp(QUOTED_TEXT.source + "|" + SEPARATOR.source, "giu");
+
+// Quoted targets retain their spelling and punctuation. Only separators in the user's own prose
+// can introduce another directive, including inside a Markdown paragraph containing inline code.
+function* clauseGroups(message: string) {
   let start = 0;
-  for (const match of message.matchAll(boundary)) {
-    if (!match.groups?.end) continue;
-    const end = match.index + match[0].length;
-    yield message.slice(start, end);
-    start = end;
+  let clauses: string[] = [];
+  for (const match of message.matchAll(CLAUSE_TOKENS)) {
+    if (!match.groups?.comma && !match.groups?.end) continue;
+    clauses.push(message.slice(start, match.index).trim());
+    start = match.index + match[0].length;
+    if (!match.groups.end) continue;
+    if (!/[?？]/u.test(match[0])) yield clauses;
+    clauses = [];
   }
-  yield message.slice(start);
+  clauses.push(message.slice(start).trim());
+  yield clauses;
+}
+
+const CONNECTOR = /^(?:但是|不过|可是|但|另外|顺便|然后|同时|(?:but|and|also)\s+)\s*/iu;
+const ASIDE = /^(?:顺便|另外|然后|同时)/u;
+const CONDITIONAL =
+  /(?:如果|假如|要是|除非|的话|前提是)|(?:^|\s)(?:if|unless|provided|assuming|until|only when|as long as)\s/iu;
+const OTHER_HOME_EDIT = /^(?:(?:un)?pin\s+[nf]\d+|remember\s+.+|rename\s+.+\s+to\s+.+)$/iu;
+
+function sentenceOrders(clauses: string[]) {
+  const orders: Array<{ words: string; directive: Directive }> = [];
+  let previousAction: Action | undefined;
+  for (const [index, clause] of clauses.entries()) {
+    if (CONDITIONAL.test(clause) || /(?:吗|么|呢)$/u.test(clause)) return [];
+    if (index === 0 && clause && clauses.length > 1 && clause.replace(COURTESY, "") === "")
+      continue;
+    const words = (index > 0 ? clause.replace(CONNECTOR, "") : clause).replace(COURTESY, "");
+    const directive = parseDirective(words, previousAction);
+    if (directive) {
+      orders.push({ words, directive });
+      previousAction = "action" in directive ? directive.action : undefined;
+    } else if (OTHER_HOME_EDIT.test(words)) {
+      previousAction = undefined;
+    } else if (!(index === clauses.length - 1 && orders.length && ASIDE.test(clause))) {
+      return [];
+    }
+  }
+  return orders;
 }
 
 /** A quoted instruction must agree with the last direct order about this action and target. */
@@ -157,10 +165,17 @@ export function lastMemoryBanOrder(ban: Ban, message: string, quote?: string) {
   const literalQuote = quote === undefined ? undefined : trimOrder(quote);
   if (literalQuote !== undefined && !message.includes(literalQuote)) return undefined;
   const cited = literalQuote?.replace(COURTESY, "");
-  for (const sentence of sentences(userProse(message))) {
-    for (const words of orderClauses(ban, sentence)) {
-      const intent = orderIntent(ban, words);
-      if (!intent) continue;
+  for (const clauses of clauseGroups(userProse(message))) {
+    for (const { words, directive } of sentenceOrders(clauses)) {
+      const { intent } = directive;
+      const applies =
+        "ref" in directive
+          ? directive.ref === "b" + ban.id
+          : directive.action === ban.action &&
+            (intent === "lift"
+              ? exactTarget(directive.object, target)
+              : namesTarget(directive.object, target));
+      if (!applies) continue;
       // A dream quotes one complete prohibition. A Home update may quote several edits together.
       const matches =
         cited === undefined || (intent === "ban" ? cited === words : cited.includes(words));

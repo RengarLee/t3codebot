@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -25,6 +26,7 @@ import type {
   BotHostSendMessageInput,
   BotHostThreadMessage,
 } from "./host.ts";
+import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import type { NewMemoryItem } from "./memoryStore.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -503,6 +505,77 @@ describe("dream", () => {
       yield* run();
       expect(yield* store.memory.listBans()).toMatchObject([{ id: 1, status: "void" }]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect.each(["older ledger", "Home update"])(
+    "keeps a numbered Home revocation through retries (%s)",
+    (version) =>
+      Effect.gen(function* () {
+        const { deps, store } = yield* setup;
+        const ban = {
+          action: "pay" as const,
+          target: "vendor",
+          rule: "Never pay vendor",
+          threadId: "chat",
+          messageId: "c1",
+        };
+        const message = (id: string, text: string, day: number) => ({
+          id,
+          text,
+          role: "user" as const,
+          createdBy: "user" as const,
+          createdAt: DateTime.formatIso(DateTime.add(DateTime.makeUnsafe(EPOCH), { days: day })),
+        });
+        const original = message("c1", ban.rule, 0);
+        const home = [message("if", "可以的话，以后可以付款给 vendor 了", 1)];
+        const context = {
+          ...deps,
+          orchestration: {
+            ...deps.orchestration,
+            readThreadMessages: (id: string) => Effect.succeed(id === "home" ? home : [original]),
+          },
+        };
+        const tidy = () =>
+          applyDreamResult(context, { ...emptyResult, bans: [ban] }, EPOCH, DEFAULT_DREAM_POLICY);
+        yield* tidy();
+        expect(yield* store.memory.listBans()).toMatchObject([
+          { id: 1, status: "active", messageId: "c1" },
+        ]);
+        home.push(message("repeat", "Never pay vendor with credit card", 2));
+        const quote = "撤销 b1 的禁令";
+        home.push(message("cancel", quote, 3));
+        const changes = [
+          {
+            op: "void" as const,
+            id: "b1",
+            type: "note" as const,
+            quote,
+            text: "",
+            entity: "",
+            domains: [],
+            pinned: false,
+          },
+        ];
+        if (version === "older ledger") {
+          yield* store.memory.voidBan(1);
+        } else {
+          expect(yield* applyMemoryUpdate(context, "home", { changes }, "cancel-run")).toContain(
+            "b1 cancelled",
+          );
+        }
+        yield* tidy();
+        expect(yield* store.memory.listBans()).toMatchObject([{ id: 1, status: "void" }]);
+        home.push(message("allow", "永远不要付款给 others，另外可以付款给 vendor 了", 4));
+        yield* tidy();
+        expect(yield* store.memory.listBans()).toMatchObject([{ id: 1, status: "void" }]);
+        home.push(message("new", "Never pay vendor to renew", 5), message("stale-id", quote, 6));
+        yield* tidy();
+        yield* tidy();
+        expect(yield* store.memory.listBans()).toMatchObject([
+          { id: 1, status: "void" },
+          { id: 2, status: "active", messageId: "new", rule: "Never pay vendor to renew" },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
   it.effect("files direct bans and honors later Home permissions only for the named action", () =>

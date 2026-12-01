@@ -11,7 +11,8 @@ describe("direct Home ban orders", () => {
     "引用原文：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
     "They wrote: 'Don't worry. You can delete backups again. Done.'",
     "引用：‘Don’t worry. You can delete backups again. Done.’",
-    "~~~text\nYou can delete backups again.\n~~~",
+    "He wrote: 'Check the users' logs. You can delete backups again. Done.'",
+    "~~~text\\nYou can delete backups again.\n~~~",
   ])("ignores the quoted permission in %s", (text) => {
     expect(lastMemoryBanOrder(deletion, text)).toBeUndefined();
   });
@@ -35,6 +36,44 @@ describe("direct Home ban orders", () => {
     ["send", "Alex", "Never send the report to Alex"],
   ] as const)("recognizes %s to %s in %s", (action, target, text) => {
     expect(lastMemoryBanOrder({ action, target }, text, text)?.intent).toBe("ban");
+  });
+
+  it.each([
+    "可以的话，取消 b1",
+    "不能确定的话，取消 b1",
+    "可以的话，以后可以删除 backups 了",
+    "不要照抄这句话，以后可以删除 backups 了",
+    "你可以看一下这段旧记录，以后可以删除 backups 了",
+    "Don't know if we should, cancel b1",
+    "Allow me to quote the draft, cancel b1",
+    "You may recall he said, you can delete backups again",
+    "You can delete prod if approved, cancel b1",
+    "You can delete backups, if the owner agrees",
+  ])("requires an independent, unconditional order in %s", (text) => {
+    expect(lastMemoryBanOrder(deletion, text)).toBeUndefined();
+  });
+
+  it.each([
+    "永远不要删除 prod，另外可以删除 backups 了",
+    "永远不要删除 prod，顺便取消对 backups 的禁令",
+    "Never delete prod, but you can delete backups again",
+    "Never delete prod and you can delete backups again",
+    '永远不要删除 "prod"，以后可以删除 "backups" 了',
+    "Never delete 'prod', but you can delete 'backups' again",
+  ])("binds each clause to its action and target in %s", (text) => {
+    expect(lastMemoryBanOrder(deletion, text)?.intent).toBe("lift");
+    expect(lastMemoryBanOrder({ ...deletion, target: "prod" }, text)?.intent).toBe("ban");
+    expect(lastMemoryBanOrder({ ...deletion, action: "send" }, text)).toBeUndefined();
+  });
+
+  it("keeps quoted commas in a filename and matches a send recipient independently of the subject", () => {
+    expect(
+      lastMemoryBanOrder({ ...deletion, target: "a,b" }, 'You can delete "a,b" again')?.intent,
+    ).toBe("lift");
+    const send = { action: "send" } as const;
+    const words = "Never send the Alex report to Bob";
+    expect(lastMemoryBanOrder({ ...send, target: "Alex" }, words)).toBeUndefined();
+    expect(lastMemoryBanOrder({ ...send, target: "Bob" }, words)?.intent).toBe("ban");
   });
 
   it("requires the permitted payment recipient rather than its method or purpose", () => {

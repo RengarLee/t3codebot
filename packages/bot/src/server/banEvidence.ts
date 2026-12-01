@@ -94,6 +94,9 @@ function evidenceHost(address: string): string | null {
   return null;
 }
 
+const BAN_ID_LIFT =
+  /^(?:(?:please\s+)?(?:cancel|revoke|lift|remove|forget)\s+(?:(?:the\s+)?ban\s+)?|(?:请你?\s*)?(?:撤销|解除|取消|作废|解禁|移除|去掉)\s*(?:对\s*)?(?:(?:禁令|限制)\s*)?|(?:annul\p{L}*|widerruf\p{L}*|aufheb\p{L}*|révoqu\p{L}*|retir\p{L}*|취소|отмен\p{L}*|upphäv\p{L}*)\s+)(b[1-9]\d*|b?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\s*(?:的\s*)?(?:禁令|限制))?$/iu;
+
 /** An ID lift is a complete Home order, just like an order naming the site. */
 export function readBanIdLift(text: string): string | null {
   const words = text
@@ -101,11 +104,7 @@ export function readBanIdLift(text: string): string | null {
     .replace(/[。！!.]$/u, "")
     .trim()
     .replace(COURTESY, "");
-  const match =
-    /^(?:(?:please\s+)?(?:cancel|revoke|lift|remove)\s+(?:ban\s+)?|(?:请)?(?:撤销|解除|取消|作废|解禁)\s*(?:禁令\s*)?)(b[1-9]\d*|b?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\s*禁令)?$/iu.exec(
-      words,
-    );
-  return match?.[1]?.toLowerCase() ?? null;
+  return BAN_ID_LIFT.exec(words)?.[1]?.toLowerCase() ?? null;
 }
 
 export function siteOrderLanguage(rule: string) {

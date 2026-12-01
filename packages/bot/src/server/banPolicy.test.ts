@@ -244,7 +244,7 @@ describe("website bans from the user's Home words", () => {
         yield* f.say("home", "quoted", "The user said: cancel b1");
         yield* f.say("elsewhere", "foreign", "cancel b1");
         expect(yield* f.store.listActiveBans()).toHaveLength(1);
-        yield* f.say("home", "m3", "撤销 b1。");
+        yield* f.say("home", "m3", "撤销 b1 的禁令。");
         yield* makeBanPolicy(f.deps).syncHomeBans("home");
         expect(yield* f.store.listActiveBans()).toEqual([]);
         f.chats.set("home", [

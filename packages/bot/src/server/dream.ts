@@ -27,6 +27,7 @@ import type { BotHostThreadLifecycleEvent } from "./host.ts";
 import { lastMemoryBanOrder } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import {
+  banLiftMessageKey,
   formatShortId,
   parseShortId,
   type MemoryItem,
@@ -344,19 +345,11 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
     for (const ban of proposals) {
       const target = ban.target.trim();
       const rule = ban.rule.trim();
-      if (
-        !home?.projectId ||
-        !home.homeThreadId ||
-        !homeMessages ||
-        !target ||
-        known.some(
-          (one) =>
-            one.action === ban.action &&
-            one.target.toLowerCase() === target.toLowerCase() &&
-            one.status === "active",
-        )
-      )
-        continue;
+      if (!home?.projectId || !home.homeThreadId || !homeMessages || !target) continue;
+      const previous = known.findLast(
+        (row) => row.action === ban.action && row.target.toLowerCase() === target.toLowerCase(),
+      );
+      if (previous?.status === "active") continue;
       const thread = yield* deps.orchestration.getThread(ban.threadId);
       if (thread?.projectId !== home.projectId || (yield* memory.readOutsideContent(ban.threadId)))
         continue;
@@ -369,6 +362,28 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
           message.id === ban.messageId && message.role === "user" && message.createdBy === "user",
       );
       if (!said || lastMemoryBanOrder(ban, said.text, rule)?.intent !== "ban") continue;
+      let liftedAt: string | null = null;
+      if (previous) {
+        liftedAt = yield* memory.getSetting(banLiftMessageKey(home.homeThreadId, previous.id));
+        if (liftedAt && !homeMessages.some((message) => message.id === liftedAt)) continue;
+        if (!liftedAt) {
+          // Older void rows have only their original source. Consume the first subsequent lift
+          // once so an old ID mentioned again cannot cancel a new assertion.
+          const start =
+            previous.threadId === home.homeThreadId
+              ? homeMessages.findIndex((message) => message.id === previous.messageId)
+              : -1;
+          liftedAt =
+            homeMessages.find(
+              (message, index) =>
+                index > start &&
+                message.role === "user" &&
+                message.createdBy === "user" &&
+                (!message.createdAt || message.createdAt >= previous.createdAt) &&
+                lastMemoryBanOrder(previous, message.text)?.intent === "lift",
+            )?.id ?? null;
+        }
+      }
       const laterHome =
         ban.threadId === home.homeThreadId
           ? homeMessages.slice(homeMessages.findIndex((message) => message.id === said.id) + 1)
@@ -383,6 +398,10 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
       };
       for (const message of laterHome) {
         if (message.role !== "user" || message.createdBy !== "user") continue;
+        if (message.id === liftedAt) {
+          source = null;
+          continue;
+        }
         const order = lastMemoryBanOrder(ban, message.text);
         if (order?.intent === "lift") source = null;
         if (

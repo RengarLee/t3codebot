@@ -7,7 +7,7 @@ import { findQuotedMessage, toTempItem } from "./handback.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
 import { lastMemoryBanOrder } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
-import { formatShortId, parseShortId, type MemoryItem } from "./memoryStore.ts";
+import { banLiftMessageKey, formatShortId, parseShortId, type MemoryItem } from "./memoryStore.ts";
 
 export interface MemoryUpdateDeps {
   readonly stateDir: string;
@@ -116,6 +116,7 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
             continue;
           }
           yield* deps.store.memory.voidBan(ban.id);
+          yield* deps.store.memory.setSetting(banLiftMessageKey(homeThreadId, ban.id), message.id);
           top = true;
           report.push(`${change.id} cancelled`);
           continue;
