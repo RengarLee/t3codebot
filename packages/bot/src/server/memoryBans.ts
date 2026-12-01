@@ -59,33 +59,50 @@ function parseDirective(words: string, previousAction?: Action): Directive | und
   if (byAction && previousAction) return { intent: "lift", action: previousAction, object: body };
 }
 
+const DELIVERY_MODIFIERS =
+  /^(?:(?:自动|准备|打算|原本|曾经?|此前|之前|已经?|昨天|今天|明天|刚才|刚刚?|先前|以前|要|想|还|将|正|原先|最初|上次)\s*)+$/u;
+const chineseWords = new Intl.Segmenter("zh", { granularity: "word" });
+
 function chineseSendRecipientStart(body: string) {
   const syntax = maskQuotations(body);
-  let predicate: { end: number; dative: boolean; recipient: boolean } | undefined;
+  let predicate: { end: number; dative: boolean; recipient: boolean; payload: string } | undefined;
+  let originalRecipient: number | undefined;
   for (const match of syntax.matchAll(/(?:发送|转发)给?|发给|寄给/gu)) {
     const payload = syntax.slice(1, match.index).trim();
-    // In "把昨天发给 A 的草稿发给 B", a time or manner modifier alone is not a 把 object.
-    if (
-      !payload ||
-      /^(?:(?:自动|准备|打算|原本|曾经?|此前|之前|已经?|昨天|今天|明天|刚才|刚刚?|先前|以前|要|想|还|将|正|原先|最初|上次)\s*)+$/u.test(
-        payload,
-      )
-    )
-      continue;
+    if (!payload) continue;
     const end = match.index + match[0].length;
+    // 原本 can itself be the object ("the original") when no main delivery follows.
+    if (payload === "原本") originalRecipient = end;
+    if (DELIVERY_MODIFIERS.test(payload)) continue;
     const dative = match[0].endsWith("给");
     const recipient = dative || /^[\s\p{Script=Latin}\uFFFC]/u.test(syntax.slice(end));
     if (predicate) {
       const between = syntax.slice(predicate.end, match.index);
       const relative = /的\s*[^\s的]/u.test(between);
       const coordinated = /(?:或(?:者)?|并(?:且)?|和|及|然后|同时|再)\s*$/u.test(between);
-      if (predicate.recipient && coordinated) break;
-      if (predicate.dative && (!relative || !dative)) continue;
-      if (!dative && !recipient) continue;
+      // In 公司原本发给 A 的草稿再发给 B, the first delivery describes the draft.
+      // Match a modifier as a word so the 要 in 会议纪要 cannot change the recipient.
+      const head = between
+        .slice(between.lastIndexOf("的") + 1)
+        .replace(/再\s*$/u, "")
+        .trim();
+      const resumesDelivery =
+        relative &&
+        (!coordinated || /再\s*$/u.test(between)) &&
+        !DELIVERY_MODIFIERS.test(head) &&
+        DELIVERY_MODIFIERS.test(
+          chineseWords.segment(predicate.payload).containing(predicate.payload.length - 1)
+            ?.segment ?? "",
+        );
+      if (!resumesDelivery) {
+        if (predicate.recipient && coordinated) break;
+        if (predicate.dative && (!relative || !dative)) continue;
+        if (!dative && !recipient) continue;
+      }
     }
-    predicate = { end, dative, recipient };
+    predicate = { end, dative, recipient, payload };
   }
-  return predicate?.end;
+  return predicate?.end ?? originalRecipient;
 }
 
 function actionRecipient(body: string, object: string, intent: Directive["intent"]) {
@@ -174,16 +191,18 @@ type QuoteToken = { start: number; end: number } & (
       mark: QuoteMark;
       opens: boolean;
       nested: boolean;
-      plural: boolean;
+      possessive: boolean;
+      reserveOpening: boolean;
       reported: boolean;
       availableClosers: number;
+      nextCloser: number;
     }
 );
 const LATIN_WORD = /[\p{Script=Latin}\p{N}]/u;
 const REPORTER =
   /[:：]\s*$|\b(?:says?|said|writes?|wrote|quotes?|quoted|reads?)\s*$|(?:说|写道|引用)\s*$/iu;
 const ATTRIBUTION =
-  /^[ \t]+(?:(?:(?:and|then|but)\s+)?(?:(?:he|she|they|I)\s+)?(?:said|added|continued|wrote|left|replied|explained)\b|(?:and|or|but)\s+['"‘“「『]|(?:yesterday|today|tomorrow|earlier|later|last\s+(?:week|night|month|year))(?=\s*[,.;!?]|$)|(?:然后|随后|接着|又|他|她)(?:说|转发|补充|写|又说))/iu;
+  /^[ \t]+(?:(?:(?:and|then|but)\s+)?(?:(?:he|she|they|I)\s+)?(?:said|added|continued|wrote|left|replied|explained)\b|(?:and|or|but)\s+['"‘“「『]|(?:yesterday|today|tomorrow|(?:earlier|later)(?:\s+(?:today|yesterday|tonight))?|last\s+(?:week|night|month|year))(?=\s*[,.;!?]|$)|(?:然后|随后|接着|又|他|她)(?:说|转发|补充|写|又说))/iu;
 
 function quoteTokens(text: string) {
   const tokens: QuoteToken[] = [];
@@ -206,32 +225,35 @@ function quoteTokens(text: string) {
     const lead = text.slice(previousEnd, start);
     const reported = REPORTER.test(lead);
     const beginsText = !!after && !/[\s.,;!?，。；！？)\]}）]/u.test(after);
-    const nested =
-      mark === "‘" ||
-      (mark === "'" && beginsText && (/\s/u.test(before) || /[([{（]/u.test(before) || reported));
+    const nested = mark === "‘" || (mark === "'" && beginsText && /[\s([{（:：]/u.test(before));
     const opens = mark === "‘" || (mark === "'" && !LATIN_WORD.test(before));
+    const sentenceEnd = /[.!?。！？]/u.test(before);
+    const possessive = /s/iu.test(before) && /^[ \t]+[\p{L}\p{N}]/u.test(text.slice(end));
     tokens.push({
       start,
       end,
       mark: mark === "'" ? "'" : "’",
       opens,
       nested,
-      plural: /s/iu.test(before),
+      possessive,
+      reserveOpening: nested || (opens && beginsText && !sentenceEnd),
       reported,
       availableClosers: 0,
+      nextCloser: -1,
     });
     previousEnd = end;
   }
   // Count available closing delimiters after each mark. A separately opened quotation
   // consumes its own closer. A possessive apostrophe supplies none.
-  const remaining = { "'": 0, "’": 0 };
+  const remaining: Record<QuoteMark, number[]> = { "'": [], "’": [] };
   for (let i = tokens.length - 1; i >= 0; i--) {
     const token = tokens[i]!;
     if (!token.mark) continue;
-    token.availableClosers = remaining[token.mark];
-    if (token.nested || (token.opens && /^[^\s.,;!?，。；！？)\]}）]/u.test(text.slice(token.end))))
-      remaining[token.mark] = Math.max(0, token.availableClosers - 1);
-    else if (!token.plural) remaining[token.mark] = token.availableClosers + 1;
+    const closers = remaining[token.mark];
+    token.availableClosers = closers.length;
+    token.nextCloser = closers.at(-1) ?? -1;
+    if (token.reserveOpening) closers.pop();
+    else if (!token.possessive) closers.push(token.start);
   }
   return tokens;
 }
@@ -256,26 +278,39 @@ function maskQuotations(text: string, keepTarget?: string) {
       if (!top) mask(token.start, token.end);
       continue;
     }
-    const literalColon =
-      top &&
-      !top.reported &&
-      /[:：]/u.test(text[token.start - 1] ?? "") &&
-      !/\s/u.test(text.slice(top.start + 1, token.start));
-    if (top ? token.nested && !literalColon : token.opens) {
+    // A colon inside a quoted label only opens a nested passage if both can close.
+    const nested =
+      token.nested &&
+      !(top && /[:：]/u.test(text[token.start - 1] ?? "") && token.availableClosers <= top.depth);
+    if (top ? nested : token.opens) {
       const depth = ++depths[token.mark];
       stack.push({ start: token.start, mark: token.mark, reported: token.reported, depth });
       continue;
     }
     if (!top || top.mark !== token.mark) continue;
     const tail = text.slice(token.end);
-    if (token.plural && /^[ \t]+[\p{L}\p{N}]/u.test(tail)) {
-      if (token.availableClosers >= top.depth) continue;
+    if (token.possessive) {
+      if (token.availableClosers >= top.depth) {
+        // After a quoted operand, a bare trailing s' can belong to a later noun
+        // ("the users'."). It cannot join two otherwise complete commands.
+        const ambiguousEnd =
+          /s/iu.test(text[token.nextCloser - 1] ?? "") &&
+          !/^[)\]}）]/u.test(text.slice(token.nextCloser + 1));
+        if (!ambiguousEnd || top.depth !== 1 || top.reported) continue;
+        if (
+          !/(?:把|(?:ban|restriction)\s+on|\b(?:delete|send|pay|remove|forward|share)|删除|删掉|发给|转发给)\s*$/iu.test(
+            text.slice(0, top.start),
+          )
+        )
+          continue;
+      }
       const content = text.slice(top.start + 1, token.start);
       const speech =
-        top.reported || /\S\s+(?:the|all|our|your|their|these|those)\s+\S/iu.test(content);
+        top.reported ||
+        /^(?:please\s+)?\S+\s+(?:the|all|our|your|their|these|those)\s+\S/iu.test(content.trim());
       const namedReference =
-        (!top.reported || !/\s/u.test(content)) &&
-        /^[ \t]+(?:(?:on|in|at|by|under|beside|from|with|near|before|after|to)\s+|(?:is|are|was|were)\s+|(?:的(?:禁令|限制)|了|发给|寄给))/iu.test(
+        (!top.reported || !/\s/u.test(content) || /^[ \t]+to\s/iu.test(tail)) &&
+        /^[ \t]+(?:(?:on|in|at|by|under|beside|from|with|near|before|after|to)\s+|(?:is|are|was|were)\s+|again\b|(?:的(?:禁令|限制)|了|发给|寄给))/iu.test(
           tail,
         );
       if (

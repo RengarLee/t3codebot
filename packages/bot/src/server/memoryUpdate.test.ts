@@ -278,6 +278,15 @@ describe("memory updates from Home", () => {
         "You can delete backups again",
         "He wrote 'check the logs' and said: 'Wait. You can delete backups again. Done.'",
       );
+      yield* attempt(
+        "You can delete backups again",
+        "('Users' logs are fine. You can delete backups again. Thanks')",
+      );
+      yield* attempt(permit, "以后可以删除 backups 了。我看了 '引用'目录。永远不要删除 backups。");
+      yield* attempt(
+        "You can delete backups again",
+        "You can delete backups again. He wrote: 'Check the logs' to Alex. Never delete backups.",
+      );
       const allowSend = "以后可以把报表发给 backups 了";
       yield* attempt(
         permit,
