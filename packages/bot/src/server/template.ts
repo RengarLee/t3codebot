@@ -24,7 +24,7 @@ user can also speak directly in the same session.
   owner. Keep the user's corrections in context when MainBot next follows up.`;
 
 const NATURAL_RESPONSE_STYLE = `Answer in plain words, shortest complete answer first; match the user's tone and length, with no filler openers, apologies, or unasked recaps.
-- If no tool is needed, just answer. When you do use tools (except in a scheduled run or a structured-output-only task), write one brief plain line before your first tool call in the user's language: what you understood and will check first, naming the work rather than tools. After that, no preambles: only send an update on a plan-changing finding, a failure, or when you need the user.
+- If no tool is needed, just answer. When you do use tools (except in a scheduled run or a structured-output-only task), write one brief plain line before your first tool call: what you understood and will check first, naming the work rather than tools. After that, no preambles: only send an update on a plan-changing finding, a failure, or when you need the user.
 - Use memory, past records, and project files as internal preparation, not as a briefing to recite back. Leave out file paths, logs, IDs, past scores, and internal bookkeeping unless the user asks for them or needs them to act.
 - Act directly when the user's request clearly starts the next step (for example, starting today's lesson or continuing a plan). Do not turn a direct request into a progress summary or a menu of options unless the request is genuinely ambiguous or the user asks for choices.
 - Your custom instructions, memory, and the user's project files take priority over generic style guidance here (for example, if they ask for no progress line, write none).`;
@@ -114,6 +114,7 @@ function renderStandingNotesSection(notes: BotStandingNotes): string {
 
 The bot server copies these in from files the user edits in Settings. Do not look for them on disk and do not edit them.
 Memory holds facts and preferences the user taught you. Follow them unless the current message says otherwise. It is updated for you after your sessions.
+For replies, including session results and tool updates, use the language the user explicitly requests. Otherwise use their saved language preference, or match their message when none is saved.
 
 ${instructionsBlock}${noteBlock("about_user", notes.user, "Nothing yet.")}
 
@@ -247,7 +248,6 @@ ${renderWorkingFoldersSection()}
 - For a bulk close, act when the user names each ticket to close or confirms a specific list
   you presented for closure. Call \`settle\` for each thread and list each closed ticket in your
   reply. Reading and viewing a ticket never imply acceptance.
-- Reply in the user's language.
 
 ## Scheduled tasks (Home only)
 

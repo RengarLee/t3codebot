@@ -6,7 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { applyMemoryOperations } from "./memoryOperations.ts";
+import { applyMemoryReview } from "./memoryOperations.ts";
 
 import {
   BOT_MEMORY_MAX_BYTES,
@@ -21,7 +21,7 @@ import {
   type BotFilePath,
   type BotFileSaveRequest,
 } from "../contracts.ts";
-import type { BotStoreShape } from "./db.ts";
+import type { BotStoreShape, MemoryLineChange } from "./db.ts";
 import { BotNotFoundError } from "./home.ts";
 import { BotCreateIoError, listStateDirBots } from "./registry.ts";
 
@@ -143,34 +143,39 @@ export const makeBotFileService = Effect.fn("bot.files.make")(function* <E = nev
     trigger: BotMemoryRevisionTrigger,
     reason: string,
     threadId: string | null = null,
+    changes: readonly MemoryLineChange[] = [],
   ) {
     if (!store || (file.path !== "MEMORY.md" && file.path !== "USER.md")) return;
     const scopeKey = memoryKey(botId, file.path);
     const latest = yield* store.latestMemoryRevision(scopeKey);
     const contentHash = fileVersion(file.content);
     if (latest?.contentHash === contentHash && reason !== "restore") return;
-    yield* store.insertMemoryRevision({
-      scopeKey,
-      revision: (latest?.revision ?? 0) + 1,
-      content: file.content,
-      contentHash,
-      trigger,
-      reason,
-      threadId,
-    });
+    yield* store.insertMemoryRevision(
+      {
+        scopeKey,
+        revision: (latest?.revision ?? 0) + 1,
+        content: file.content,
+        contentHash,
+        trigger,
+        reason,
+        threadId,
+      },
+      changes,
+    );
   });
   const write = Effect.fn("bot.files.write")(function* (
     request: BotFileSaveRequest,
     trigger: BotMemoryRevisionTrigger,
     reason: string,
     threadId: string | null = null,
+    changes: readonly MemoryLineChange[] = [],
   ) {
     const current = yield* readFile(stateDir, request.botId, request.path);
     if (current.version !== request.expectedVersion)
       return yield* new BotFileConflictError({ path: request.path });
     yield* record(request.botId, current, "external", "external");
     const file = yield* saveFile(stateDir, request);
-    yield* record(request.botId, file, trigger, reason, threadId);
+    yield* record(request.botId, file, trigger, reason, threadId, changes);
     yield* onChanged;
     return file;
   });
@@ -235,14 +240,20 @@ export const makeBotFileService = Effect.fn("bot.files.make")(function* <E = nev
           });
         const current = yield* readFile(stateDir, botId, path);
         if (current.version !== expectedVersion) return yield* new BotFileConflictError({ path });
-        const content = yield* Effect.try({
-          try: () => applyMemoryOperations(current.content, operations),
+        const { content, changes } = yield* Effect.try({
+          try: () => applyMemoryReview(current.content, operations),
           catch: (cause) =>
             new BotFileValidationError({
               detail: cause instanceof Error ? cause.message : "Invalid memory operations.",
             }),
         });
-        return yield* write({ botId, path, expectedVersion, content }, "review", reason, threadId);
+        return yield* write(
+          { botId, path, expectedVersion, content },
+          "review",
+          reason,
+          threadId,
+          changes,
+        );
       }),
     );
   return {

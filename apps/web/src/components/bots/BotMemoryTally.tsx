@@ -7,12 +7,12 @@ import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 
 export function BotMemoryTally({
   environmentId,
-  threadIds,
+  deliveryIds,
 }: {
   readonly environmentId: EnvironmentId | null;
-  readonly threadIds: ReadonlyArray<string>;
+  readonly deliveryIds: ReadonlyArray<string>;
 }) {
   const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
-  return <BotMemoryTallyLine threadIds={threadIds} httpBaseUrl={httpBaseUrl} locale={locale} />;
+  return <BotMemoryTallyLine deliveryIds={deliveryIds} httpBaseUrl={httpBaseUrl} locale={locale} />;
 }

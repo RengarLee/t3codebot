@@ -104,6 +104,8 @@ export interface BotHostThreadRunResult {
   readonly runId: string;
   readonly isLatestRun: boolean;
   readonly status: string | null;
+  /** An external stop takes precedence if it races the silence detector's stop. */
+  readonly stopSource?: "external" | "silence" | undefined;
   readonly createdBy?: "user" | "agent" | null | undefined;
   readonly scheduledTaskId?: string | undefined;
   /** The structured output the run must hand back, so a continuation can ask for the same. */
@@ -119,6 +121,11 @@ export interface BotHostThreadMessage {
   readonly text: string;
   /** Who wrote it: the person, an agent (a dispatched task, say), or unknown. */
   readonly createdBy: "user" | "agent" | null;
+}
+
+export interface BotDeliveryMemoryContext {
+  readonly ordinal: number;
+  readonly sources: ReadonlyArray<{ readonly ordinal: number; readonly messageId: string }>;
 }
 
 export type BotHostThreadLifecycleEvent =
@@ -165,6 +172,8 @@ export interface BotHostOrchestrationShape {
       readonly title: string;
       readonly updatedAt: string;
       readonly snoozedUntil: string | null;
+      readonly runId: string | null;
+      readonly requestedAt: string | null;
       readonly runStatus: string | null;
     }>,
     BotHostError
@@ -220,6 +229,12 @@ export interface BotHostOrchestrationShape {
   readonly readThreadMessages: (
     threadId: string,
   ) => Effect.Effect<ReadonlyArray<BotHostThreadMessage> | null, BotHostError>;
+  readonly readDeliveryMemoryContext: (
+    threadId: string,
+    runId: string,
+    homeThreadId: string,
+    afterOrdinal: number,
+  ) => Effect.Effect<BotDeliveryMemoryContext | null, BotHostError>;
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 

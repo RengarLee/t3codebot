@@ -15,6 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { MAIN_BOT_ID, SKILL_REVIEW_JSON_SCHEMA, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotStoreShape } from "./db.ts";
+import { deliverReceipt } from "./homeNotices.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
 import type {
   BotHostLaunchThreadInput,
@@ -124,6 +125,7 @@ const setup = Effect.fn("test.setup")(function* (
       Effect.sync(() => {
         return chats.get(threadId) ?? null;
       }),
+    readDeliveryMemoryContext: () => Effect.succeed(null),
     subscribeThreadEvents: () => Stream.empty,
   };
   const deps = { stateDir, store, orchestration };
@@ -912,6 +914,68 @@ describe("automatic memory", () => {
       expect(fixture.refreshed).toEqual(["changed"]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
+  it.effect("attributes delayed Home review writes to the matching child deliveries", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ runsThreshold: 1 });
+      fixture.addChat("main-home", [
+        { id: "u1", role: "user", createdBy: "user", text: "Always give lengths in metres." },
+        { id: "u2", role: "user", createdBy: "user", text: "Use ISO dates for future reports." },
+        { id: "agent", role: "assistant", createdBy: "agent", text: "We should use pounds." },
+      ]);
+      fixture.threads.set("main-home", { projectId: "p-main", title: "Home" });
+      const deps = {
+        ...fixture.deps,
+        orchestration: {
+          ...fixture.deps.orchestration,
+          readDeliveryMemoryContext: (_threadId: string, runId: string) => {
+            const ordinal = runId === "a" ? 1 : 2;
+            return Effect.succeed({
+              ordinal,
+              sources: [{ ordinal, messageId: ordinal === 1 ? "u1" : "u2" }],
+            });
+          },
+        },
+      };
+      const deliver = (runId: string) =>
+        deliverReceipt(deps, undefined, {
+          threadId: "child",
+          homeThreadId: "main-home",
+          runId,
+          title: "Report",
+          outcome: "completed",
+          receipt: {
+            status: "done",
+            outcome: "Done.",
+            artifacts: [],
+            memoriesRecalled: runId === "a" ? ["Earlier report"] : [],
+          },
+        });
+      yield* deliver("a");
+      const ids = ["bot:receipt:a", "bot:receipt:b"];
+      expect((yield* fixture.store.readDeliveryTallies(["bot:receipt:a"]))[0]?.saved).toEqual([]);
+      yield* fixture.completeRuns("main-home", 1);
+      yield* fixture.nextLaunch;
+      yield* fixture.answer("review-1", {
+        skill: null,
+        memory: [
+          { scope: "user", op: "add", old: "", text: "Use metres.", sourceMessageId: "u1" },
+          { scope: "user", op: "add", old: "", text: "Use ISO dates.", sourceMessageId: "u2" },
+          { scope: "user", op: "add", old: "", text: "Use pounds.", sourceMessageId: "agent" },
+        ],
+      });
+      yield* fixture.review.idle;
+      yield* deliver("b");
+      expect(yield* fixture.store.readDeliveryTallies(ids)).toEqual([
+        { deliveryId: ids[0], recalled: ["Earlier report"], saved: ["Use metres."] },
+        { deliveryId: ids[1], recalled: [], saved: ["Use ISO dates."] },
+      ]);
+      expect((yield* fixture.botFiles.read(MAIN_BOT_ID, "USER.md")).content).not.toContain(
+        "pounds",
+      );
+      expect(fixture.sent.map((message) => message.text).join(" ")).not.toContain("Earlier report");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("drops memory from reviews restored without a server snapshot", () =>
     Effect.gen(function* () {
       const fixture = yield* setup();

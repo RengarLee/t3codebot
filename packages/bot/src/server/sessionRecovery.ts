@@ -108,10 +108,12 @@ const recover = Effect.fn("bot.sessionRecovery.recover")(function* (
     ].join(" "),
     artifacts: [],
   };
-  yield* deps.store.upsertSessionReceipt(session.ownerId, threadId, receipt);
+  yield* deps.store.upsertSessionReceipt(session.ownerId, threadId, receipt, runId);
   yield* writeOpenSessionLedger(deps);
-  const retries =
-    state.attempts === 1 ? "1 automatic retry" : `${state.attempts} automatic retries`;
+  const retrySummary =
+    state.attempts === 0
+      ? "No automatic retry was started."
+      : `It stopped again after ${state.attempts} automatic ${state.attempts === 1 ? "retry" : "retries"}.`;
   yield* deliverReceipt(deps, delivery, {
     threadId,
     homeThreadId: session.homeThreadId,
@@ -119,9 +121,9 @@ const recover = Effect.fn("bot.sessionRecovery.recover")(function* (
     title: session.thread.title,
     receipt,
     outcome: "failed",
-    note: `It stopped again after ${retries}. Tell the user which matter this is, where it stopped and what was already done (anything sent, deleted or paid first), then ask whether to retry, try another way, or park it. Do not retry before the user answers.`,
+    note: `${retrySummary} Tell the user which matter this is, where it stopped and what was already done (anything sent, deleted or paid first), then ask whether to retry, try another way, or park it. Do not retry before the user answers.`,
   });
-  yield* writeRecovery(deps, threadId, { ...state, handledRunId: runId, silenceStop: null });
+  yield* writeRecovery(deps, threadId, { ...EMPTY_RECOVERY, handledRunId: runId });
   return true;
 });
 
@@ -139,9 +141,15 @@ export const handleStoppedRun = Effect.fn("bot.sessionRecovery.handleStoppedRun"
 ) {
   if (latest.createdBy !== "agent" || latest.scheduledTaskId !== undefined) return null;
   const state = yield* readRecovery(deps, latest.threadId);
-  const silenceStop = state.silenceStop?.runId === latest.runId ? state.silenceStop : null;
-  if (status === "interrupted" && silenceStop === null) return null;
   if (state.handledRunId === latest.runId || !latest.isLatestRun) return false;
+  const silenceStop = state.silenceStop?.runId === latest.runId ? state.silenceStop : null;
+  if (
+    latest.stopSource === "external" ||
+    (status === "interrupted" && (silenceStop === null || latest.stopSource !== "silence"))
+  ) {
+    yield* resetSessionRecovery(deps, latest.threadId);
+    return null;
+  }
   return yield* recover(
     deps,
     delivery,
@@ -166,11 +174,20 @@ const settlePendingSilenceStops = Effect.fn("bot.sessionRecovery.settlePendingSt
     const threadId = key.slice(RECOVERY_KEY_PREFIX.length);
     yield* Effect.gen(function* () {
       const latest = yield* deps.orchestration.readRunResult(threadId, stop.runId);
+      if (latest?.isLatestRun && latest.stopSource === "external") {
+        yield* resetSessionRecovery(deps, threadId);
+        return;
+      }
       const session = yield* resolveBotSession(deps, threadId);
-      if (latest?.isLatestRun === true && session !== null && state.handledRunId !== stop.runId) {
+      if (
+        latest?.isLatestRun === true &&
+        session !== null &&
+        state.handledRunId !== stop.runId &&
+        !isBotBackgroundThreadTitle(session.thread.title)
+      ) {
         const stopped = latest.status === "interrupted" || latest.status === "failed";
         const ended = latest.status === "completed" || latest.status === "cancelled";
-        if (stopped || !ended) {
+        if (!ended && (latest.status !== "interrupted" || latest.stopSource === "silence")) {
           // The provider acknowledges a stop asynchronously; give it time before giving up on it.
           if (!stopped && now - stop.requestedAt < SILENCE_STOP_CONFIRM_MS) return;
           yield* recover(deps, delivery, session, latest, state, "silent", {
@@ -211,7 +228,10 @@ export const checkSilentSessions = Effect.fn("bot.sessionRecovery.checkSilentSes
       const latest = yield* deps.orchestration.readRunResult(threadId, runId);
       if (
         latest?.isLatestRun !== true ||
-        latest.status !== "running" ||
+        (latest.status !== "running" &&
+          latest.status !== "starting" &&
+          latest.status !== "preparing") ||
+        latest.stopSource !== undefined ||
         latest.createdBy !== "agent" ||
         latest.scheduledTaskId !== undefined ||
         latest.output !== null

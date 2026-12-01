@@ -261,31 +261,10 @@ describe("bot server module", () => {
       const fs = yield* FileSystem.FileSystem;
       const stateDir = yield* fs.makeTempDirectoryScoped();
       const store = yield* openBotStore((yield* resolveBotStoragePaths(stateDir)).sqlitePath);
-      yield* store.upsertSessionReceipt(MAIN_BOT_ID, "matter", {
-        status: "done",
-        outcome: "Sent the report.",
-        artifacts: [],
-        memoriesRecalled: ["Reports go to Alice"],
+      yield* store.recordDeliveryMemory("matter", "bot:receipt:one", ["Reports go to Alice"], {
+        ordinal: 1,
+        sources: [],
       });
-      const revision = (
-        scopeKey: string,
-        revision: number,
-        content: string,
-        threadId: string | null,
-      ) =>
-        store.insertMemoryRevision({
-          scopeKey,
-          revision,
-          content,
-          contentHash: `${scopeKey}:${revision}`,
-          trigger: threadId === null ? "user_manual" : "review",
-          reason: "",
-          threadId,
-        });
-      yield* revision("bot:main", 1, "- Old fact\n- Weekly at 9\n", null);
-      yield* revision("bot:main", 2, "- Old fact\n- Weekly at 10\n- Alice wants PDFs\n", "matter");
-      yield* revision("shared", 1, "- Lives in Berlin\n", "matter");
-      yield* revision("bot:main", 3, "- Weekly at 10\n- Alice wants PDFs\n- Other\n", "other");
 
       const routes = botHttpRoutesLayer.pipe(
         Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize: () => Effect.void })),
@@ -302,19 +281,25 @@ describe("bot server module", () => {
         Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
         (web) =>
           Effect.promise(async () => {
-            const response = await web.handler(tally({ threadIds: ["matter", "quiet"] }), services);
+            const response = await web.handler(
+              tally({ deliveryIds: ["bot:receipt:one", "quiet"] }),
+              services,
+            );
             expect(await response.json()).toEqual({
               tallies: [
                 {
-                  threadId: "matter",
+                  deliveryId: "bot:receipt:one",
                   recalled: ["Reports go to Alice"],
-                  saved: ["Weekly at 10", "Alice wants PDFs", "Lives in Berlin"],
+                  saved: [],
                 },
-                { threadId: "quiet", recalled: [], saved: [] },
+                { deliveryId: "quiet", recalled: [], saved: [] },
               ],
             });
+            expect(
+              await (await web.handler(tally({ threadIds: ["matter"] }), services)).json(),
+            ).toEqual({ tallies: [] });
             const tooMany = Array.from({ length: 21 }, (_, index) => `t${index}`);
-            expect((await web.handler(tally({ threadIds: tooMany }), services)).status).toBe(400);
+            expect((await web.handler(tally({ deliveryIds: tooMany }), services)).status).toBe(400);
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );

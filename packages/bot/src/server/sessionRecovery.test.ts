@@ -13,7 +13,7 @@ import {
   BOT_SESSION_RETRY_TEXT,
   BOT_SILENCE_RETRY_TEXT,
   BOT_SILENCE_STOP_REASON,
-  botMattersWakeDetail,
+  botDeliveryWakeDetail,
 } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent, startBotEventSyncWorker } from "./eventSync.ts";
@@ -33,11 +33,13 @@ const baseOrchestration = (
   isThreadBusy: () => Effect.succeed(false),
   readOpenSessions: () =>
     Effect.succeed(
-      ["matter", "stuck"].map((threadId) => ({
+      Object.entries({ matter: "r1", stuck: "s1", race: "user-wins" }).map(([threadId, runId]) => ({
         threadId,
         title: threadId,
         updatedAt: "2026-12-01T00:00:00.000Z",
         snoozedUntil: null,
+        runId,
+        requestedAt: "2026-11-30T23:00:00.000Z",
         runStatus: "running",
       })),
     ),
@@ -49,7 +51,12 @@ const baseOrchestration = (
     Effect.succeed({
       threadId,
       projectId: "p",
-      title: threadId === "review" ? "Skill review: matter" : threadId,
+      title:
+        threadId === "review"
+          ? "Skill review: matter"
+          : threadId === "dream"
+            ? "Dream: memory review"
+            : threadId,
     }),
   launchThread: () => Effect.die("unused"),
   sendMessage: (input) =>
@@ -58,6 +65,7 @@ const baseOrchestration = (
     ),
   settleThread: () => Effect.void,
   readThreadMessages: () => Effect.succeed(null),
+  readDeliveryMemoryContext: () => Effect.succeed(null),
   subscribeThreadEvents: () => Stream.empty,
 });
 
@@ -111,20 +119,50 @@ describe("bot session recovery", () => {
           { threadId: "matter", clientRequestId: "bot:retry:r2" },
         ]);
 
+        yield* applyThreadLifecycleEvent(
+          deps,
+          {
+            type: "run_output",
+            threadId: "matter",
+            runId: "stale",
+            output: { status: "done", outcome: "Finished an older task.", artifacts: [] },
+          },
+          undefined,
+          delivery,
+        );
         yield* applyThreadLifecycleEvent(deps, failed("r3"), undefined, delivery);
         const [home] = yield* drain;
         expect(home).toMatchObject({
           threadId: "home",
           clientRequestId: "bot:notice:bot:receipt:r3",
-          notification: { outcome: "failed", detail: botMattersWakeDetail(["matter"]) },
+          notification: { outcome: "failed", detail: botDeliveryWakeDetail(["bot:receipt:r3"]) },
         });
         expect(home?.text).toContain("Session finished (needs_decision)");
         expect(home?.text).toContain("emailed it to Alice");
         expect(home?.text).toContain("after 2 automatic retries");
+        yield* applyThreadLifecycleEvent(
+          deps,
+          { type: "run_status", threadId: "matter", runId: "r3", status: "completed" },
+          undefined,
+          delivery,
+        );
         expect(yield* store.listSessionReceipts("main")).toMatchObject([
           { threadId: "matter", status: "needs_decision" },
         ]);
 
+        for (const runId of ["approved-1", "approved-2", "approved-3", "approved-3"]) {
+          yield* applyThreadLifecycleEvent(deps, failed(runId), undefined, delivery);
+        }
+        expect((yield* drain).map((message) => message.clientRequestId)).toEqual([
+          "bot:retry:approved-1",
+          "bot:retry:approved-2",
+          "bot:notice:bot:receipt:approved-3",
+        ]);
+
+        yield* applyThreadLifecycleEvent(deps, failed("before-stop"), undefined, delivery);
+        expect((yield* drain).map((message) => message.clientRequestId)).toEqual([
+          "bot:retry:before-stop",
+        ]);
         yield* applyThreadLifecycleEvent(
           deps,
           { type: "run_status", threadId: "matter", runId: "user-stop", status: "interrupted" },
@@ -133,6 +171,32 @@ describe("bot session recovery", () => {
         );
         expect((yield* drain).map((message) => message.threadId)).toEqual(["home"]);
 
+        for (const runId of ["after-stop-1", "after-stop-2"]) {
+          yield* applyThreadLifecycleEvent(deps, failed(runId), undefined, delivery);
+        }
+        expect((yield* drain).map((message) => message.clientRequestId)).toEqual([
+          "bot:retry:after-stop-1",
+          "bot:retry:after-stop-2",
+        ]);
+        yield* applyThreadLifecycleEvent(
+          deps,
+          { ...failed("dream-run"), threadId: "dream" },
+          undefined,
+          delivery,
+        );
+        yield* applyThreadLifecycleEvent(
+          deps,
+          {
+            type: "run_output",
+            threadId: "dream",
+            runId: "dream-run",
+            output: { status: "done", outcome: "Dreamed", artifacts: [] },
+          },
+          undefined,
+          delivery,
+        );
+        expect(yield* drain).toEqual([]);
+        expect(yield* store.listSessionReceipts("main", ["dream"])).toEqual([]);
         yield* applyThreadLifecycleEvent(
           deps,
           {
@@ -168,6 +232,7 @@ describe("bot session recovery", () => {
         const running = new Map([
           ["home", "h1"],
           ["review", "v1"],
+          ["dream", "d1"],
           ["human", "u1"],
           ["matter", "r1"],
         ]);
@@ -200,7 +265,18 @@ describe("bot session recovery", () => {
               threadId,
               runId,
               isLatestRun: running.get(threadId) === runId,
-              status: stopped.has(runId) ? "interrupted" : "running",
+              status: stopped.has(runId)
+                ? "interrupted"
+                : runId === "r1"
+                  ? "preparing"
+                  : runId === "r2"
+                    ? "starting"
+                    : "running",
+              stopSource: stopped.has(runId)
+                ? threadId === "race"
+                  ? "external"
+                  : "silence"
+                : undefined,
               createdBy: threadId === "human" ? "user" : "agent",
               outputSchema: { type: "object" },
               assistantText: null,
@@ -210,6 +286,7 @@ describe("bot session recovery", () => {
             Effect.succeed([
               { id: "m", role: "assistant", createdBy: "agent", text: "Draft is saved." },
             ]),
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () => Stream.fromQueue(events),
         };
         const deps = { stateDir, store, orchestration };
@@ -223,13 +300,20 @@ describe("bot session recovery", () => {
           outputSchema: { type: "object" },
           clientRequestId: "bot:retry:r1",
         });
+        yield* applyThreadLifecycleEvent(
+          deps,
+          { type: "run_status", threadId: "matter", runId: "r1", status: "interrupted" },
+          undefined,
+          delivery,
+        );
+        expect(yield* Queue.size(sent)).toBe(0);
         yield* TestClock.adjust(SILENCE_CHECK_INTERVAL_MS);
         expect(yield* Queue.take(sent)).toMatchObject({ clientRequestId: "bot:retry:r2" });
         yield* TestClock.adjust(SILENCE_CHECK_INTERVAL_MS);
         const exhausted = yield* Queue.take(sent);
         expect(exhausted).toMatchObject({
           threadId: "home",
-          notification: { detail: botMattersWakeDetail(["matter"]) },
+          notification: { detail: botDeliveryWakeDetail(["bot:receipt:r3"]) },
         });
         expect(exhausted.text).toContain("No session activity for an hour.");
         expect(exhausted.text).toContain("Last observed step: Run tests.");
@@ -244,9 +328,32 @@ describe("bot session recovery", () => {
         const unconfirmed = yield* Queue.take(sent);
         expect(unconfirmed).toMatchObject({
           threadId: "home",
-          notification: { detail: botMattersWakeDetail(["stuck"]) },
+          notification: { detail: botDeliveryWakeDetail(["bot:receipt:s1"]) },
         });
         expect(unconfirmed.text).toContain("The provider did not confirm it stopped.");
+        expect(unconfirmed.text).toContain("No automatic retry was started.");
+        stopped.add("s1");
+        yield* applyThreadLifecycleEvent(
+          deps,
+          { type: "run_status", threadId: "stuck", runId: "s1", status: "interrupted" },
+          undefined,
+          delivery,
+        );
+        expect(yield* store.listSessionReceipts("main", ["stuck"])).toMatchObject([
+          { status: "needs_decision" },
+        ]);
+        expect(yield* Queue.size(sent)).toBe(0);
+
+        running.set("race", "user-wins");
+        yield* TestClock.adjust(SILENCE_CHECK_INTERVAL_MS);
+        expect(yield* Queue.take(stops)).toMatchObject({ runId: "user-wins" });
+        expect(yield* Queue.take(sent)).toMatchObject({
+          threadId: "home",
+          clientRequestId: "bot:notice:bot:receipt:user-wins",
+        });
+        expect(yield* store.listSessionReceipts("main", ["race"])).toMatchObject([
+          { status: "blocked" },
+        ]);
         expect(yield* Queue.size(sent)).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );

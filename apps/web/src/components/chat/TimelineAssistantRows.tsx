@@ -70,10 +70,10 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </AssistantCitationSource>
         </div>
-        {row.botMatterThreadIds && (
+        {row.botDeliveryIds && (
           <BotMemoryTally
             environmentId={ctx.threadRef?.environmentId ?? null}
-            threadIds={row.botMatterThreadIds}
+            deliveryIds={row.botDeliveryIds}
           />
         )}
         {!row.showAssistantMeta && row.projectedItem?.item.status === "interrupted" ? (

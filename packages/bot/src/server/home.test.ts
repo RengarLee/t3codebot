@@ -56,6 +56,7 @@ function makeHost() {
     findSilentRuns: () => Effect.succeed([]),
     interruptRun: () => Effect.void,
     readThreadMessages: () => Effect.succeed(null),
+    readDeliveryMemoryContext: () => Effect.succeed(null),
     subscribeThreadEvents: () => Stream.empty,
   };
   return { orchestration, projectsByRoot, liveThreads, syncedFolders, launches };

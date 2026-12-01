@@ -1,6 +1,6 @@
 import {
   BOT_WAKE_NOTIFICATION_DETAIL,
-  botMattersWakeDetail,
+  botDeliveryWakeDetail,
   isHiddenBotWakeNotification,
 } from "@t3tools/bot/contracts";
 import { MessageId, RunId } from "@t3tools/contracts";
@@ -38,12 +38,12 @@ describe("bot session interaction", () => {
       isHiddenBotWakeNotification({ type: "user_message", detail: BOT_WAKE_NOTIFICATION_DETAIL }),
     ).toBe(false);
 
-    const botWake: TimelineEntry = {
-      id: "wake-bot",
+    const wake = (id: string, detail: string): TimelineEntry => ({
+      id,
       kind: "work",
       createdAt: at(10),
       entry: {
-        id: "wake-bot",
+        id,
         createdAt: at(10),
         runId: RunId.make("run-bot-wake"),
         label: "Weekly PRs",
@@ -53,11 +53,11 @@ describe("bot session interaction", () => {
           visibility: "local",
           item: {
             type: "notification",
-            detail: botMattersWakeDetail(["session-1"]),
+            detail,
           },
         } as never,
       },
-    };
+    });
     const reply: TimelineEntry = {
       id: "reply-1",
       kind: "message",
@@ -111,7 +111,15 @@ describe("bot session interaction", () => {
     };
     for (const toolCallVisibility of ["showAll", "zen"] as const) {
       const rows = deriveMessagesTimelineRows({
-        timelineEntries: [botWake, earlier, reply, normalWake, unrelated],
+        timelineEntries: [
+          wake("wake-bot", botDeliveryWakeDetail(["receipt-1", "receipt-2"])),
+          wake("wake-next", botDeliveryWakeDetail(["receipt-2", "receipt-3"])),
+          wake("legacy", "bot:wake:matters:session-1"),
+          earlier,
+          reply,
+          normalWake,
+          unrelated,
+        ],
         isWorking: false,
         activeTurnStartedAt: null,
         latestRun: null,
@@ -122,14 +130,14 @@ describe("bot session interaction", () => {
 
       const ids = rows.map((row) => row.id);
       expect(ids).not.toContain("wake-bot");
+      expect(ids).not.toContain("wake-next");
+      expect(ids).not.toContain("legacy");
       expect(ids).toContain("wake-normal");
       expect(
         rows.flatMap((row) =>
-          row.kind === "message" && row.botMatterThreadIds
-            ? [[row.id, row.botMatterThreadIds]]
-            : [],
+          row.kind === "message" && row.botDeliveryIds ? [[row.id, row.botDeliveryIds]] : [],
         ),
-      ).toEqual([["reply-1", ["session-1"]]]);
+      ).toEqual([["reply-1", ["receipt-1", "receipt-2", "receipt-3"]]]);
     }
   });
 });

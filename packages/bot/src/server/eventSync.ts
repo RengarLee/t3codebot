@@ -9,6 +9,7 @@ import {
   BotWorkingFoldersUpdateSchema,
   MAIN_BOT_ID,
   SKILL_REVIEW_TITLE_PREFIX,
+  isBotBackgroundThreadTitle,
   type BotSessionReceipt,
 } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
@@ -138,6 +139,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       }
       return false;
     }
+    if (thread !== null && isBotBackgroundThreadTitle(thread.title)) return false;
   }
 
   if (event.type === "run_output") {
@@ -153,10 +155,17 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       return false;
 
     if (receipt._tag === "Some") {
-      yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
-      yield* resetSessionRecovery(deps, event.threadId);
-      if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
-      yield* writeOpenSessionLedger(deps);
+      if (run.isLatestRun) {
+        yield* deps.store.upsertSessionReceipt(
+          session.ownerId,
+          event.threadId,
+          receipt.value,
+          event.runId,
+        );
+        yield* resetSessionRecovery(deps, event.threadId);
+        if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
+        yield* writeOpenSessionLedger(deps);
+      }
       yield* deliverReceipt(deps, delivery, {
         threadId: event.threadId,
         homeThreadId: session.homeThreadId,
@@ -168,7 +177,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       return true;
     }
 
-    if (session.ownerId !== MAIN_BOT_ID) return false;
+    if (session.ownerId !== MAIN_BOT_ID || !run.isLatestRun) return false;
 
     if (workingFoldersUpdate?._tag !== "Some") return false;
     const updated = yield* applyBotWorkingFoldersUpdate(deps, workingFoldersUpdate.value).pipe(
@@ -234,7 +243,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   if (session === null) return false;
 
   const latest = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
-  if (latest === null) return false;
+  if (latest === null || latest.status !== event.status) return false;
   if (event.status === "completed" && latest.isLatestRun) {
     yield* resetSessionRecovery(deps, event.threadId);
   }
@@ -267,7 +276,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       artifacts: [],
     } satisfies BotSessionReceipt;
     if (latest.isLatestRun) {
-      yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
+      yield* deps.store.upsertSessionReceipt(
+        session.ownerId,
+        event.threadId,
+        fallback,
+        event.runId,
+      );
       yield* writeOpenSessionLedger(deps);
     }
     yield* deliverReceipt(deps, delivery, {
@@ -281,6 +295,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return true;
   }
 
+  if (!latest.isLatestRun) return false;
   const recovered = yield* handleStoppedRun(deps, delivery, session, latest, event.status);
   if (recovered !== null) return recovered;
 
@@ -291,10 +306,8 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       : `Session ended (${event.status}).`,
     artifacts: [],
   } satisfies BotSessionReceipt;
-  if (latest.isLatestRun) {
-    yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback);
-    yield* writeOpenSessionLedger(deps);
-  }
+  yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback, event.runId);
+  yield* writeOpenSessionLedger(deps);
   yield* deliverReceipt(deps, delivery, {
     threadId: event.threadId,
     homeThreadId: session.homeThreadId,

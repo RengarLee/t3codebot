@@ -11,7 +11,7 @@ import * as Stream from "effect/Stream";
 import {
   BOT_SESSION_RETRY_TEXT,
   BOT_WAKE_NOTIFICATION_DETAIL,
-  botMattersWakeDetail,
+  botDeliveryWakeDetail,
 } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent, startBotEventSyncWorker } from "./eventSync.ts";
@@ -77,6 +77,7 @@ describe("bot session receipts", () => {
         findSilentRuns: () => Effect.succeed([]),
         interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
+        readDeliveryMemoryContext: () => Effect.succeed(null),
         subscribeThreadEvents: () => Stream.empty,
       };
       const deps = { stateDir, store, orchestration };
@@ -146,9 +147,16 @@ describe("bot session receipts", () => {
             findSilentRuns: () => Effect.succeed([]),
             interruptRun: () => Effect.void,
             readThreadMessages: () => Effect.succeed(null),
+            readDeliveryMemoryContext: () => Effect.succeed(null),
             subscribeThreadEvents: () => Stream.empty,
           };
           const deps = { stateDir, store, orchestration };
+          yield* store.upsertSessionReceipt(
+            owner,
+            threadId,
+            { status: "needs_decision", outcome: "Newer decision", artifacts: [] },
+            "user-new",
+          );
           for (const runId of ["user-old", "bot-old", "user-new"]) {
             yield* applyThreadLifecycleEvent(deps, output(threadId, runId, receipt));
             yield* applyThreadLifecycleEvent(deps, {
@@ -158,8 +166,8 @@ describe("bot session receipts", () => {
               status: "completed",
             });
           }
-          expect((yield* store.listSessionReceipts(owner)).map((entry) => entry.threadId)).toEqual([
-            threadId,
+          expect(yield* store.listSessionReceipts(owner)).toMatchObject([
+            { threadId, status: "needs_decision", outcome: "Newer decision" },
           ]);
         }
         expect(sent.map((entry) => entry.clientRequestId)).toEqual([
@@ -245,6 +253,8 @@ describe("bot session receipts", () => {
                 title: `Title of ${threadId}`,
                 updatedAt: "2026-11-30T12:00:00.000Z",
                 snoozedUntil: threadId === "survey" ? "2026-12-01T12:00:00.000Z" : null,
+                runId: resultsByThread.get(threadId)?.runId ?? null,
+                requestedAt: "2026-11-30T11:00:00.000Z",
                 runStatus: "completed",
               })),
             ),
@@ -272,6 +282,7 @@ describe("bot session receipts", () => {
           findSilentRuns: () => Effect.succeed([]),
           interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("fix", "r1", receipt),
@@ -323,7 +334,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of fix",
               outcome: "completed",
-              detail: botMattersWakeDetail(["fix"]),
+              detail: botDeliveryWakeDetail(["bot:receipt:r1"]),
             },
             clientRequestId: "bot:receipt:r1",
           },
@@ -333,7 +344,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of survey",
               outcome: "completed",
-              detail: botMattersWakeDetail(["survey"]),
+              detail: botDeliveryWakeDetail(["bot:receipt:r5"]),
             },
             clientRequestId: "bot:receipt:r5",
           },
@@ -436,6 +447,7 @@ describe("bot session receipts", () => {
                   },
             );
           },
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("update-ok", "r-add", updatesByRun.get("r-add")?.output),
@@ -596,6 +608,7 @@ describe("bot session receipts", () => {
           findSilentRuns: () => Effect.succeed([]),
           interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("report", "r-report", longReceipt),
@@ -666,6 +679,7 @@ describe("skill review feed", () => {
         findSilentRuns: () => Effect.succeed([]),
         interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
+        readDeliveryMemoryContext: () => Effect.succeed(null),
         subscribeThreadEvents: () => Stream.empty,
       };
       const counted: Array<readonly [string, string]> = [];

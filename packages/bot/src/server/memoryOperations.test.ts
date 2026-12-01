@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { applyMemoryOperations } from "./memoryOperations.ts";
+import { applyMemoryOperations, applyMemoryReview } from "./memoryOperations.ts";
 
 describe("memory operations", () => {
   it("preserves free text while adding, deduplicating, replacing and removing facts", () => {
@@ -40,4 +40,23 @@ describe("memory operations", () => {
       applyMemoryOperations("中".repeat(1365), [{ op: "add", scope: "bot", old: "", text: "x" }]),
     ).toThrow("4 KB");
   });
+});
+
+it("credits the effective edit, skips duplicate additions, and drops facts removed within a review", () => {
+  const add = {
+    op: "add",
+    scope: "user",
+    old: "",
+    text: "Metric units",
+    sourceMessageId: "first",
+  } as const;
+  const duplicate = { ...add, sourceMessageId: "second" };
+  expect(applyMemoryReview("", [add, duplicate]).changes).toEqual([
+    { line: "Metric units", added: true, sourceMessageId: "first" },
+  ]);
+  const replace = { ...duplicate, op: "replace", old: add.text, text: "Metres" } as const;
+  expect(applyMemoryReview("", [add, replace]).changes).toEqual([
+    { line: "Metres", added: true, sourceMessageId: "second" },
+  ]);
+  expect(applyMemoryReview("", [add, { ...replace, op: "remove", text: "" }]).changes).toEqual([]);
 });

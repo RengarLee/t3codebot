@@ -21,7 +21,7 @@ import {
   BOT_TICKET_PRIORITY,
   isBotTicketSnoozed,
   isBotTicketThread,
-  resolveBotTicketStatus,
+  resolveBotTicket,
 } from "./botTicketStatus";
 import { botTicketActions } from "./botTicketActions";
 
@@ -93,8 +93,7 @@ function BotHomeTickets({
         isBotTicketSnoozed(thread, now)
       )
         return [];
-      const receipt = receipts.get(thread.id);
-      const status = resolveBotTicketStatus(thread, receipt);
+      const { status, outcome } = resolveBotTicket(thread, receipts.get(thread.id));
       if (
         status === null ||
         status === "settled" ||
@@ -109,10 +108,10 @@ function BotHomeTickets({
           status,
           summary:
             status === "failed" || status === "limited"
-              ? (thread.runtime?.lastError ?? receipt?.outcome)
+              ? (thread.runtime?.lastError ?? outcome)
               : status === "approval" || status === "input"
                 ? undefined
-                : receipt?.outcome,
+                : outcome,
         },
       ];
     })

@@ -106,6 +106,7 @@ const setup = Effect.fn("test.setup")(function* (
       Effect.sync(() => {
         return chats.get(threadId) ?? null;
       }),
+    readDeliveryMemoryContext: () => Effect.succeed(null),
     subscribeThreadEvents: () => Stream.empty,
   };
   const deps = { stateDir, store, orchestration };

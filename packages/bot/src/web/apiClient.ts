@@ -401,12 +401,17 @@ export function startSkillReview(botId: string, options?: BotApiClientOptions) {
   return postSkillCommand("reviewNow", { botId }, SkillReviewNowResponseSchema, options);
 }
 
-/** What each matter recalled and saved; read-only and never shown to the model. */
+/** What each delivery recalled and saved; read-only and never shown to the model. */
 export function fetchBotMemoryTallies(
-  threadIds: ReadonlyArray<string>,
+  deliveryIds: ReadonlyArray<string>,
   options?: BotApiClientOptions,
 ) {
-  return postCommand(BOT_MEMORY_TALLY_ROUTE, { threadIds }, BotMemoryTallyResponseSchema, options);
+  return postCommand(
+    BOT_MEMORY_TALLY_ROUTE,
+    { deliveryIds },
+    BotMemoryTallyResponseSchema,
+    options,
+  );
 }
 
 export function listBotSchedules(botId: string, options?: BotApiClientOptions) {

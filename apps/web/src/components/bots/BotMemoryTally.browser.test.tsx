@@ -2,12 +2,12 @@ import { expect, it, vi } from "vite-plus/test";
 
 vi.mock(import("@t3tools/bot/web/apiClient"), async (importOriginal) => ({
   ...(await importOriginal()),
-  fetchBotMemoryTallies: vi.fn<typeof fetchBotMemoryTallies>(async (threadIds) => ({
-    tallies: threadIds.map((threadId) =>
-      threadId === "quiet"
-        ? { threadId, recalled: [], saved: [] }
+  fetchBotMemoryTallies: vi.fn<typeof fetchBotMemoryTallies>(async (deliveryIds) => ({
+    tallies: deliveryIds.map((deliveryId) =>
+      deliveryId === "quiet"
+        ? { deliveryId, recalled: [], saved: [] }
         : {
-            threadId,
+            deliveryId,
             recalled: ["Reports go to Alice"],
             saved: ["Alice wants PDFs", "Weekly at 10"],
           },
@@ -15,13 +15,14 @@ vi.mock(import("@t3tools/bot/web/apiClient"), async (importOriginal) => ({
   })),
 }));
 
+import { BOT_MEMORY_TALLY_MAX_DELIVERIES } from "@t3tools/bot/contracts";
 import { act, fakeTimers, render } from "../../../test/render";
 import { BotMemoryTallyLine } from "@t3tools/bot/web/BotMemoryTallyLine";
 import { fetchBotMemoryTallies } from "@t3tools/bot/web/apiClient";
 
 it("expands the memory line into a read-only list and stays hidden when nothing was used", async () => {
   await using screen = await render(
-    <BotMemoryTallyLine threadIds={["matter"]} httpBaseUrl="tally-test" locale="en" />,
+    <BotMemoryTallyLine deliveryIds={["matter"]} httpBaseUrl="tally-test" locale="en" />,
   );
   const line = screen.getByRole("button", { name: "Recalled 1 · Saved 2" });
   await expect.element(line).toBeVisible();
@@ -35,44 +36,56 @@ it("expands the memory line into a read-only list and stays hidden when nothing 
   expect(list.getByRole("button").elements()).toHaveLength(0);
 
   await screen.rerender(
-    <BotMemoryTallyLine threadIds={["quiet"]} httpBaseUrl="tally-test" locale="en" />,
+    <BotMemoryTallyLine deliveryIds={["quiet"]} httpBaseUrl="tally-test" locale="en" />,
   );
   await expect.element(screen.getByText("Reports go to Alice")).not.toBeInTheDocument();
   await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
 });
 
-it("refreshes later memory writes in one request per environment and stops on unmount", async () => {
+it("batches only unique deliveries and updates the matching result when its review finishes", async () => {
   let saved: string[] = [];
+  const earlier = Array.from({ length: BOT_MEMORY_TALLY_MAX_DELIVERIES }, (_, n) => `earlier-${n}`);
+  const later = "later,receipt";
   const fetchTallies = vi.mocked(fetchBotMemoryTallies);
   fetchTallies.mockClear();
   await fetchTallies.withImplementation(
-    async (threadIds) => ({
-      tallies: threadIds.map((threadId) => ({ threadId, recalled: [], saved })),
+    async (deliveryIds) => ({
+      tallies: deliveryIds.map((deliveryId) => ({
+        deliveryId,
+        recalled: [],
+        saved: deliveryId === later ? saved : [],
+      })),
     }),
     async () => {
       using _timers = fakeTimers();
       await using screen = await render(
         <>
-          <BotMemoryTallyLine threadIds={["first"]} httpBaseUrl="refresh-test" locale="en" />
-          <BotMemoryTallyLine threadIds={["second"]} httpBaseUrl="refresh-test" locale="en" />
+          <BotMemoryTallyLine deliveryIds={[]} httpBaseUrl="refresh-test" locale="en" />
+          <BotMemoryTallyLine deliveryIds={earlier} httpBaseUrl="refresh-test" locale="en" />
+          <BotMemoryTallyLine
+            deliveryIds={["earlier-0", later]}
+            httpBaseUrl="refresh-test"
+            locale="en"
+          />
         </>,
       );
       await act(() => vi.advanceTimersByTimeAsync(0));
-      expect(fetchTallies).toHaveBeenCalledTimes(1);
-      expect(fetchTallies.mock.calls[0]?.[0]).toEqual(["first", "second"]);
+      expect(fetchTallies.mock.calls.map(([ids]) => ids)).toEqual([earlier, [later]]);
       expect(screen.getByRole("button").elements()).toHaveLength(0);
 
       saved = ["The review saved this after Home replied"];
       await act(() => vi.advanceTimersByTimeAsync(5_000));
-      expect(fetchTallies).toHaveBeenCalledTimes(2);
+      expect(fetchTallies).toHaveBeenCalledTimes(4);
       expect(screen.getByRole("button", { name: "Recalled 0 · Saved 1" }).elements()).toHaveLength(
-        2,
+        1,
       );
 
-      await screen.rerender(<></>);
-      expect(fetchTallies.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+      await screen.rerender(
+        <BotMemoryTallyLine deliveryIds={[]} httpBaseUrl="refresh-test" locale="en" />,
+      );
+      expect(fetchTallies.mock.calls[3]?.[1]?.signal?.aborted).toBe(true);
       await act(() => vi.advanceTimersByTimeAsync(10_000));
-      expect(fetchTallies).toHaveBeenCalledTimes(2);
+      expect(fetchTallies).toHaveBeenCalledTimes(4);
     },
   );
 });

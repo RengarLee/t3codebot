@@ -63,18 +63,21 @@ export const MAIN_BOT_ID = "main";
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
 
 const BOT_WAKE_MATTERS_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:matters:`;
+const BOT_WAKE_DELIVERIES_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:deliveries:`;
+const decodeWakeDeliveries = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.NonEmptyString)),
+);
 
-/** A wake that reports matters' results names their session threads, so Home can show their memory use. */
-export function botMattersWakeDetail(threadIds: ReadonlyArray<string>): string {
-  return `${BOT_WAKE_MATTERS_PREFIX}${threadIds.join(",")}`;
+export const botReceiptDeliveryId = (runId: string) => `bot:receipt:${runId}`;
+
+export function botDeliveryWakeDetail(deliveryIds: ReadonlyArray<string>): string {
+  return `${BOT_WAKE_DELIVERIES_PREFIX}${JSON.stringify(deliveryIds)}`;
 }
 
-export function readBotWakeMatters(detail: string | undefined): ReadonlyArray<string> {
-  if (!detail?.startsWith(BOT_WAKE_MATTERS_PREFIX)) return [];
-  return detail
-    .slice(BOT_WAKE_MATTERS_PREFIX.length)
-    .split(",")
-    .filter((id) => id.length > 0);
+export function readBotWakeDeliveries(detail: string | undefined): ReadonlyArray<string> {
+  if (!detail?.startsWith(BOT_WAKE_DELIVERIES_PREFIX)) return [];
+  const ids = decodeWakeDeliveries(detail.slice(BOT_WAKE_DELIVERIES_PREFIX.length));
+  return ids._tag === "Some" ? ids.value : [];
 }
 
 export function isHiddenBotWakeNotification(
@@ -86,7 +89,8 @@ export function isHiddenBotWakeNotification(
   return (
     item?.type === "notification" &&
     (item.detail === BOT_WAKE_NOTIFICATION_DETAIL ||
-      item.detail?.startsWith(BOT_WAKE_MATTERS_PREFIX) === true)
+      item.detail?.startsWith(BOT_WAKE_MATTERS_PREFIX) === true ||
+      item.detail?.startsWith(BOT_WAKE_DELIVERIES_PREFIX) === true)
   );
 }
 
@@ -98,12 +102,14 @@ export const BOT_SILENCE_RETRY_TEXT =
 export const BOT_SILENCE_STOP_REASON = "Session stopped after an hour without progress.";
 
 export const BOT_MEMORY_TALLY_ROUTE = `${BOT_API_PREFIX}/memory-tally` as const;
-export const BOT_MEMORY_TALLY_MAX_THREADS = 20;
+export const BOT_MEMORY_TALLY_MAX_DELIVERIES = 20;
 export const BotMemoryTallyRequestSchema = Schema.Struct({
-  threadIds: Schema.Array(Schema.String).check(Schema.isMaxLength(BOT_MEMORY_TALLY_MAX_THREADS)),
+  deliveryIds: Schema.Array(Schema.NonEmptyString).check(
+    Schema.isMaxLength(BOT_MEMORY_TALLY_MAX_DELIVERIES),
+  ),
 });
 export const BotMemoryTallySchema = Schema.Struct({
-  threadId: Schema.String,
+  deliveryId: Schema.NonEmptyString,
   /** Memory the session went back to look up while it worked. */
   recalled: Schema.Array(Schema.String),
   /** Memory lines the review after the session added or rewrote. */
@@ -187,11 +193,23 @@ export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
 export const BotSessionReceiptViewSchema = Schema.Struct({
   ...BotSessionReceiptSchema.fields,
+  runId: Schema.optional(Schema.String),
   threadId: ThreadId,
   updatedAt: Schema.String,
 });
 export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
 export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
+
+export function botReceiptMatchesRun(
+  run: { readonly runId: string | null; readonly requestedAt: string | null } | null,
+  receiptRunId: string | null | undefined,
+  receivedAt: string,
+) {
+  if (run?.runId == null) return false;
+  if (receiptRunId != null) return receiptRunId === run.runId;
+  // Receipts written before run IDs were recorded can only be dated against the latest request.
+  return run.requestedAt !== null && Date.parse(receivedAt) >= Date.parse(run.requestedAt);
+}
 
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
@@ -203,7 +221,7 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
     outcome: {
       type: "string",
       description:
-        "About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
+        "Write the result in the user’s requested or saved reply language. About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
     },
     artifacts: {
       type: "array",
@@ -450,6 +468,7 @@ export const BOT_MEMORY_OP_TEXT_MAX_LENGTH = 400;
  * new line ("" for remove). Flat, so its JSON Schema stays strict-mode friendly.
  */
 export const BotMemoryOpSchema = Schema.Struct({
+  sourceMessageId: Schema.optional(Schema.String),
   op: Schema.Literals(["add", "replace", "remove"]),
   scope: Schema.Literals(["bot", "user"]),
   old: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_OP_TEXT_MAX_LENGTH)),
@@ -506,8 +525,12 @@ export const SKILL_REVIEW_JSON_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["op", "scope", "old", "text"],
+        required: ["op", "scope", "old", "text", "sourceMessageId"],
         properties: {
+          sourceMessageId: {
+            type: "string",
+            description: "The sourceMessageId of the user message that taught this fact.",
+          },
           op: { type: "string", enum: ["add", "replace", "remove"] },
           scope: {
             type: "string",

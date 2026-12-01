@@ -1,7 +1,7 @@
 // @effect-diagnostics globalTimers:off - React subscriptions share one refresh timer per environment and stop it on unmount.
 import { useCallback, useState, useSyncExternalStore } from "react";
 
-import { BOT_MEMORY_TALLY_MAX_THREADS, type BotMemoryTally } from "../contracts.ts";
+import { BOT_MEMORY_TALLY_MAX_DELIVERIES, type BotMemoryTally } from "../contracts.ts";
 import { fetchBotMemoryTallies, subscribeBotsServerStateChanged } from "./apiClient.ts";
 import { createBotTranslator } from "./i18n.ts";
 
@@ -25,16 +25,16 @@ function createEntry(httpBaseUrl: string | null | undefined): TallyEntry {
     const ids = [...new Set([...current.listeners.values()].flat())];
     try {
       const tallies: BotMemoryTally[] = [];
-      for (let start = 0; start < ids.length; start += BOT_MEMORY_TALLY_MAX_THREADS) {
+      for (let start = 0; start < ids.length; start += BOT_MEMORY_TALLY_MAX_DELIVERIES) {
         const result = await fetchBotMemoryTallies(
-          ids.slice(start, start + BOT_MEMORY_TALLY_MAX_THREADS),
+          ids.slice(start, start + BOT_MEMORY_TALLY_MAX_DELIVERIES),
           { httpBaseUrl, signal: request.signal },
         );
         if (request.signal.aborted) return;
         tallies.push(...result.tallies);
       }
       if (JSON.stringify([...current.tallies.values()]) !== JSON.stringify(tallies)) {
-        current.tallies = new Map(tallies.map((tally) => [tally.threadId, tally]));
+        current.tallies = new Map(tallies.map((tally) => [tally.deliveryId, tally]));
         for (const notify of current.listeners.keys()) notify();
       }
     } catch {
@@ -64,9 +64,10 @@ function createEntry(httpBaseUrl: string | null | undefined): TallyEntry {
 
 function subscribeTallies(
   httpBaseUrl: string | null | undefined,
-  threadIds: ReadonlyArray<string>,
+  deliveryIds: ReadonlyArray<string>,
   listener: () => void,
 ) {
+  if (deliveryIds.length === 0) return () => {};
   const key = httpBaseUrl ?? "";
   let entry = entries.get(key);
   if (entry === undefined) {
@@ -74,7 +75,7 @@ function subscribeTallies(
     entries.set(key, entry);
   }
   const current = entry;
-  current.listeners.set(listener, threadIds);
+  current.listeners.set(listener, deliveryIds);
   current.refresh();
   return () => {
     current.listeners.delete(listener);
@@ -86,26 +87,25 @@ function subscribeTallies(
 
 /** The gray line under Home's report of a matter: what the work recalled and what was saved. */
 export function BotMemoryTallyLine({
-  threadIds,
+  deliveryIds,
   httpBaseUrl,
   locale,
 }: {
-  readonly threadIds: ReadonlyArray<string>;
+  readonly deliveryIds: ReadonlyArray<string>;
   readonly httpBaseUrl: string | null | undefined;
   readonly locale: string | undefined;
 }) {
-  const ids = threadIds.join(",");
   const subscribe = useCallback(
-    (listener: () => void) => subscribeTallies(httpBaseUrl, ids.split(","), listener),
-    [httpBaseUrl, ids],
+    (listener: () => void) => subscribeTallies(httpBaseUrl, deliveryIds, listener),
+    [httpBaseUrl, deliveryIds],
   );
   const tallies = useSyncExternalStore(
     subscribe,
     () => entries.get(httpBaseUrl ?? "")?.tallies ?? EMPTY_TALLIES,
   );
   const [open, setOpen] = useState(false);
-  const recalled = [...new Set(threadIds.flatMap((id) => tallies.get(id)?.recalled ?? []))];
-  const saved = [...new Set(threadIds.flatMap((id) => tallies.get(id)?.saved ?? []))];
+  const recalled = [...new Set(deliveryIds.flatMap((id) => tallies.get(id)?.recalled ?? []))];
+  const saved = [...new Set(deliveryIds.flatMap((id) => tallies.get(id)?.saved ?? []))];
   if (recalled.length === 0 && saved.length === 0) return null;
   const t = createBotTranslator(locale);
   const groups = [

@@ -43,7 +43,6 @@ import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
-import { readMemoryTallies } from "./memoryTally.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
@@ -109,6 +108,12 @@ const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
 const encodeReceiptsResponse = Schema.encodeEffect(BotSessionReceiptsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
 const decodeMemoryTallyRequest = Schema.decodeUnknownEffect(BotMemoryTallyRequestSchema);
+const isLegacyMemoryTallyRequest = Schema.is(
+  Schema.Struct({
+    threadIds: BotMemoryTallyRequestSchema.fields.deliveryIds,
+    deliveryIds: Schema.optional(Schema.Never),
+  }),
+);
 const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
 const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
 
@@ -286,12 +291,14 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_MEMORY_TALLY_ROUTE,
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
-        const input = yield* request.json.pipe(
-          Effect.flatMap(decodeMemoryTallyRequest),
-          Effect.option,
-        );
+        const body = yield* request.json.pipe(Effect.option);
+        if (body._tag === "None") return jsonError("Invalid memory tally query.");
+        const input = yield* decodeMemoryTallyRequest(body.value).pipe(Effect.option);
+        if (input._tag === "None" && isLegacyMemoryTallyRequest(body.value)) {
+          return jsonOk({ tallies: [] });
+        }
         if (input._tag === "None") return jsonError("Invalid memory tally query.");
-        const tallies = yield* readMemoryTallies(store, input.value.threadIds);
+        const tallies = yield* store.readDeliveryTallies(input.value.deliveryIds);
         return jsonOk(yield* encodeMemoryTallyResponse({ tallies }));
       }).pipe(
         Effect.catchTags({

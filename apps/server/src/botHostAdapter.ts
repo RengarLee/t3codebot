@@ -31,6 +31,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { HttpServerRequest } from "effect/http";
 import {
   BOT_BACKGROUND_TITLE_PREFIXES,
+  BOT_SILENCE_STOP_REASON,
   type BotScheduleUpdate,
   type BotSessionsRequest,
 } from "@t3tools/bot/contracts";
@@ -102,7 +103,7 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
   return { rows: rows.slice(0, 40), hasMore: rows.length > 40 };
 });
 
-/** Running runs whose thread recorded no progress since `inactiveBefore`; a visit is not progress. */
+/** An active run is silent when its last progress, or its request, is older than the cutoff. */
 export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCandidates")(
   function* (input: {
     readonly projectIds: ReadonlyArray<string>;
@@ -115,23 +116,47 @@ export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCa
       readonly lastStep: string | null;
     }>`
       SELECT t.thread_id AS "threadId", r.run_id AS "runId",
-        (SELECT json_extract(item.payload_json, '$.title')
+        (SELECT coalesce(nullif(json_extract(item.payload_json, '$.title'), ''),
+           CASE WHEN item.type = 'command_execution' THEN substr(json_extract(item.payload_json, '$.input'), 1, 200) END)
          FROM orchestration_v2_projection_turn_items item
          WHERE item.run_id = r.run_id AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
          ORDER BY item.ordinal DESC LIMIT 1) AS "lastStep"
       FROM orchestration_v2_projection_threads t
-      JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.status = 'running'
+      JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.status IN ('preparing','starting','running')
       WHERE t.project_id IN ${sql.in(input.projectIds)}
         AND t.archived_at IS NULL AND t.deleted_at IS NULL
+        AND r.requested_at <= ${input.inactiveBefore}
         AND COALESCE((SELECT e.occurred_at FROM orchestration_events e
              WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
                AND e.stream_id = r.thread_id
                AND e.event_type IN ('run.updated', 'turn-item.updated', 'message.updated',
                  'provider-turn.updated', 'node.updated', 'subagent.updated', 'runtime-request.updated')
+               AND coalesce(json_extract(e.metadata_json, '$.runId'), json_extract(e.payload_json, '$.runId'),
+                 CASE WHEN e.event_type = 'run.updated' THEN json_extract(e.payload_json, '$.id') END,
+                 r.run_id) = r.run_id
              ORDER BY e.sequence DESC LIMIT 1), r.requested_at) <= ${input.inactiveBefore}
     `;
   },
 );
+
+export const readRunStopSource = Effect.fn("botHostAdapter.readRunStopSource")(function* (
+  threadId: string,
+  runId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  // Concurrent stops share one projected item ID. Its latest reason can hide the user's stop.
+  const [row] = yield* sql<{ readonly source: "external" | "silence" }>`
+    SELECT CASE WHEN json_extract(i.payload_json, '$.message') = ${BOT_SILENCE_STOP_REASON}
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind = 'thread' AND e.stream_id = i.thread_id
+          AND e.application_event_version = 2 AND e.event_type = 'turn-item.updated'
+          AND json_extract(e.payload_json, '$.id') = i.turn_item_id
+          AND json_extract(e.payload_json, '$.message') != ${BOT_SILENCE_STOP_REASON}
+      ) THEN 'silence' ELSE 'external' END AS source
+    FROM orchestration_v2_projection_turn_items i
+    WHERE i.thread_id = ${threadId} AND i.run_id = ${runId} AND i.type = 'run_interrupt_request' LIMIT 1`;
+  return row?.source;
+});
 
 function mapRunStatus(
   status: string,
@@ -211,6 +236,36 @@ export function mapDomainEvent(
   }
   return null;
 }
+
+export const readDeliveryMemoryContext = Effect.fn("botHostAdapter.readDeliveryMemoryContext")(
+  function* (threadId: string, runId: string, homeThreadId: string, afterOrdinal: number) {
+    const sql = yield* SqlClient.SqlClient;
+    const [target] = yield* sql<{ ordinal: number }>`
+    SELECT ordinal FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId} AND run_id = ${runId}`;
+    if (target === undefined) return null;
+    const sources = yield* sql<{ ordinal: number; messageId: string }>`
+    WITH messages AS (
+      SELECT r.ordinal, m.message_id, m.created_at, m.payload_json
+      FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.run_id = r.run_id
+      WHERE r.thread_id = ${threadId} AND r.ordinal > ${afterOrdinal < target.ordinal ? afterOrdinal : 0}
+        AND r.ordinal <= ${target.ordinal} AND m.role = 'user'
+    ), dispatches AS (
+      SELECT m.ordinal, m.created_at, MIN(h.run_id) AS home_run_id
+      FROM messages m JOIN orchestration_v2_projection_runs h ON h.thread_id = ${homeThreadId}
+        AND json_extract(h.payload_json, '$.startedAt') <= m.created_at
+        AND (h.completed_at IS NULL OR h.completed_at >= m.created_at)
+      WHERE json_extract(m.payload_json, '$.senderThreadId') = ${homeThreadId}
+        AND json_extract(m.payload_json, '$.createdBy') = 'agent'
+      GROUP BY m.message_id HAVING COUNT(*) = 1
+    )
+    SELECT ordinal, message_id AS "messageId" FROM messages WHERE json_extract(payload_json, '$.createdBy') = 'user'
+    UNION
+    SELECT d.ordinal, u.message_id AS "messageId" FROM dispatches d
+    JOIN orchestration_v2_projection_messages u ON u.run_id = d.home_run_id AND u.role = 'user'
+      AND u.created_at <= d.created_at AND json_extract(u.payload_json, '$.createdBy') = 'user'`;
+    return { ordinal: target.ordinal, sources };
+  },
+);
 
 /** The chat a person would read: user and assistant text that is finished, in thread order. */
 export function toHostThreadMessages(
@@ -312,15 +367,19 @@ const layerBotServerHostLive = Layer.effect(
           readonly title: string;
           readonly updatedAt: string;
           readonly snoozedUntil: string | null;
+          readonly runId: string | null;
+          readonly requestedAt: string | null;
           readonly runStatus: string | null;
         }>`
           SELECT t.thread_id AS "threadId", json_extract(t.payload_json, '$.title') AS title,
             json_extract(t.payload_json, '$.updatedAt') AS "updatedAt",
             json_extract(t.payload_json, '$.snoozedUntil') AS "snoozedUntil",
-            (SELECT json_extract(r.payload_json, '$.status')
-              FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-              ORDER BY r.ordinal DESC LIMIT 1) AS "runStatus"
+            r.run_id AS "runId", r.requested_at AS "requestedAt", r.status AS "runStatus"
           FROM orchestration_v2_projection_threads t
+          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
+            SELECT latest.run_id FROM orchestration_v2_projection_runs latest
+            WHERE latest.thread_id = t.thread_id ORDER BY latest.ordinal DESC LIMIT 1
+          )
           WHERE t.deleted_at IS NULL AND t.project_id IN ${sql.in(projectIds)}
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
@@ -561,6 +620,10 @@ const layerBotServerHostLive = Layer.effect(
           runId: run.id,
           isLatestRun: latest.runs.every((candidate) => candidate.ordinal <= run.ordinal),
           status: run.status,
+          stopSource: yield* readRunStopSource(threadId, runId).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError((cause) => toHostError("readRunResult", cause)),
+          ),
           createdBy:
             runUserMessage?.createdBy === "user" || runUserMessage?.createdBy === "agent"
               ? runUserMessage.createdBy
@@ -571,6 +634,12 @@ const layerBotServerHostLive = Layer.effect(
           output: run.output?.value ?? null,
         };
       }),
+
+      readDeliveryMemoryContext: (threadId, runId, homeThreadId, afterOrdinal) =>
+        readDeliveryMemoryContext(threadId, runId, homeThreadId, afterOrdinal).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => toHostError("readDeliveryMemoryContext", cause)),
+        ),
 
       readThreadMessages: Effect.fn("botHostAdapter.readThreadMessages")(function* (threadId) {
         const records = yield* projections

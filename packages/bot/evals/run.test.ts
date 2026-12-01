@@ -6,9 +6,17 @@ it("rejects omitted preferences and unwanted control memories", () => {
   expect(gradeExtraction({ skill: null, memory: [] }, false)).toBe(true);
   const answer = {
     skill: null,
-    memory: [{ op: "add", scope: "user", old: "", text: "Prefers Chinese." }],
+    memory: [
+      { sourceMessageId: "message-1", op: "add", scope: "user", old: "", text: "Prefers Chinese." },
+    ],
   } as const;
   expect(gradeExtraction(answer, true)).toBe(true);
+  expect(
+    gradeExtraction(
+      { ...answer, memory: [{ ...answer.memory[0], sourceMessageId: "another-message" }] },
+      true,
+    ),
+  ).toBe(false);
   expect(gradeExtraction(answer, false)).toBe(false);
   expect(
     gradeExtraction({ ...answer, memory: [{ ...answer.memory[0], scope: "bot" }] }, true),

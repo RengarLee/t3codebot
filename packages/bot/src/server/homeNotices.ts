@@ -6,13 +6,15 @@ import * as Semaphore from "effect/Semaphore";
 import {
   BOT_WAKE_NOTIFICATION_DETAIL,
   MAIN_BOT_ID,
-  botMattersWakeDetail,
+  botDeliveryWakeDetail,
+  botReceiptDeliveryId,
   type BotSessionReceipt,
 } from "../contracts.ts";
 import type { BotHomeNotice } from "./db.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
 import { formatSessionLink, readOpenBotSessions, writeOpenSessionLedger } from "./openSessions.ts";
+import { recordDeliveryMemory } from "./memoryTally.ts";
 
 const DELIVERY_WINDOW_MS = 1_000;
 const MAX_BATCH_SIZE = 5;
@@ -48,32 +50,48 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
       });
       if (!eligible.some((notice) => notice.availableAt <= now)) return;
       const reserved = eligible.find((notice) => notice.batchId !== null)?.batchId;
-      const selected =
-        reserved == null
-          ? [...eligible]
-              .sort((a, b) => Number(b.kind === "urgent") - Number(a.kind === "urgent"))
-              .slice(0, MAX_BATCH_SIZE)
-          : eligible.filter((notice) => notice.batchId === reserved);
-      const first = selected[0];
-      if (first === undefined) return;
-      const ids = selected.map((notice) => notice.id);
-      const batchId = reserved ?? `bot:notice:${first.id}`;
-      if (reserved == null) yield* deps.store.reserveHomeNotices(batchId, ids);
-
-      const lastByThread = new Map(selected.map((notice) => [notice.threadId, notice]));
-      for (const notice of selected) {
-        if (notice.kind !== "reminder" && lastByThread.get(notice.threadId)?.kind === "reminder") {
-          lastByThread.set(notice.threadId, notice);
+      const pending =
+        reserved == null ? eligible : eligible.filter((notice) => notice.batchId === reserved);
+      const latestByThread = new Map<string, BotHomeNotice>();
+      for (const notice of pending) {
+        const previous = latestByThread.get(notice.threadId);
+        const currentRunId = byId.get(notice.threadId)?.runId;
+        if (
+          previous !== undefined &&
+          ((currentRunId != null && previous.id === botReceiptDeliveryId(currentRunId)) ||
+            (previous.kind !== "reminder" && notice.kind === "reminder"))
+        ) {
+          continue;
         }
+        latestByThread.set(notice.threadId, notice);
       }
-      const notices = [...lastByThread.values()];
+      const notices = [...latestByThread.values()]
+        .sort(
+          (a, b) =>
+            Number(b.kind === "urgent") - Number(a.kind === "urgent") ||
+            a.availableAt - b.availableAt,
+        )
+        .slice(0, MAX_BATCH_SIZE);
+      const first = notices[0];
+      if (first === undefined) return;
+      const batchId = reserved ?? `bot:notice:${first.id}`;
+      const threads = new Set(notices.map((notice) => notice.threadId));
+      const selected = pending.filter((notice) => threads.has(notice.threadId));
       if (selected.some((notice) => notice.kind === "reminder")) {
         yield* writeOpenSessionLedger(deps).pipe(
           Effect.catchCause((cause) => Effect.logWarning("bot ledger refresh failed", { cause })),
         );
       }
-      const matters = notices.flatMap((notice) =>
-        notice.kind === "reminder" ? [] : [notice.threadId],
+      const ids = notices.map((notice) => notice.id);
+      const superseded = selected.filter(
+        (notice) => latestByThread.get(notice.threadId) !== notice,
+      );
+      if (superseded.length > 0) {
+        yield* deps.store.finishHomeNotices(superseded.map((notice) => notice.id));
+      }
+      if (reserved == null) yield* deps.store.reserveHomeNotices(batchId, ids);
+      const deliveryIds = notices.flatMap((notice) =>
+        notice.kind === "reminder" ? [] : [notice.id],
       );
       const text = notices
         .map((notice) =>
@@ -89,7 +107,10 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
           summary:
             notices.length === 1 ? (byId.get(first.threadId)?.title ?? first.title) : "Bot tickets",
           outcome: notices.some((notice) => notice.outcome === "failed") ? "failed" : "updated",
-          detail: matters.length > 0 ? botMattersWakeDetail(matters) : BOT_WAKE_NOTIFICATION_DETAIL,
+          detail:
+            deliveryIds.length > 0
+              ? botDeliveryWakeDetail(deliveryIds)
+              : BOT_WAKE_NOTIFICATION_DETAIL,
         },
         clientRequestId: batchId,
       });
@@ -215,10 +236,11 @@ export const deliverReceipt = Effect.fn("bot.deliverReceipt")(function* (
   },
 ) {
   if (input.receipt.status === "waiting_user") return;
+  yield* recordDeliveryMemory(deps, input);
   const text = [formatReceiptForHome(input.threadId, input.title, input.receipt)]
     .concat(input.note === undefined ? [] : [input.note])
     .join("\n");
-  const id = `bot:receipt:${input.runId}`;
+  const id = botReceiptDeliveryId(input.runId);
   if (delivery !== undefined) {
     yield* delivery.publish({
       id,
@@ -236,7 +258,7 @@ export const deliverReceipt = Effect.fn("bot.deliverReceipt")(function* (
     notification: {
       summary: input.title,
       outcome: input.outcome,
-      detail: botMattersWakeDetail([input.threadId]),
+      detail: botDeliveryWakeDetail([id]),
     },
     clientRequestId: id,
   });
