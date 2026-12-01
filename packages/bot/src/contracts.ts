@@ -956,6 +956,72 @@ export const BotFileSaveRequestSchema = Schema.Struct({
 });
 export type BotFileSaveRequest = typeof BotFileSaveRequestSchema.Type;
 
+/** `GET /api/bots/memory`: what the bot remembers, read-only. The memory engine writes it. */
+export const BOT_MEMORY_ROUTE = `${BOT_API_PREFIX}/memory` as const;
+
+export const BotMemoryFactSchema = Schema.Struct({
+  id: Schema.String,
+  entity: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  source: Schema.Literals(["user", "inferred", "external"]),
+  status: Schema.Literals(["temp", "active", "archived"]),
+  pinned: Schema.Boolean,
+  uses: Schema.Int,
+  lastUsedAt: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type BotMemoryFact = typeof BotMemoryFactSchema.Type;
+
+export const BotMemoryNoteSchema = Schema.Struct({
+  id: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  source: Schema.Literals(["user", "inferred"]),
+  status: Schema.Literals(["temp", "active", "archived"]),
+  pinned: Schema.Boolean,
+  uses: Schema.Int,
+  lastUsedAt: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type BotMemoryNote = typeof BotMemoryNoteSchema.Type;
+
+export const BotMemoryDomainSchema = Schema.Struct({
+  name: Schema.String,
+  about: Schema.String,
+  aliases: Schema.Array(Schema.String),
+  archived: Schema.Boolean,
+  updatedAt: Schema.String,
+});
+export type BotMemoryDomain = typeof BotMemoryDomainSchema.Type;
+
+/** `action` stays open so new ban actions reach the view before the UI has a label for them. */
+export const BotMemoryBanSchema = Schema.Struct({
+  id: Schema.String,
+  action: Schema.String,
+  target: Schema.String,
+  rule: Schema.String,
+  status: Schema.Literals(["active", "void"]),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+});
+export type BotMemoryBan = typeof BotMemoryBanSchema.Type;
+
+export const BotMemoryViewSchema = Schema.Struct({
+  facts: Schema.Array(BotMemoryFactSchema),
+  notes: Schema.Array(BotMemoryNoteSchema),
+  domains: Schema.Array(BotMemoryDomainSchema),
+  bans: Schema.Array(BotMemoryBanSchema),
+});
+export type BotMemoryView = typeof BotMemoryViewSchema.Type;
+
 export const BOT_SCHEDULES_ROUTE = "/api/bots/schedules";
 export const BotSchedulesRequestSchema = Schema.Struct({ botId: Schema.String });
 export const BotScheduleUpdateSchema = Schema.Union([

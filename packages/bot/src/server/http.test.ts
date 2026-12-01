@@ -14,6 +14,7 @@ import {
   BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE,
   BOT_INSTRUCTIONS_FILE,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
@@ -233,6 +234,17 @@ describe("bot server module", () => {
             expect(
               (await handler(send(BOT_LIST_ROUTE, { method: "GET", token: "reader" }))).status,
             ).toBe(200);
+            expect((await handler(send(BOT_MEMORY_ROUTE, { method: "GET" }))).status).toBe(401);
+            const memoryView = await handler(
+              send(BOT_MEMORY_ROUTE, { method: "GET", token: "reader" }),
+            );
+            expect(memoryView.status).toBe(200);
+            expect(await memoryView.json()).toEqual({
+              facts: [],
+              notes: [],
+              domains: [],
+              bans: [],
+            });
 
             const read = await handler(
               send(`${BOT_FILES_ROUTE_PREFIX}/read`, {

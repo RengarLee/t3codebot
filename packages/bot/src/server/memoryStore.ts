@@ -3,6 +3,7 @@ import type * as NodeSqlite from "node:sqlite";
 
 import * as Effect from "effect/Effect";
 
+import { MEMORY_HALF_LIFE_DAYS } from "../memoryHeat.ts";
 import type { BotStoreError } from "./db.ts";
 
 export type MemoryStatus = "temp" | "active" | "archived" | "void";
@@ -120,7 +121,6 @@ export function parseShortId(value: string): MemoryRef | null {
   return { table: REF_TABLE[match[1] as keyof typeof REF_TABLE], id: Number(match[2]) };
 }
 
-export const MEMORY_HALF_LIFE_DAYS = 30;
 export const MEMORY_SEARCH_LIMIT = 10;
 
 /**
@@ -128,16 +128,6 @@ export const MEMORY_SEARCH_LIMIT = 10;
  * `last_used_at` and `created_at`, and binds `:now`.
  */
 export const HEAT_SQL = `(CASE WHEN pinned = 1 THEN 9e999 ELSE (1 + ln(1 + uses)) * pow(0.5, (julianday(:now) - julianday(coalesce(last_used_at, created_at))) / ${MEMORY_HALF_LIFE_DAYS}.0) END)`;
-
-/** `HEAT_SQL` for code that already holds a row; a test pins the two equal. */
-export function heatOf(
-  row: Pick<MemoryItem, "pinned" | "uses" | "lastUsedAt" | "createdAt">,
-  now: string,
-): number {
-  if (row.pinned) return Number.POSITIVE_INFINITY;
-  const days = (Date.parse(now) - Date.parse(row.lastUsedAt ?? row.createdAt)) / 86_400_000;
-  return (1 + Math.log(1 + row.uses)) * 0.5 ** (days / MEMORY_HALF_LIFE_DAYS);
-}
 
 /** Search words, the same split on the server and in the workspace CLI. */
 export function searchTokens(query: string): ReadonlyArray<string> {

@@ -25,6 +25,8 @@ import {
   BotSessionsResponseSchema,
   BOT_HOME_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE,
+  BotMemoryViewSchema,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SKILL_COMMANDS,
   BOT_SKILLS_ROUTE_PREFIX,
@@ -39,6 +41,7 @@ import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
+import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
 import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
@@ -107,6 +110,7 @@ const decodeSessionsRequest = Schema.decodeUnknownEffect(BotSessionsRequestSchem
 const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
 const encodeReceiptsResponse = Schema.encodeEffect(BotSessionReceiptsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
+const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -303,6 +307,19 @@ export const botHttpRoutesLayer = Layer.unwrap(
         const result = yield* listStateDirBots(stateDir, homes);
         return jsonOk(result);
       }),
+    );
+
+    const memoryViewRoute = addAuthorizedRoute(
+      "read",
+      "GET",
+      BOT_MEMORY_ROUTE,
+      readBotMemoryView(paths.sqlitePath).pipe(
+        Effect.flatMap(encodeMemoryView),
+        Effect.map((view) => jsonOk(view)),
+        Effect.catchTags({
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
     );
 
     // POST /api/bots/home/:botId
@@ -526,6 +543,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       sessionsRoute,
       receiptsRoute,
       listBotsRoute,
+      memoryViewRoute,
       homeRoute,
       workingFoldersRoute,
       profileRoute,

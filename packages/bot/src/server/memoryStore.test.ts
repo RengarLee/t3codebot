@@ -10,7 +10,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import { openBotStore } from "./db.ts";
-import { formatShortId, heatOf, parseShortId, type NewMemoryItem } from "./memoryStore.ts";
+import { heatOf } from "../memoryHeat.ts";
+import { formatShortId, parseShortId, type NewMemoryItem } from "./memoryStore.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 const DAY0 = "2026-11-01T00:00:00.000Z";
