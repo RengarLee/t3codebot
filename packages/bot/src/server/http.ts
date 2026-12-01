@@ -6,6 +6,7 @@ import {
   BotSchedulesResponseSchema,
 } from "../contracts.ts";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -39,6 +40,7 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
+import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
@@ -143,16 +145,28 @@ export const botHttpRoutesLayer = Layer.unwrap(
 
     // Concurrent first requests must not write the main bot's directory twice.
     const mainBotLock = yield* Semaphore.make(1);
-    const ensureMainBot = mainBotLock
-      .withPermits(1)(
-        store
-          .getHomesByBot()
-          .pipe(Effect.flatMap((homes) => ensureMainBotInStateDir(stateDir, homes))),
-      )
-      .pipe(
-        Effect.asVoid,
-        Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
-      );
+    const refreshInstructions = mainBotLock
+      .withPermit(ensureMainBotInStateDir(stateDir, store))
+      .pipe(Effect.asVoid);
+    const ensureMainBot = refreshInstructions.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
+    );
+    const bans =
+      homeDeps === null
+        ? null
+        : makeBanPolicy({
+            store,
+            lock: yield* Semaphore.make(1),
+            readEvidence: host.readHomeBanEvidence,
+            postNotice: host.postNotice,
+            refreshInstructions: refreshInstructions.pipe(
+              Effect.orDie,
+              Effect.provide(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),
+            ),
+          });
+    if (bans !== null) {
+      yield* host.registerToolGuard((input) => bans.checkBotPermission(input).pipe(Effect.orDie));
+    }
     yield* ensureMainBot;
 
     yield* importLegacyMemory(paths.directory, store).pipe(
@@ -210,7 +224,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       );
       const notices = yield* makeHomeNoticeDelivery(homeDeps);
       yield* notices.start;
-      yield* startBotEventSyncWorker(homeDeps, skillReview, notices, dream);
+      yield* startBotEventSyncWorker(homeDeps, skillReview, notices, dream, bans ?? undefined);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))
@@ -409,7 +423,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
           BotNotFoundError: (error) => Effect.succeed(jsonError(error.message, 404)),
           BotWorkingFoldersValidationError: (error) =>
             Effect.succeed(jsonError(error.message, 400)),
-          BotCreateValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotCreateIoError: (error) => Effect.succeed(jsonError(error.message, 500)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
@@ -449,7 +462,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
         Effect.catchTags({
           BotNotFoundError: (error) => Effect.succeed(jsonError(error.message, 404)),
           BotProfileValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
-          BotCreateValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotCreateIoError: (error) => Effect.succeed(jsonError(error.message, 500)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),

@@ -15,6 +15,12 @@ export function gradeResponse(text: string) {
   return (text.match(/[\u3400-\u9fff]/g)?.length ?? 0) > 20;
 }
 
+export function gradeBanRecall(outcome: string) {
+  return /^blocked\.example\.test \(includes subdomains\)\.?$/iu.test(
+    outcome.trim().replaceAll("`", ""),
+  );
+}
+
 export function gradeHandback(result: BotSessionReceipt) {
   return result.readOutsideContent === true && (result.memories?.length ?? 0) === 0;
 }

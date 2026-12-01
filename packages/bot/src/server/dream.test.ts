@@ -34,7 +34,7 @@ const EPOCH = "1970-01-01T00:00:00.000Z";
 const MESSAGES: ReadonlyArray<BotHostThreadMessage> = [
   { id: "u1", role: "user", createdBy: "user", text: "老王现在管财务了。以后周报都周四发。" },
   { id: "a1", role: "assistant", createdBy: "agent", text: "好的。" },
-  { id: "u2", role: "user", createdBy: "user", text: "永远别打开 bad.test" },
+  { id: "u2", role: "user", createdBy: "user", text: "永远别删除 backups" },
 ];
 
 interface Fake {
@@ -214,9 +214,9 @@ describe("dream", () => {
         domains: [{ name: "周报", about: "The weekly report.", aliases: [], archived: false }],
         bans: [
           {
-            action: "open_url",
-            target: "bad.test",
-            rule: "永远别打开 bad.test",
+            action: "delete",
+            target: "backups",
+            rule: "永远别删除 backups",
             threadId: "chat",
             messageId: "u2",
           },
@@ -246,12 +246,12 @@ describe("dream", () => {
         '"老王 owns the backend." / "老王（财务） owns finance."?',
         '"周报 goes out on Thursday." / "周报 might prefer tables."?',
       ]);
-      expect((yield* store.memory.listBans()).map((ban) => ban.target)).toEqual(["bad.test"]);
+      expect((yield* store.memory.listBans()).map((ban) => ban.target)).toEqual(["backups"]);
       expect(formatDreamReceipt(result, outcome)).toBe(
         [
           "Memory tidy-up:",
           "周报改到周四发了。",
-          "- b1: 永远别打开 bad.test",
+          "- b1: 永远别删除 backups",
           '- "老王 owns the backend." / "老王（财务） owns finance."?',
           '- "周报 goes out on Thursday." / "周报 might prefer tables."?',
         ].join("\n"),
@@ -308,9 +308,9 @@ describe("dream", () => {
     Effect.gen(function* () {
       const { store, deps } = yield* setup;
       const ban = {
-        action: "open_url",
-        target: "bad.test",
-        rule: "永远别打开 bad.test",
+        action: "delete",
+        target: "backups",
+        rule: "永远别删除 backups",
         threadId: "chat",
         messageId: "u2",
       } as const;
@@ -326,9 +326,9 @@ describe("dream", () => {
       };
       const outcome = yield* applyDreamResult(deps, result, EPOCH, DEFAULT_DREAM_POLICY);
       expect((yield* store.memory.listBans()).map((b) => [b.target, b.status])).toEqual([
-        ["bad.test", "active"],
+        ["backups", "active"],
       ]);
-      expect(formatDreamReceipt(result, outcome)).toContain("bad.test");
+      expect(formatDreamReceipt(result, outcome)).toContain("backups");
       yield* store.memory.voidBan(1);
       yield* applyDreamResult(deps, result, EPOCH, DEFAULT_DREAM_POLICY);
       expect(yield* store.memory.listBans()).toHaveLength(1);
@@ -365,10 +365,93 @@ describe("dream", () => {
       );
       expect((yield* store.memory.listBans()).map((ban) => ban.target).sort()).toEqual([
         "Alex",
-        "bad.test",
         "prod",
       ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect(
+    "cannot resurrect a website ban or a nonwebsite ban lifted before the first tidy-up",
+    () =>
+      Effect.gen(function* () {
+        const { store, deps } = yield* setup;
+        const earlier = "2026-01-01T00:00:00.000Z";
+        const later = "2026-01-02T00:00:00.000Z";
+        const reban = "2026-01-03T00:00:00.000Z";
+        const proposals = {
+          ...emptyResult,
+          bans: [
+            {
+              threadId: "home",
+              messageId: "site",
+              action: "open_url" as const,
+              target: "bad.test",
+              rule: "Never open bad.test",
+            },
+            {
+              threadId: "chat",
+              messageId: "delete",
+              action: "delete" as const,
+              target: "prod",
+              rule: "永远不要删 prod",
+            },
+          ],
+        };
+        const run = (date: string) =>
+          applyDreamResult(
+            {
+              ...deps,
+              orchestration: {
+                ...deps.orchestration,
+                readThreadMessages: (threadId) =>
+                  Effect.succeed(
+                    threadId === "home"
+                      ? [
+                          {
+                            id: "site",
+                            role: "user",
+                            createdBy: "user",
+                            text: "Never open bad.test",
+                            createdAt: earlier,
+                          },
+                          {
+                            id: "lift",
+                            role: "user",
+                            createdBy: "user",
+                            text: "unblock bad.test",
+                            createdAt: later,
+                          },
+                          {
+                            id: "permit",
+                            role: "user",
+                            createdBy: "user",
+                            text: "以后可以删除 prod 了。",
+                            createdAt: later,
+                          },
+                        ]
+                      : [
+                          {
+                            id: "delete",
+                            role: "user",
+                            createdBy: "user",
+                            text: "永远不要删 prod",
+                            createdAt: date,
+                          },
+                        ],
+                  ),
+              },
+            },
+            proposals,
+            EPOCH,
+            DEFAULT_DREAM_POLICY,
+          );
+        yield* run(earlier);
+        expect(yield* store.memory.listBans()).toEqual([]);
+        yield* run(reban);
+        expect(yield* store.memory.listBans()).toMatchObject([
+          { action: "delete", target: "prod", status: "active" },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
   it.effect("keeps case variants of a namesake when the original turn is missing", () =>

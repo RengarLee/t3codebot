@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import { BOT_MEMORY_UPDATE_JSON_SCHEMA, BOT_SESSION_RECEIPT_JSON_SCHEMA } from "../contracts.ts";
+import { renderMemorySection } from "./memoryRender.ts";
 import { renderBotFiles, renderMainBotInstructions, type BotStandingNotes } from "./template.ts";
 
 const skillRoots = {
@@ -60,6 +61,48 @@ describe("bot prompt templates", () => {
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
     expect(main).toContain("Do not invent unasked progress recaps");
     expect(main.toLowerCase()).not.toContain("sub-bot");
+    expect(main).not.toContain("## Hard bans");
+  });
+
+  it("puts the active website guard in the memory block once, before custom instructions", () => {
+    const base = {
+      status: "active" as const,
+      threadId: "home",
+      messageId: "m",
+      createdAt: "2026-12-01",
+    };
+    const memory = renderMemorySection({ facts: [], notes: [], domains: [] }, [
+      {
+        ...base,
+        id: 1,
+        action: "open_url",
+        target: "example.com",
+        rule: "以后永远不要\n打开 example.com",
+      },
+      { ...base, id: 2, action: "send", target: "boss@example.com", rule: "Never email my boss" },
+      {
+        ...base,
+        id: 3,
+        status: "void",
+        action: "open_url",
+        target: "allowed.test",
+        rule: "Old ban.",
+      },
+    ]);
+    const main = renderMainBotInstructions(skillRoots, {
+      instructions: "Use short sentences.",
+      memory,
+    });
+    expect(main.match(/Never open example\.com or its subdomains\./g)).toHaveLength(1);
+    expect(main).toContain('The user said: "以后永远不要 打开 example.com" `b1`');
+    expect(main).toContain("Never send to boss@example.com.");
+    expect(main).not.toContain("allowed.test");
+    expect(main).toContain("The bot server enforces website bans before tools run.");
+    expect(main.indexOf("<!-- memory:begin -->")).toBeLessThan(main.indexOf("## Hard bans"));
+    expect(main.indexOf("## Hard bans")).toBeLessThan(main.indexOf("<!-- memory:end -->"));
+    expect(main.indexOf("<!-- memory:end -->")).toBeLessThan(
+      main.indexOf("## Custom instructions"),
+    );
   });
 
   it("tells every thread how to search memory and Home how to change it", () => {

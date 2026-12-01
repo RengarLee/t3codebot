@@ -93,8 +93,15 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "evals/mcp-tool-use/README.md": 4,
   "evals/mcp-tool-use/run.ts": 2,
   "packages/contracts/src/orchestrationV2.ts": 9,
-  // The turn start passes the thread's creator so only agent-created threads label a person's message.
-  "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 1,
+  // The turn start passes the thread's creator so only agent-created threads label a person's message,
+  // and refuses a turn the bot ban guard denies on a provider whose tool calls it cannot see.
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 18,
+  // Real-filesystem fixtures use the host path implementation on Windows.
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": 42,
+  // A PreToolUse hook asks the bot ban guard before every Claude tool call, in every permission mode.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 18,
+  // Native-fork paths and CLI-update fixtures also support Windows.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 78,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
   "apps/server/package.json": 6,
   "apps/server/src/server.ts": 10,

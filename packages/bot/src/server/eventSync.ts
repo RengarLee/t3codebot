@@ -17,6 +17,7 @@ import {
 import type { DreamService } from "./dream.ts";
 import { ingestHandback } from "./handback.ts";
 import { applyMemoryUpdate } from "./memoryUpdate.ts";
+import type { BanPolicy } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { deliverReceipt, type HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -122,7 +123,12 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
   dream?: DreamService,
+  bans?: BanPolicy,
 ) {
+  if (event.type === "user_message") {
+    if (bans !== undefined) yield* bans.syncHomeBans(event.threadId);
+    return false;
+  }
   if (event.type === "thread_changed") {
     const homes = yield* deps.store.getHomesByBot();
     if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
@@ -214,6 +220,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     if (session.ownerId !== MAIN_BOT_ID || !run.isLatestRun) return false;
 
     if (memoryUpdate?._tag === "Some") {
+      if (bans !== undefined) yield* bans.syncHomeBans(session.homeThreadId);
       const applied = yield* applyMemoryUpdate(
         deps,
         session.homeThreadId,
@@ -394,6 +401,7 @@ export function startBotEventSyncWorker(
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
   dream?: DreamService,
+  bans?: BanPolicy,
 ) {
   const silenceCheck = Stream.tick(SILENCE_CHECK_INTERVAL_MS).pipe(
     Stream.map(() => "check-silence" as const),
@@ -405,7 +413,7 @@ export function startBotEventSyncWorker(
         ? checkSilentSessions(deps, delivery).pipe(
             Effect.catchCause((cause) => Effect.logWarning("bot silence check failed", { cause })),
           )
-        : applyThreadLifecycleEvent(deps, event, review, delivery, dream).pipe(
+        : applyThreadLifecycleEvent(deps, event, review, delivery, dream, bans).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
             ),

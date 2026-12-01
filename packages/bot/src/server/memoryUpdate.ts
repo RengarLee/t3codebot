@@ -5,7 +5,7 @@ import type { BotMemoryChange, BotMemoryUpdate } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
 import { findQuotedMessage, toTempItem } from "./handback.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
-import { explicitlyLiftsBan } from "./memoryBans.ts";
+import { explicitlyLiftsBan, isBanInstruction } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import { formatShortId, parseShortId, type MemoryItem } from "./memoryStore.ts";
 
@@ -81,15 +81,37 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
         }
         const ref = parseShortId(change.id);
         if (change.op === "void" && ref?.table === "ban") {
-          const ban = (yield* deps.store.memory.listBans()).find(
-            (b) => b.id === ref.id && b.status === "active",
-          );
+          const ban = (yield* deps.store.memory.listBans()).find((b) => b.id === ref.id);
           if (!ban) {
             report.push(`${change.id} not found`);
             continue;
           }
-          const message = userMessages.find((m) => m.id === messageId)?.text ?? "";
-          if (!explicitlyLiftsBan(ban, change.quote, message)) {
+          if (ban.status === "void") {
+            report.push(`${change.id} already cancelled`);
+            continue;
+          }
+          if (ban.action === "open_url") {
+            report.push(
+              `${change.id} is active; send an explicit website unban or “cancel ${change.id}” in Home`,
+            );
+            continue;
+          }
+          const index = userMessages.findIndex((m) => m.id === messageId);
+          const message = userMessages[index]!;
+          const sourceIndex =
+            ban.threadId === homeThreadId
+              ? userMessages.findIndex((m) => m.id === ban.messageId)
+              : -1;
+          if (
+            sourceIndex > index ||
+            (ban.threadId !== homeThreadId &&
+              message.createdAt &&
+              message.createdAt < ban.createdAt) ||
+            userMessages
+              .slice(index + 1)
+              .some((later) => isBanInstruction(ban.action, later.text, ban.target)) ||
+            !explicitlyLiftsBan(ban, change.quote, message.text)
+          ) {
             report.push(`${change.id} needs an explicit request to lift this ban`);
             continue;
           }

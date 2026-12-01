@@ -18,7 +18,16 @@ import {
   type SkillTrigger,
 } from "../contracts.ts";
 import { BotServerHost, type BotDeliveryMemoryContext } from "./host.ts";
-import { MEMORY_MIGRATION_SQL, makeMemoryStore, type MemoryStoreShape } from "./memoryStore.ts";
+import {
+  BAN_IDS_BY_REF_SQL,
+  MEMORY_BAN_FIELDS,
+  MEMORY_MIGRATION_SQL,
+  formatShortId,
+  makeMemoryStore,
+  type MemoryBan,
+  type NewMemoryBan,
+  type MemoryStoreShape,
+} from "./memoryStore.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
@@ -99,6 +108,10 @@ export interface BotSessionReceiptRecord extends BotSessionReceipt {
   readonly receivedAt: string;
   readonly runId?: string;
 }
+
+export type BotBanAction = MemoryBan["action"];
+export type BotBan = Omit<MemoryBan, "id"> & { readonly id: string };
+export type NewBotBan = NewMemoryBan;
 
 const HomeNoticeRow = Schema.Struct({
   id: Schema.String,
@@ -254,6 +267,12 @@ export interface BotStoreShape {
     reviewThreadId: string,
   ) => Effect.Effect<SkillReviewRecord | null, BotStoreError>;
   readonly deleteSkillReview: (reviewThreadId: string) => Effect.Effect<void, BotStoreError>;
+  /** Oldest first. */
+  readonly listActiveBans: () => Effect.Effect<ReadonlyArray<BotBan>, BotStoreError>;
+  /** Null, writing nothing, when an active ban with the same action and target exists. */
+  readonly addBan: (input: NewBotBan) => Effect.Effect<BotBan | null, BotStoreError>;
+  /** Marks active bans void and returns how many changed. */
+  readonly voidBans: (ids: ReadonlyArray<string>) => Effect.Effect<number, BotStoreError>;
   readonly getSkillReviewSettings: () => Effect.Effect<SkillReviewSettings, BotStoreError>;
   readonly setSkillReviewSettings: (
     settings: SkillReviewSettings,
@@ -522,14 +541,44 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
         );
     `,
   },
-  { version: 13, name: "memory_v2", sql: MEMORY_MIGRATION_SQL },
+  {
+    version: 13,
+    name: "bans",
+    sql: `
+      CREATE TABLE IF NOT EXISTS bot_bans (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL CHECK (action IN ('open_url', 'delete', 'send', 'pay')),
+        target TEXT NOT NULL,
+        rule TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'void')),
+        thread_id TEXT,
+        message_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_bans_status ON bot_bans (status);
+    `,
+  },
   {
     version: 14,
+    name: "memory_v2",
+    sql: `
+      ALTER TABLE bot_bans RENAME TO bot_bans_before_v2;
+      ${MEMORY_MIGRATION_SQL}
+      INSERT INTO bot_settings(key, value)
+        SELECT 'memory-ban-id:b' || rowid, id FROM bot_bans_before_v2 WHERE id IS NOT NULL;
+      INSERT INTO bot_bans(id, action, target, rule, status, thread_id, message_id, created_at)
+        SELECT rowid, action, target, rule, status, thread_id, message_id, created_at FROM bot_bans_before_v2;
+      DROP TABLE bot_bans_before_v2;
+      CREATE INDEX idx_bot_bans_status ON bot_bans(status);
+    `,
+  },
+  {
+    version: 15,
     name: "receipt_external_content",
     sql: "ALTER TABLE bot_session_receipts ADD COLUMN read_outside_content INTEGER NOT NULL DEFAULT 0",
   },
   {
-    version: 15,
+    version: 16,
     name: "v2_delivery_sources",
     sql: `
       CREATE INDEX idx_bot_facts_source_message ON bot_facts(message_id) WHERE message_id IS NOT NULL;
@@ -687,9 +736,12 @@ function runMigrations(db: NodeSqlite.DatabaseSync, appliedAt: string): void {
 
   db.exec("BEGIN IMMEDIATE");
   try {
-    // Early v2 installs used 10 and 11 before the delivery migrations shipped at those versions.
-    db.exec(`UPDATE bot_schema_migrations SET version = version + 3
-      WHERE (version = 10 AND name = 'memory_v2') OR (version = 11 AND name = 'receipt_external_content')`);
+    // These v2 migrations shipped on preview branches at numbers later used by deliveries and bans.
+    db.exec(`
+      UPDATE bot_schema_migrations SET version = 16 WHERE version = 15 AND name = 'v2_delivery_sources';
+      UPDATE bot_schema_migrations SET version = 15 WHERE version IN (11, 14) AND name = 'receipt_external_content';
+      UPDATE bot_schema_migrations SET version = 14 WHERE version IN (10, 13) AND name = 'memory_v2';
+    `);
     const applied = new Set(
       db
         .prepare("SELECT version FROM bot_schema_migrations")
@@ -789,9 +841,10 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
     return row ? mapSkillReviewRow(row) : null;
   };
 
+  const memory = makeMemoryStore(db, tryOp);
   return {
     sqlitePath,
-    memory: makeMemoryStore(db, tryOp),
+    memory,
 
     getHome: (botId) => tryOp("getHome", () => selectHome(botId)),
 
@@ -1310,6 +1363,33 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       tryOp("deleteSkillReview", () => {
         db.prepare("DELETE FROM bot_skill_reviews WHERE review_thread_id = ?").run(reviewThreadId);
       }),
+
+    listActiveBans: () =>
+      tryOp(
+        "listActiveBans",
+        () =>
+          db
+            .prepare(`
+        SELECT coalesce(alias.value, 'b' || b.id) AS id, ${MEMORY_BAN_FIELDS}
+        FROM bot_bans b LEFT JOIN bot_settings alias ON alias.key = 'memory-ban-id:b' || b.id
+        WHERE b.status = 'active' ORDER BY b.created_at, b.id`)
+            .all() as unknown as ReadonlyArray<BotBan>,
+      ),
+
+    addBan: Effect.fn("bot.db.addBan")(function* (input) {
+      const ban = yield* memory.insertBan(input, yield* currentIsoNow);
+      return ban === null ? null : { ...ban, id: formatShortId({ table: "ban", id: ban.id }) };
+    }),
+
+    voidBans: (ids) =>
+      tryOp("voidBans", () =>
+        Number(
+          db
+            .prepare(`
+        UPDATE bot_bans SET status = 'void' WHERE status = 'active' AND id IN (${BAN_IDS_BY_REF_SQL})`)
+            .run(JSON.stringify(ids)).changes,
+        ),
+      ),
 
     getSkillReviewSettings: () =>
       tryOp("getSkillReviewSettings", () => {

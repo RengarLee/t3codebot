@@ -1,7 +1,6 @@
 import type { MemoryBan } from "./memoryStore.ts";
 
 const ACTION_VERBS = {
-  open_url: /^(?:open\b|visit\b|browse\b|打开|访问|浏览)/iu,
   delete: /^(?:delete\b|remove\b|erase\b|删除|移除|删)/iu,
   send: /^(?:send\b|share\b|forward\b|(?:把[^，,。；;！？!?]+?)?(?:发送给|发送|转发给|转发|发给|寄给))/iu,
   pay: /^(?:pay\b|transfer\b|支付给|支付|付款给|付款|转账给|转账)/iu,
@@ -20,7 +19,7 @@ export function isBanInstruction(
   rule: string,
   target: string,
 ): boolean {
-  if (/[?？]|(?:吗|么)[。！!]?$/u.test(rule)) return false;
+  if (action === "open_url" || /[?？]|(?:吗|么)[。！!]?$/u.test(rule)) return false;
   const command = rule.match(
     /^(?:please\s+)?(?:never|do not|don't|must not)\s+(.+)|^(?:请你?|以后|永远|绝对|一律|千万|任何时候都)*(?:不要|不能|不许|不得|禁止|永不|别)(?:再)?(.+)/iu,
   );
@@ -32,7 +31,12 @@ export function isBanInstruction(
   );
 }
 
-export function explicitlyLiftsBan(ban: MemoryBan, quote: string, message: string): boolean {
+export function explicitlyLiftsBan(
+  ban: Pick<MemoryBan, "action" | "target"> & { readonly id?: number },
+  quote: string,
+  message: string,
+): boolean {
+  if (ban.action === "open_url") return false;
   const quoted = quote.trim().toLowerCase();
   const statement = message.trim().toLowerCase();
   // An affirmative substring can also come from a question or a refusal.
@@ -55,9 +59,9 @@ export function explicitlyLiftsBan(ban: MemoryBan, quote: string, message: strin
     )
   )
     return false;
-  const id = "b" + ban.id;
+  const id = ban.id === undefined ? null : "b" + ban.id;
   const named =
-    Array.from(quoted.matchAll(/\bb\d+\b/gu), (match) => match[0]).includes(id) ||
+    (id !== null && Array.from(quoted.matchAll(/\bb\d+\b/gu), (match) => match[0]).includes(id)) ||
     namesTarget(quoted.replace(/[。.!！]$/u, ""), ban.target);
   return (
     named &&

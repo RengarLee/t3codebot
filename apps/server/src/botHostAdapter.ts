@@ -7,24 +7,30 @@ import {
   type BotHostThreadLifecycleEvent,
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
+import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
+  EventId,
   MessageId,
+  OrchestrationV2ConversationMessageJson,
   ProjectId,
   RunId,
   ThreadId,
+  TurnItemId,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -41,6 +47,8 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerConfig from "./config.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
+import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
+import { layerEventSink } from "./orchestration-v2/runtimeLayer.ts";
 import * as ProjectStoreV2 from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
@@ -53,6 +61,92 @@ function toHostError(operation: string, cause: unknown): BotHostError {
     detail: cause instanceof Error ? cause.message : String(cause),
   });
 }
+
+const EvidenceMessage = OrchestrationV2ConversationMessageJson.mapFields((fields) => ({
+  ...fields,
+  createdBy: Schema.optional(fields.createdBy),
+  creationSource: Schema.optional(fields.creationSource),
+}));
+const decodeEvidenceMessage = Schema.decodeUnknownEffect(Schema.fromJsonString(EvidenceMessage));
+
+function isDirectUserMessage(message: typeof EvidenceMessage.Type) {
+  return (
+    message.role === "user" &&
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    !message.streaming &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.senderThreadId === undefined &&
+    message.linkedSender === undefined &&
+    message.idleCompaction === undefined &&
+    !message.workflowScript &&
+    message.delegatedCompletion === undefined &&
+    message.context?.guest === undefined
+  );
+}
+
+export const makeReadHomeBanEvidence = (sql: SqlClient.SqlClient) =>
+  Effect.fn("botHostAdapter.readHomeBanEvidence")(
+    function* (threadId: string, after: number | null) {
+      const readCursor = Effect.gen(function* () {
+        const [home] = yield* sql<{ cursor: number }>`
+          SELECT COALESCE((SELECT MAX(stream_version) + 1 FROM orchestration_events
+            WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}), 0) AS cursor
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId} AND deleted_at IS NULL
+        `;
+        if (home === undefined) {
+          return yield* new BotHostError({
+            operation: "readHomeBanEvidence",
+            detail: "Home thread is unavailable",
+          });
+        }
+        return home.cursor;
+      });
+      if (after !== null && (yield* readCursor) === after) return { cursor: after, messages: [] };
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const cursor = yield* readCursor;
+          let earliest: string | null = null;
+          if (after !== null && after < cursor) {
+            const [delta] = yield* sql<{ versions: number; earliest: string | null }>`
+              SELECT COUNT(*) AS versions, MIN(m.created_at) AS earliest
+              FROM orchestration_events e LEFT JOIN orchestration_v2_projection_messages m
+                ON e.application_event_version = 2 AND e.event_type = 'message.updated'
+                AND m.message_id = json_extract(e.payload_json, '$.id')
+                AND m.thread_id = ${threadId} AND m.role = 'user' AND m.streaming = 0
+              WHERE e.aggregate_kind = 'thread' AND e.stream_id = ${threadId}
+                AND e.stream_version >= ${after} AND e.stream_version < ${cursor}
+            `;
+            // A gap means retention removed unread events. Recover from the current projection.
+            if (delta?.versions === cursor - after) {
+              earliest = delta.earliest;
+              if (earliest === null) return { cursor, messages: [] };
+            }
+          }
+          // Re-delivery of an old message must include any newer decisions that superseded it.
+          const rows = yield* sql<{ payload_json: string }>`
+            SELECT payload_json FROM orchestration_v2_projection_messages
+            WHERE thread_id = ${threadId} AND role = 'user' AND streaming = 0
+              ${earliest === null ? sql`` : sql`AND created_at >= ${earliest}`}
+            ORDER BY created_at ASC, rowid ASC
+          `;
+          const messages = yield* Effect.forEach(rows, (row) =>
+            decodeEvidenceMessage(row.payload_json),
+          );
+          return {
+            cursor,
+            messages: messages.filter(isDirectUserMessage).map(({ id, text }) => ({ id, text })),
+          };
+        }),
+      );
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError((cause) =>
+      cause._tag === "BotHostError" ? cause : toHostError("readHomeBanEvidence", cause),
+    ),
+  );
 
 export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(function* (
   input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
@@ -177,6 +271,14 @@ function mapRunStatus(
 export function mapDomainEvent(
   event: OrchestrationV2DomainEvent,
 ): BotHostThreadLifecycleEvent | null {
+  if (event.type === "message.updated" && isDirectUserMessage(event.payload)) {
+    return {
+      type: "user_message",
+      threadId: event.threadId,
+      messageId: event.payload.id,
+      text: event.payload.text,
+    };
+  }
   switch (event.type) {
     case "thread.created":
     case "thread.metadata-updated":
@@ -284,6 +386,7 @@ export function toHostThreadMessages(
             id: message.id,
             role: message.role,
             text: message.text,
+            createdAt: DateTime.formatIso(message.createdAt),
             createdBy:
               message.createdBy === "user" || message.createdBy === "agent"
                 ? message.createdBy
@@ -326,6 +429,7 @@ const layerBotServerHostLive = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
+    const events = yield* EventSinkV2;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
     const projectStore = yield* ProjectStoreV2.ProjectStoreV2;
@@ -334,6 +438,7 @@ const layerBotServerHostLive = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const sql = yield* SqlClient.SqlClient;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const toolGuards = yield* BotToolGuardRegistry;
 
     const resolveFallbackModelSelection = Effect.gen(function* () {
       const providers = yield* providerRegistry.getProviders;
@@ -743,6 +848,50 @@ const layerBotServerHostLive = Layer.effect(
       },
       orchestration,
       authorize: makeBotRequestAuthorizer(auth),
+      readHomeBanEvidence: makeReadHomeBanEvidence(sql),
+      registerToolGuard: toolGuards.register,
+      postNotice: Effect.fn("botHostAdapter.postNotice")(function* (input) {
+        const threadId = ThreadId.make(input.threadId);
+        const id = input.clientRequestId ?? `bot:notice:${yield* random.uuidV4()}`;
+        const { runs } = yield* projections
+          .getThreadRecords(threadId, ["runs"], { includeLatestRun: true })
+          .pipe(Effect.mapError((cause) => toHostError("postNotice", cause)));
+        const runId = runs.at(-1)?.id;
+        const now = yield* DateTime.now;
+        yield* events
+          .write({
+            events: [
+              {
+                id: EventId.make(yield* random.uuidV4()),
+                threadId,
+                ...(runId === undefined ? {} : { runId }),
+                occurredAt: now,
+                type: "turn-item.updated",
+                payload: {
+                  id: TurnItemId.make(id),
+                  threadId,
+                  runId: runId ?? null,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 0,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  title: input.text,
+                  type: "notification",
+                  summary: input.text,
+                  outcome: "updated",
+                  source: { kind: "background_task" },
+                },
+              },
+            ],
+          })
+          .pipe(Effect.mapError((cause) => toHostError("postNotice", cause)));
+      }),
     };
   }),
 );
@@ -753,6 +902,7 @@ const layerBotServerHostLive = Layer.effect(
  */
 export const botServerRoutesLayer = botHttpRoutesLayer.pipe(
   Layer.provide(layerBotServerHostLive),
+  Layer.provide(layerEventSink),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(ProjectStoreV2.layer),
 );

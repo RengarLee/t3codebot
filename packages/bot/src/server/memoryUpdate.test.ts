@@ -163,17 +163,17 @@ describe("memory updates from Home", () => {
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped();
       const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-      for (const action of ["open_url", "send"] as const) {
+      for (const action of ["delete", "send"] as const) {
         yield* store.memory.insertBan(
           { action, target: "bad.test", rule: "旧禁令", threadId: "home", messageId: "before" },
           NOW,
         );
       }
       for (const message of [
-        "以后可以打开 bad.test 了吗？",
-        "以后可以打开 not-bad.test 了。",
+        "以后可以删除 bad.test 了吗？",
+        "以后可以删除 not-bad.test 了。",
         "不要再撤销 b1。",
-        "以后可以打开 bad.test 了。",
+        "以后可以删除 bad.test 了。",
       ]) {
         const quote = message === "不要再撤销 b1。" ? "撤销 b1" : message;
         const update = { changes: ["b1", "b2"].map((id) => change({ op: "void", id, quote })) };
@@ -190,8 +190,8 @@ describe("memory updates from Home", () => {
         };
         yield* applyMemoryUpdate(deps, "home", update, message);
         const bans = yield* store.memory.listBans();
-        expect(bans.find((ban) => ban.action === "open_url")?.status).toBe(
-          message === "以后可以打开 bad.test 了。" ? "void" : "active",
+        expect(bans.find((ban) => ban.action === "delete")?.status).toBe(
+          message === "以后可以删除 bad.test 了。" ? "void" : "active",
         );
         expect(bans.find((ban) => ban.action === "send")?.status).toBe("active");
       }

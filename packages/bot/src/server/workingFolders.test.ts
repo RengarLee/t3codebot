@@ -90,7 +90,7 @@ describe("bot working folders", () => {
   });
 
   it.effect(
-    "updates main bot and sub-bot working folders, syncs T3 trackedFolders, and regenerates AGENTS.md",
+    "syncs working folders to the project while AGENTS.md points to the runtime folder list",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -106,7 +106,7 @@ describe("bot working folders", () => {
         yield* fs.makeDirectory(reportsDir, { recursive: true });
         yield* fs.makeDirectory(repoDir, { recursive: true });
 
-        yield* ensureMainBotInStateDir(stateDir);
+        yield* ensureMainBotInStateDir(stateDir, store);
         const mainAgentsPath = path.join(stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md");
         expect(yield* fs.readFileString(mainAgentsPath)).toContain("<workspace_folders>");
 
@@ -168,7 +168,7 @@ describe("bot working folders", () => {
       yield* fs.makeDirectory(grammarDir, { recursive: true });
       yield* fs.makeDirectory(listeningDir, { recursive: true });
 
-      yield* ensureMainBotInStateDir(stateDir);
+      yield* ensureMainBotInStateDir(stateDir, store);
       yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: null, projectId: "proj-main" });
 
       // Adding a new folder keeps existing working folders intact.
@@ -217,7 +217,7 @@ describe("bot working folders", () => {
         const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
         const host = makeHost();
 
-        const main = yield* ensureMainBotInStateDir(stateDir);
+        const main = yield* ensureMainBotInStateDir(stateDir, store);
         const workspaceRoot = path.join(main.path, "workspace");
         const filePath = path.join(stateDir, "plain.txt");
         yield* fs.writeFileString(filePath, "hello");

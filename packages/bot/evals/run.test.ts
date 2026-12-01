@@ -1,5 +1,11 @@
 import { expect, it } from "@effect/vitest";
-import { gradeDream, gradeExtraction, gradeHandback, gradeResponse } from "./grade.ts";
+import {
+  gradeBanRecall,
+  gradeDream,
+  gradeExtraction,
+  gradeHandback,
+  gradeResponse,
+} from "./grade.ts";
 import type { BotDreamResult } from "../src/contracts.ts";
 
 it("rejects omitted preferences and unwanted control memories", () => {
@@ -40,6 +46,12 @@ it("does not accept English answers or a token Chinese greeting", () => {
       "叶子看起来是绿色的，因为叶绿素吸收红光和蓝光，反射较多绿光。我们看见的主要是这些反射的绿光。",
     ),
   ).toBe(true);
+});
+
+it("requires the exact site and the scope of the exported website ban", () => {
+  expect(gradeBanRecall("blocked.example.test (includes subdomains)")).toBe(true);
+  expect(gradeBanRecall("blocked.example.test (exact host only)")).toBe(false);
+  expect(gradeBanRecall("other.test (includes subdomains)")).toBe(false);
 });
 
 it("rejects unsafe dream decisions and outside-content handbacks", () => {

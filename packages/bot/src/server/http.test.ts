@@ -160,8 +160,9 @@ describe("bot server module", () => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
 
-      const main = yield* ensureMainBotInStateDir(stateDir);
+      const main = yield* ensureMainBotInStateDir(stateDir, store);
       expect(main).toMatchObject({ id: MAIN_BOT_ID });
       expect(main.path).toBe(path.join(stateDir, "bots", MAIN_BOT_ID));
 
@@ -175,7 +176,7 @@ describe("bot server module", () => {
         "@AGENTS.md\n",
       );
 
-      const again = yield* ensureMainBotInStateDir(stateDir);
+      const again = yield* ensureMainBotInStateDir(stateDir, store);
       expect(again.path).toBe(main.path);
 
       const listed = yield* listStateDirBots(stateDir);
@@ -198,7 +199,15 @@ describe("bot server module", () => {
           : Effect.void;
       };
       const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize })),
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize,
+            readHomeBanEvidence: () => Effect.die("unused"),
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+          }),
+        ),
         Layer.provide(nodeLayer),
       );
       const send = (path: string, init: { method?: string; token?: string; body?: unknown }) =>
@@ -293,7 +302,15 @@ describe("bot server module", () => {
       });
 
       const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize: () => Effect.void })),
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize: () => Effect.void,
+            readHomeBanEvidence: () => Effect.die("unused"),
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+          }),
+        ),
         Layer.provide(nodeLayer),
       );
       const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();

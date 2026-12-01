@@ -72,6 +72,19 @@ export interface MemoryBan {
   readonly createdAt: string;
 }
 
+export const MEMORY_BAN_FIELDS = `action, target, rule, status, thread_id AS threadId,
+  message_id AS messageId, created_at AS createdAt`;
+
+// Old guard receipts use a UUID, and older Settings displayed that UUID with a b prefix.
+export const BAN_IDS_BY_REF_SQL = `
+  WITH refs(value) AS (SELECT value FROM json_each(?)),
+       aliases(value) AS (SELECT value FROM refs UNION SELECT substr(value, 2) FROM refs WHERE substr(value, 1, 1) = 'b')
+  SELECT b.id FROM refs JOIN bot_bans b ON b.id = CAST(substr(refs.value, 2) AS INTEGER)
+    WHERE 'b' || b.id = refs.value
+  UNION ALL
+  SELECT CAST(substr(key, length('memory-ban-id:b') + 1) AS INTEGER)
+    FROM bot_settings WHERE key GLOB 'memory-ban-id:b*' AND value IN (SELECT value FROM aliases)`;
+
 export type NewMemoryBan = Omit<MemoryBan, "id" | "status" | "createdAt">;
 
 export type MemorySearchHit =
@@ -378,8 +391,12 @@ export interface MemoryStoreShape {
     domain: Omit<MemoryDomain, "updatedAt">,
     now: string,
   ) => Effect.Effect<void, BotStoreError>;
+  readonly getBanByRef: (ref: string) => Effect.Effect<MemoryBan | null, BotStoreError>;
   readonly listBans: () => Effect.Effect<ReadonlyArray<MemoryBan>, BotStoreError>;
-  readonly insertBan: (ban: NewMemoryBan, now: string) => Effect.Effect<MemoryBan, BotStoreError>;
+  readonly insertBan: (
+    ban: NewMemoryBan,
+    now: string,
+  ) => Effect.Effect<MemoryBan | null, BotStoreError>;
   readonly listReceiptTags: () => Effect.Effect<ReadonlyArray<ReceiptTags>, BotStoreError>;
   /**
    * The one-time move of the old memory files: inserts the lines as active user notes and marks
@@ -805,49 +822,50 @@ export function makeMemoryStore(
         );
       }),
 
-    listBans: () =>
-      tryOp("memory.listBans", () => {
-        const rows = db
-          .prepare(
-            `SELECT id, action, target, rule, status, thread_id, message_id, created_at
-               FROM bot_bans ORDER BY id`,
-          )
-          .all() as unknown as ReadonlyArray<{
-          id: number;
-          action: BanAction;
-          target: string;
-          rule: string;
-          status: "active" | "void";
-          thread_id: string | null;
-          message_id: string | null;
-          created_at: string;
-        }>;
-        return rows.map((row) => ({
-          id: row.id,
-          action: row.action,
-          target: row.target,
-          rule: row.rule,
-          status: row.status,
-          threadId: row.thread_id,
-          messageId: row.message_id,
-          createdAt: row.created_at,
-        }));
+    getBanByRef: (ref) =>
+      tryOp("memory.getBanByRef", () => {
+        const row = db
+          .prepare(`SELECT id, ${MEMORY_BAN_FIELDS} FROM bot_bans
+          WHERE id IN (${BAN_IDS_BY_REF_SQL})`)
+          .get(JSON.stringify([ref])) as unknown as MemoryBan | undefined;
+        return row ?? null;
       }),
+
+    listBans: () =>
+      tryOp(
+        "memory.listBans",
+        () =>
+          db
+            .prepare(`SELECT id, ${MEMORY_BAN_FIELDS} FROM bot_bans ORDER BY id`)
+            .all() as unknown as ReadonlyArray<MemoryBan>,
+      ),
 
     insertBan: (ban, now) =>
       tryOp("memory.insertBan", () => {
         const result = db
-          .prepare(
-            `INSERT INTO bot_bans (action, target, rule, status, thread_id, message_id, created_at)
-             VALUES (?, ?, ?, 'active', ?, ?, ?)`,
-          )
-          .run(ban.action, ban.target, ban.rule, ban.threadId, ban.messageId, now);
-        return {
-          ...ban,
-          id: Number(result.lastInsertRowid),
-          status: "active",
-          createdAt: now,
-        } satisfies MemoryBan;
+          .prepare(`
+          INSERT INTO bot_bans (action, target, rule, status, thread_id, message_id, created_at)
+          SELECT :action, :target, :rule, 'active', :threadId, :messageId, :now
+          WHERE NOT EXISTS (
+            SELECT 1 FROM bot_bans WHERE action = :action AND target = :target COLLATE NOCASE
+              AND (status = 'active' OR (thread_id = :threadId AND message_id = :messageId))
+          )`)
+          .run({
+            action: ban.action,
+            target: ban.target,
+            rule: ban.rule,
+            threadId: ban.threadId,
+            messageId: ban.messageId,
+            now,
+          });
+        return result.changes === 0
+          ? null
+          : ({
+              ...ban,
+              id: Number(result.lastInsertRowid),
+              status: "active",
+              createdAt: now,
+            } satisfies MemoryBan);
       }),
 
     listReceiptTags: () =>

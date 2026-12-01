@@ -140,17 +140,6 @@ export interface BotStandingNotes {
 export const MEMORY_SECTION_BEGIN = "<!-- memory:begin -->";
 export const MEMORY_SECTION_END = "<!-- memory:end -->";
 
-/** The memory section an earlier export wrote into `AGENTS.md`; null when there is none. */
-export function extractMemorySection(agents: string): string | null {
-  const begin = agents.indexOf(
-    MEMORY_SECTION_BEGIN,
-    Math.max(0, agents.indexOf("</instructions>")),
-  );
-  const end = agents.indexOf(MEMORY_SECTION_END, begin);
-  if (begin < 0 || end < 0) return null;
-  return agents.slice(begin + MEMORY_SECTION_BEGIN.length, end).trim();
-}
-
 // Content the user typed must not close its own block.
 function noteBlock(tag: string, content: string): string {
   return `<${tag}>\n${content.trim().replaceAll("<!--", "&lt;!--").replaceAll("</", "<\\/")}\n</${tag}>`;
@@ -159,17 +148,17 @@ function noteBlock(tag: string, content: string): string {
 function renderStandingNotesSection(notes: BotStandingNotes): string {
   const instructions =
     notes.instructions.trim().length > 0
-      ? `## Custom instructions
+      ? `
+
+## Custom instructions
 
 The user wrote these in Settings; follow them unless the current message says otherwise.
 
-${noteBlock("instructions", notes.instructions)}
-
-`
+${noteBlock("instructions", notes.instructions)}`
       : "";
-  return `${instructions}${MEMORY_SECTION_BEGIN}
+  return `${MEMORY_SECTION_BEGIN}
 ${notes.memory.trim().replaceAll("<!--", "&lt;!--")}
-${MEMORY_SECTION_END}`;
+${MEMORY_SECTION_END}${instructions}`;
 }
 
 function renderWorkingFoldersSection(): string {

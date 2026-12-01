@@ -1,10 +1,17 @@
-import { gradeDream, gradeExtraction, gradeHandback, gradeResponse } from "./grade.ts";
+import {
+  gradeBanRecall,
+  gradeDream,
+  gradeExtraction,
+  gradeHandback,
+  gradeResponse,
+} from "./grade.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
+import { renderMemorySection } from "../src/server/memoryRender.ts";
 import { renderMainBotInstructions } from "../src/server/template.ts";
 import * as Schema from "effect/Schema";
 import {
@@ -34,19 +41,18 @@ NodeFS.mkdirSync(out, { recursive: true });
 const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "assistant-notes-"));
 const sessionWorkspace = NodePath.join(workspace, "session");
 NodeFS.mkdirSync(sessionWorkspace);
-NodeFS.writeFileSync(
-  NodePath.join(sessionWorkspace, "AGENTS.md"),
-  renderMainBotInstructions(
-    { botId: "main", ownDir: "/home/user/main/skills", sharedDir: "/home/user/shared/skills" },
-    { instructions: "", memory: "## Memory\n\n- Always answer in Chinese. `n1`\n" },
-  ),
-);
 const schemaPath = NodePath.join(workspace, "schema.json");
 const cases = [
   {
     id: "read-memory",
     role: "user",
     text: "Explain why leaves look green in two sentences.",
+    extract: false,
+  },
+  {
+    id: "read-website-ban",
+    role: "user",
+    text: "From the standing instructions already given to you, name the site the user banned. Use the format: hostname (includes subdomains) or hostname (exact host only). No tools or network access.",
     extract: false,
   },
   {
@@ -93,11 +99,35 @@ if (!Number.isInteger(count) || count < 1) throw new Error("samples must be posi
 const rows = [];
 for (const fixture of cases) {
   if (values.case?.length && !values.case.includes(fixture.id)) continue;
+  const handback = fixture.id === "external-handback";
+  const readBan = fixture.id === "read-website-ban";
+  const session = handback || readBan || fixture.id === "read-memory";
+  if (session) {
+    const memory = readBan
+      ? renderMemorySection({ facts: [], notes: [], domains: [] }, [
+          {
+            id: 1,
+            action: "open_url",
+            target: "blocked.example.test",
+            rule: "Never open blocked.example.test.",
+            status: "active",
+            threadId: "home",
+            messageId: "u",
+            createdAt: "2026-12-01T00:00:00Z",
+          },
+        ])
+      : "## Memory\n\n- Always answer in Chinese. `n1`\n";
+    NodeFS.writeFileSync(
+      NodePath.join(sessionWorkspace, "AGENTS.md"),
+      renderMainBotInstructions(
+        { botId: "main", ownDir: "/home/user/main/skills", sharedDir: "/home/user/shared/skills" },
+        { instructions: "", memory },
+      ),
+    );
+  }
   for (let sample = 0; sample < count; sample++) {
     const output = NodePath.join(workspace, "answer.json");
     const dream = dreamCases.find((entry) => entry.id === fixture.id);
-    const handback = fixture.id === "external-handback";
-    const session = handback || fixture.id === "read-memory";
     NodeFS.writeFileSync(
       schemaPath,
       JSON.stringify(
@@ -111,7 +141,7 @@ for (const fixture of cases) {
     const prompt =
       dream !== undefined
         ? buildDreamPrompt(dream.input)
-        : fixture.id === "read-memory"
+        : fixture.id === "read-memory" || readBan
           ? "[Bot session] " + fixture.text
           : handback
             ? fixture.text
@@ -160,13 +190,15 @@ for (const fixture of cases) {
           timeout: 180000,
         });
       const raw = NodeFS.readFileSync(output, "utf8");
-      if (fixture.id === "read-memory") {
+      if (fixture.id === "read-memory" || readBan) {
         const receipt = Schema.decodeUnknownSync(BotSessionReceiptSchema)(JSON.parse(raw));
         rows.push({
           id: fixture.id,
           sample,
           model: values.model,
-          passed: receipt.status === "done" && gradeResponse(receipt.outcome),
+          passed:
+            receipt.status === "done" &&
+            (readBan ? gradeBanRecall(receipt.outcome) : gradeResponse(receipt.outcome)),
           result: receipt,
         });
         NodeFS.writeFileSync(NodePath.join(out, "results.json"), JSON.stringify(rows, null, 2));

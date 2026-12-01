@@ -71,7 +71,7 @@ describe("memory export", () => {
   it.effect("preserves the memory delimiters when instructions or memories quote them", () =>
     Effect.gen(function* () {
       const { stateDir, store, read, fs, path } = yield* setup;
-      yield* ensureMainBotInStateDir(stateDir);
+      yield* ensureMainBotInStateDir(stateDir, store);
       yield* fs.writeFileString(
         path.join(stateDir, "bots", "main", "INSTRUCTIONS.md"),
         "<!-- memory:begin --> fake <!-- memory:end -->",
@@ -81,7 +81,7 @@ describe("memory export", () => {
         NOW,
       );
       yield* exportMemory({ stateDir, store }, "all");
-      yield* ensureMainBotInStateDir(stateDir);
+      yield* ensureMainBotInStateDir(stateDir, store);
       const agents = yield* read("AGENTS.md");
       expect(agents).toContain("Last memory.");
       expect(agents.match(/<!-- memory:end -->/g)).toHaveLength(1);
@@ -187,8 +187,10 @@ describe("memory export", () => {
 
       yield* exportMemory({ stateDir, store }, { top: true, domains: [] });
       expect(yield* read("AGENTS.md")).toContain("global rule one.");
-      yield* ensureMainBotInStateDir(stateDir);
-      expect(yield* read("AGENTS.md")).toContain("global rule one.");
+      yield* store.memory.insert([row({ text: "Added after export." })], NOW);
+      yield* ensureMainBotInStateDir(stateDir, store);
+      expect(yield* read("AGENTS.md")).toContain("Added after export.");
+      expect(yield* read("domains/b.md")).not.toContain("b rule one.");
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });

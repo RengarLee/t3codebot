@@ -16,7 +16,6 @@ import { BotNotFoundError, ensureBotProject, type BotHomeDeps } from "./home.ts"
 import type { BotHostTrackedFolder } from "./host.ts";
 import {
   BotCreateIoError,
-  ensureMainBotInStateDir,
   listStateDirBots,
   upsertYamlStringListField,
   writeFileIfChanged,
@@ -211,7 +210,6 @@ export const updateBotWorkingFolders = Effect.fn("bot.workingFolders.update")(fu
   yield* writeFileIfChanged(yamlPath, nextYaml);
 
   const refreshedHomes = yield* deps.store.getHomesByBot();
-  yield* ensureMainBotInStateDir(deps.stateDir, refreshedHomes);
 
   const updated = (yield* listStateDirBots(deps.stateDir, refreshedHomes)).bots.find(
     (candidate) => candidate.id === botId,

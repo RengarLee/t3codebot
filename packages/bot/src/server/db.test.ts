@@ -9,6 +9,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { MEMORY_MIGRATION_SQL, type NewMemoryItem } from "./memoryStore.ts";
 import { openBotStore } from "./db.ts";
+import { readBotMemoryView } from "./memoryView.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 
@@ -20,6 +21,14 @@ CREATE TABLE bot_memory_revisions (scope_key TEXT NOT NULL, revision INTEGER NOT
 CREATE TABLE bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE bot_home_notices (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, outcome TEXT NOT NULL);
 INSERT INTO bot_session_receipts VALUES ('old', 'main', 'done', 'Before tallies.', '[]', '2026-11-01');
+`;
+
+const DELIVERY_SCHEMA = `
+INSERT INTO bot_schema_migrations VALUES (10, 'session_receipt_recalled', ''), (11, 'delivery_memory_sources', ''), (12, 'reset_escalated_retry_budgets', '');
+ALTER TABLE bot_session_receipts ADD COLUMN recalled_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE bot_session_receipts ADD COLUMN run_id TEXT;
+CREATE TABLE bot_delivery_memory (delivery_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER, recalled_json TEXT NOT NULL, sources_json TEXT NOT NULL);
+CREATE TABLE bot_memory_line_changes (scope_key TEXT NOT NULL, revision INTEGER NOT NULL, line TEXT NOT NULL, source_message_id TEXT NOT NULL, added INTEGER NOT NULL, PRIMARY KEY (scope_key, revision, line));
 `;
 
 describe("bot sqlite store (bots.sqlite)", () => {
@@ -62,6 +71,45 @@ describe("bot sqlite store (bots.sqlite)", () => {
           outcome: "Shipped.",
           artifacts: ["docs/report.md"],
         },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("keeps one active ban per action and target, and voids instead of deleting", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped();
+      const sqlitePath = path.join(tempDir, "bots", "bots.sqlite");
+      const store = yield* openBotStore(sqlitePath);
+      const words = { rule: "以后永远不要打开 example.com", threadId: "home", messageId: "m1" };
+
+      const site = yield* store.addBan({ action: "open_url", target: "example.com", ...words });
+      expect(site).toMatchObject({ action: "open_url", target: "example.com", status: "active" });
+      expect(
+        yield* store.addBan({ action: "open_url", target: "example.com", ...words }),
+      ).toBeNull();
+      const send = yield* store.addBan({ action: "send", target: "example.com", ...words });
+      expect((yield* store.listActiveBans()).map((ban) => ban.id)).toEqual([site?.id, send?.id]);
+
+      expect(yield* store.voidBans([site?.id ?? "", "unknown"])).toBe(1);
+      expect(yield* store.voidBans([site?.id ?? ""])).toBe(0);
+      expect((yield* store.listActiveBans()).map((ban) => ban.id)).toEqual([send?.id]);
+      expect(
+        yield* store.addBan({ action: "open_url", target: "example.com", ...words }),
+      ).toBeNull();
+      const again = yield* store.addBan({
+        action: "open_url",
+        target: "example.com",
+        ...words,
+        messageId: "m2",
+      });
+      expect(again?.id).not.toBe(site?.id);
+
+      const reopened = yield* openBotStore(sqlitePath);
+      expect((yield* reopened.listActiveBans()).map((ban) => ban.id)).toEqual([
+        send?.id,
+        again?.id,
       ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
@@ -139,6 +187,116 @@ describe("bot sqlite store (bots.sqlite)", () => {
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("keeps UUID guard bans and their stable memory references across the v2 upgrade", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sqlitePath = path.join(yield* fs.makeTempDirectoryScoped(), "bots.sqlite");
+      const old = new NodeSqlite.DatabaseSync(sqlitePath);
+      old.exec(`${LEGACY_RECEIPT_SCHEMA}
+        ${DELIVERY_SCHEMA}
+        INSERT INTO bot_schema_migrations VALUES (13, 'bans', '');
+        CREATE TABLE bot_bans (id TEXT PRIMARY KEY, action TEXT NOT NULL, target TEXT NOT NULL, rule TEXT NOT NULL,
+          status TEXT NOT NULL, thread_id TEXT, message_id TEXT, created_at TEXT NOT NULL);
+        CREATE INDEX idx_bot_bans_status ON bot_bans(status);
+        INSERT INTO bot_bans(rowid,id,action,target,rule,status,thread_id,message_id,created_at) VALUES
+          (7,'uuid-open','open_url','old.test','Never open old.test','active','home','u1','2026-12-01'),
+          (9,'uuid-pay','pay','vendor','Never pay vendor','void','home','u2','2026-12-02');
+      `);
+      old.close();
+      const before = (yield* readBotMemoryView(sqlitePath)).bans;
+      expect(before.map((ban) => ban.id)).toEqual(["b7", "b9"]);
+      const store = yield* openBotStore(sqlitePath);
+      expect((yield* readBotMemoryView(sqlitePath)).bans).toEqual(before);
+      expect((yield* store.listActiveBans()).map((ban) => ban.id)).toEqual(["uuid-open"]);
+      expect(yield* store.memory.listBans()).toMatchObject([
+        {
+          id: 7,
+          action: "open_url",
+          target: "old.test",
+          status: "active",
+          threadId: "home",
+          messageId: "u1",
+        },
+        {
+          id: 9,
+          action: "pay",
+          target: "vendor",
+          status: "void",
+          threadId: "home",
+          messageId: "u2",
+        },
+      ]);
+      for (const ref of ["uuid-open", "buuid-open", "b7"]) {
+        expect(yield* store.memory.getBanByRef(ref)).toMatchObject({ id: 7, status: "active" });
+      }
+      expect(yield* store.memory.getBanByRef("b7xyz")).toBeNull();
+      expect(yield* store.voidBans(["buuid-open"])).toBe(1);
+      expect((yield* store.memory.getBanByRef("uuid-open"))?.status).toBe("void");
+      expect(yield* store.voidBans(["uuid-open"])).toBe(0);
+      const next = yield* store.memory.insertBan(
+        {
+          action: "open_url",
+          target: "old.test",
+          rule: "Never open old.test again",
+          threadId: "home",
+          messageId: "u3",
+        },
+        "2026-12-03",
+      );
+      expect(next?.id).toBe(10);
+      expect((yield* store.listActiveBans()).map((ban) => ban.id)).toEqual(["b10"]);
+      expect(yield* store.voidBans(["b10"])).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("preserves memory IDs from the v2 preview that already had delivery tallies", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sqlitePath = path.join(yield* fs.makeTempDirectoryScoped(), "bots.sqlite");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* openBotStore(sqlitePath);
+          yield* store.memory.insertBan(
+            {
+              action: "delete",
+              target: "archive",
+              rule: "Never delete archive",
+              threadId: "home",
+              messageId: "u1",
+            },
+            "2026-12-01",
+          );
+          yield* store.recordDeliveryMemory(
+            "child",
+            "bot:receipt:run",
+            ["Historical recall"],
+            null,
+          );
+        }),
+      );
+      const preview = new NodeSqlite.DatabaseSync(sqlitePath);
+      preview.exec(`
+        DELETE FROM bot_schema_migrations WHERE version = 13;
+        UPDATE bot_schema_migrations SET version = 13 WHERE version = 14;
+        UPDATE bot_schema_migrations SET version = 14 WHERE version = 15;
+        UPDATE bot_schema_migrations SET version = 15 WHERE version = 16;
+      `);
+      preview.close();
+      const upgraded = yield* openBotStore(sqlitePath);
+      expect((yield* upgraded.listActiveBans()).map((ban) => ban.id)).toEqual(["b1"]);
+      expect((yield* upgraded.memory.listBans())[0]).toMatchObject({
+        id: 1,
+        messageId: "u1",
+        status: "active",
+      });
+      expect((yield* upgraded.readDeliveryTallies(["bot:receipt:run"]))[0]?.recalled).toEqual([
+        "Historical recall",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("keeps existing delivery history when adding v2 memory to a dev database", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -147,11 +305,7 @@ describe("bot sqlite store (bots.sqlite)", () => {
       const legacy = new NodeSqlite.DatabaseSync(sqlitePath);
       legacy.exec(LEGACY_RECEIPT_SCHEMA);
       legacy.exec(`
-        INSERT INTO bot_schema_migrations VALUES (10, 'session_receipt_recalled', ''), (11, 'delivery_memory_sources', ''), (12, 'reset_escalated_retry_budgets', '');
-        ALTER TABLE bot_session_receipts ADD COLUMN recalled_json TEXT NOT NULL DEFAULT '[]';
-        ALTER TABLE bot_session_receipts ADD COLUMN run_id TEXT;
-        CREATE TABLE bot_delivery_memory (delivery_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER, recalled_json TEXT NOT NULL, sources_json TEXT NOT NULL);
-        CREATE TABLE bot_memory_line_changes (scope_key TEXT NOT NULL, revision INTEGER NOT NULL, line TEXT NOT NULL, source_message_id TEXT NOT NULL, added INTEGER NOT NULL, PRIMARY KEY (scope_key, revision, line));
+        ${DELIVERY_SCHEMA}
         INSERT INTO bot_delivery_memory VALUES ('bot:receipt:first', 'old', 1, '["Recalled before upgrade"]', '[{"ordinal":1,"messageId":"u1"}]');
         INSERT INTO bot_memory_line_changes VALUES ('shared', 1, 'Saved before upgrade', 'u1', 1);
       `);

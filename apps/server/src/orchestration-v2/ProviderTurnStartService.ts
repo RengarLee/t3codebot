@@ -22,6 +22,7 @@ import {
   NodeId,
   ThreadId,
 } from "@t3tools/contracts";
+import { BOT_BAN_SIGNAL, BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -363,6 +364,7 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
+    const botToolGuards = yield* BotToolGuardRegistry;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
@@ -759,7 +761,7 @@ export const layer: Layer.Layer<
               failure: makeProviderFailure({
                 cause: failed.error,
                 message: failed.message ?? startFailureMessage(failed.error),
-                class: "provider_error",
+                class: failed.signal === BOT_BAN_SIGNAL ? "validation_error" : "provider_error",
               }),
             },
           });
@@ -1103,6 +1105,19 @@ export const layer: Layer.Layer<
       }
       const session = sessionResult.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const banned = yield* botToolGuards.admitTurn({
+        threadId: input.threadId,
+        projectId: projection.thread.projectId,
+        provider: session.driver,
+      });
+      if (banned !== null) {
+        yield* settleStartFailure({
+          signal: BOT_BAN_SIGNAL,
+          title: banned,
+          error: new Error(banned),
+        });
+        return;
+      }
       const cutTurn = unsettledCancelledProviderTurn(projection, run, providerThread);
       if (
         cutTurn !== undefined &&

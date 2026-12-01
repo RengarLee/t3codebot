@@ -53,7 +53,7 @@ const setup = Effect.gen(function* () {
   const path = yield* Path.Path;
   const stateDir = yield* fs.makeTempDirectoryScoped();
   const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-  yield* ensureMainBotInStateDir(stateDir);
+  yield* ensureMainBotInStateDir(stateDir, store);
   const helper = yield* createBotInStateDir(stateDir, { name: "Helper", id: "helper" });
   yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: "main-home", projectId: "p-main" });
   yield* store.upsertHome("helper", { homeThreadId: null, projectId: "p-helper" });
@@ -667,7 +667,7 @@ describe("bot shared skills", () => {
 
         // The main bot's instructions name the shared folder.
         yield* refreshBotsForSkills({ stateDir, store, orchestration: deps.orchestration });
-        yield* ensureMainBotInStateDir(stateDir, yield* store.getHomesByBot());
+        yield* ensureMainBotInStateDir(stateDir, store);
         const agents = yield* fs.readFileString(
           path.join(stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md"),
         );

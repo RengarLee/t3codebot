@@ -1,21 +1,29 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Domain exports use portable filenames.
 import * as NodeCrypto from "node:crypto";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+
+import { banHost } from "./bans.ts";
 import {
   formatShortId,
   type MemoryBan,
   type MemoryDomain,
+  type MemoryStoreShape,
   type RankedMemoryItem,
   type ReceiptTags,
 } from "./memoryStore.ts";
 
-/** Everything an export reads: active rows hottest first, every domain, and every receipt's tags. */
-export interface MemoryExportData {
-  readonly bans: ReadonlyArray<MemoryBan>;
-  readonly notes: ReadonlyArray<RankedMemoryItem>;
-  readonly facts: ReadonlyArray<RankedMemoryItem>;
-  readonly domains: ReadonlyArray<MemoryDomain>;
-  readonly receipts: ReadonlyArray<ReceiptTags>;
-}
+export const readActiveMemory = Effect.fn("bot.memory.readActive")(function* (
+  memory: MemoryStoreShape,
+) {
+  const now = DateTime.formatIso(yield* DateTime.now);
+  return {
+    facts: yield* memory.list("fact", ["active"], now),
+    notes: yield* memory.list("note", ["active"], now),
+    domains: yield* memory.listDomains(),
+  };
+});
+type ActiveMemory = Effect.Success<ReturnType<typeof readActiveMemory>>;
 
 /** Each exported view holds about this many lines; the coldest rows are cut first. */
 export const MEMORY_VIEW_MAX_LINES = 50;
@@ -44,14 +52,17 @@ const section = (title: string, lines: ReadonlyArray<string>) =>
   lines.length === 0 ? [] : ["", title, ...lines];
 
 /** The memory part of `workspace/AGENTS.md`: bans, global notes, global facts, domain directory. */
-export function renderMemorySection(data: MemoryExportData): string {
+export function renderMemorySection(data: ActiveMemory, bans: ReadonlyArray<MemoryBan>): string {
   const filenames = domainFileNames(data.domains);
-  const bans = data.bans
-    .filter((ban) => ban.status === "active")
-    .map(
-      (ban) =>
-        `- Never ${BAN_VERBS[ban.action]} ${flat(ban.target)}: "${flat(ban.rule)}" \`${formatShortId({ table: "ban", id: ban.id })}\``,
-    );
+  const activeBans = bans.filter((ban) => ban.status === "active");
+  const banLines = activeBans.map((ban) => {
+    const host = ban.action === "open_url" ? banHost(ban.target) : null;
+    const instruction = host
+      ? `Never open ${host} or its subdomains.`
+      : `Never ${BAN_VERBS[ban.action]} ${flat(ban.target)}.`;
+    const id = formatShortId({ table: "ban", id: ban.id });
+    return `- ${instruction} The user said: "${flat(ban.rule)}" \`${id}\``;
+  });
   const domains = data.domains
     .filter((domain) => !domain.archived)
     .sort((left, right) => left.name.localeCompare(right.name))
@@ -63,12 +74,18 @@ export function renderMemorySection(data: MemoryExportData): string {
     items.filter((item) => item.domains.length === 0 && item.source !== "inferred");
   const kept = hottest(
     [...global(data.notes), ...global(data.facts)],
-    MEMORY_VIEW_MAX_LINES - bans.length - domains.length,
+    MEMORY_VIEW_MAX_LINES - banLines.length - domains.length,
   );
   const notes = global(data.notes).filter((item) => kept.has(item));
   const facts = global(data.facts).filter((item) => kept.has(item));
   const body = [
-    ...section("Never do these without the user's OK in this conversation:", bans),
+    ...(banLines.length === 0 ? [] : ["", "### Hard bans", "", ...banLines]),
+    ...(activeBans.some((ban) => ban.action === "open_url" && banHost(ban.target) !== null)
+      ? [
+          "",
+          "The bot server enforces website bans before tools run. It records and lifts them from the user's own words in Home. Only report a change after the server confirms it.",
+        ]
+      : []),
     ...section("Rules and preferences:", notes.map(itemLine)),
     ...section("Facts:", facts.map(itemLine)),
     ...section("Domains (the file holds that domain's rules, lessons and state):", domains),
@@ -121,11 +138,15 @@ export function domainFileNames(domains: ReadonlyArray<MemoryDomain>): Map<strin
 }
 
 /** One domain's file: what it is, rules, lessons, current state, and the skills its work used. */
-export function renderDomainFile(domain: MemoryDomain, data: MemoryExportData): string {
+export function renderDomainFile(
+  domain: MemoryDomain,
+  data: ActiveMemory,
+  receipts: ReadonlyArray<ReceiptTags>,
+): string {
   const inDomain = (items: ReadonlyArray<RankedMemoryItem>) =>
     items.filter((item) => item.domains.includes(domain.name));
   const counts = new Map<string, number>();
-  for (const receipt of data.receipts) {
+  for (const receipt of receipts) {
     if (!receipt.domains.includes(domain.name)) continue;
     for (const skill of new Set(receipt.skills)) counts.set(skill, (counts.get(skill) ?? 0) + 1);
   }

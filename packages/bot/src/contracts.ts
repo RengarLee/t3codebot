@@ -722,13 +722,14 @@ export const BOT_DREAM_JSON_SCHEMA = {
     },
     bans: {
       type: "array",
-      description: "Hard bans the user's own words ask for. Usually empty.",
+      description:
+        "Explicit prohibitions on deleting, sending or paying. Website rules are applied directly in Home. Usually empty.",
       items: {
         type: "object",
         additionalProperties: false,
         required: ["action", "target", "rule", "threadId", "messageId"],
         properties: {
-          action: { type: "string", enum: ["open_url", "delete", "send", "pay"] },
+          action: { type: "string", enum: ["delete", "send", "pay"] },
           target: {
             type: "string",
             description: "What it applies to, such as a site or a person.",

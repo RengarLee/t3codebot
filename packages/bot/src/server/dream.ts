@@ -24,7 +24,7 @@ import {
 import { readOriginalTurn, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
-import { isBanInstruction } from "./memoryBans.ts";
+import { explicitlyLiftsBan, isBanInstruction } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
 import {
   formatShortId,
@@ -165,7 +165,7 @@ Rules:
 - "pinned" only when the user said it holds from now on ("以后都…", "always").
 - Inferred global memories need the user's confirmation before they enter the top-level context. Ask in "questions"; they remain searchable meanwhile.
 - Domains are what a memory is about, in the user's own words ("周报", "stock"), not actions. Reuse an existing domain when one fits; create one only when tonight's memories need it; use "mergeDomains" to move every memory and session tag from one domain into another and archive the old name; archive a domain nobody used for a long time. One level, no nesting. Who Bot is and how it talks belongs to no domain.
-- "bans": only when the user's own words say never to open, delete, send or pay something; cite that message's threadId and messageId from the originals. Quote the exact prohibition including the target. Only a user's explicit correction in Home can lift a ban.
+- "bans": only when the user's own words prohibit deleting, sending or paying. Website bans are applied directly from Home; never propose them here. For other actions, cite that message's threadId and messageId from the originals. Quote the exact prohibition including the target. Only a user's explicit correction in Home can lift a ban.
 - "receipt": one or two plain sentences for the user about meaningful changes (a correction, a merge, a conclusion you drew). Empty when you only filed what the user said. Never mention domains, ids or skills.
 
 ${asBlock("temporary_memories", input.temp)}
@@ -331,14 +331,19 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
   voided += yield* memory.voidStaleTemp(staleBefore, now);
   yield* memory.syncArchivedDomains(now);
 
-  if (result.bans.length > 0) {
-    const project = (yield* deps.store.getHome(MAIN_BOT_ID))?.projectId;
+  const proposals = result.bans.filter((ban) => ban.action !== "open_url");
+  if (proposals.length > 0) {
+    const home = yield* deps.store.getHome(MAIN_BOT_ID);
+    const homeMessages = home?.homeThreadId
+      ? yield* deps.orchestration.readThreadMessages(home.homeThreadId)
+      : null;
     const known = [...(yield* memory.listBans())];
-    for (const ban of result.bans) {
+    for (const ban of proposals) {
       const target = ban.target.trim();
       const rule = ban.rule.trim();
       if (
-        !project ||
+        !home?.projectId ||
+        !homeMessages ||
         !target ||
         !isBanInstruction(ban.action, rule, target) ||
         known.some(
@@ -351,9 +356,12 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
       )
         continue;
       const thread = yield* deps.orchestration.getThread(ban.threadId);
-      if (thread?.projectId !== project || (yield* memory.readOutsideContent(ban.threadId)))
+      if (thread?.projectId !== home.projectId || (yield* memory.readOutsideContent(ban.threadId)))
         continue;
-      const messages = (yield* deps.orchestration.readThreadMessages(ban.threadId)) ?? [];
+      const messages =
+        ban.threadId === home.homeThreadId
+          ? homeMessages
+          : ((yield* deps.orchestration.readThreadMessages(ban.threadId)) ?? []);
       const said = messages.find(
         (message) =>
           message.id === ban.messageId && message.role === "user" && message.createdBy === "user",
@@ -368,7 +376,24 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
           )
       )
         continue;
+      const laterHome =
+        ban.threadId === home.homeThreadId
+          ? homeMessages.slice(homeMessages.findIndex((message) => message.id === said.id) + 1)
+          : homeMessages.filter(
+              (message) =>
+                !said.createdAt || !message.createdAt || message.createdAt >= said.createdAt,
+            );
+      if (
+        laterHome.some(
+          (message) =>
+            message.role === "user" &&
+            message.createdBy === "user" &&
+            explicitlyLiftsBan(ban, message.text, message.text),
+        )
+      )
+        continue;
       const saved = yield* memory.insertBan({ ...ban, target, rule }, now);
+      if (!saved) continue;
       known.push(saved);
       addedBans.push(`b${saved.id}: ${rule}`);
     }
