@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Path from "effect/Path";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import {
@@ -44,6 +45,7 @@ import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
 import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
+import { writeMemoryCli } from "./memoryCli.ts";
 import { makeSkillReview } from "./skillReview.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -138,6 +140,10 @@ export const botHttpRoutesLayer = Layer.unwrap(
       yield* migrateLegacyMemory(bot.path, bot.id, store);
     }
     yield* ensureMainBot;
+    const path = yield* Path.Path;
+    yield* writeMemoryCli(path.join(paths.directory, MAIN_BOT_ID, "workspace")).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot memory CLI write failed", { cause })),
+    );
 
     const botFiles = yield* makeBotFileService(
       stateDir,
