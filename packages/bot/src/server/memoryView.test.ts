@@ -201,6 +201,7 @@ describe("bot memory view", () => {
           uses: 3,
           lastUsedAt: "2026-11-30T10:00:00Z",
           threadId: "thread-1",
+          messageId: "msg",
           createdAt: "2026-11-01T00:00:00Z",
           updatedAt: "2026-11-02T00:00:00Z",
         },
@@ -266,6 +267,7 @@ describe("bot memory view", () => {
           rule: "Never open that site",
           status: "active",
           threadId: "thread-3",
+          messageId: "m",
           createdAt: "2026-11-01T00:00:00Z",
         },
         {

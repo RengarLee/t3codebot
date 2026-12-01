@@ -657,13 +657,14 @@ describe("bot session receipts", () => {
 });
 
 describe("skill review feed", () => {
-  it.effect("counts a completed run in Home as well as in a session", () =>
+  it.effect("counts foreground runs and settles only the bot’s own completed dream", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped();
       const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
       yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
+      const settled: string[] = [];
       const orchestration: BotHostOrchestrationShape = {
         isThreadBusy: () => Effect.succeed(false),
         readOpenSessions: () => Effect.succeed([]),
@@ -671,11 +672,33 @@ describe("skill review feed", () => {
         ensureProject: () => Effect.die("unused"),
         syncProjectFolders: () => Effect.void,
         updateProjectTitle: () => Effect.void,
-        getThread: (threadId) => Effect.succeed({ threadId, projectId: "p1", title: "Chat" }),
+        getThread: (threadId) =>
+          Effect.succeed({
+            threadId,
+            projectId: "p1",
+            title: threadId.startsWith("dream") ? "Dream: memory" : "Chat",
+            createdByServer: threadId !== "dream-user-named",
+          }),
         launchThread: () => Effect.die("unused"),
         sendMessage: () => Effect.die("unused"),
-        settleThread: () => Effect.void,
-        readRunResult: () => Effect.succeed(null),
+        settleThread: ({ threadId }) =>
+          Effect.sync(() => {
+            settled.push(threadId);
+          }),
+        readRunResult: (threadId, runId) =>
+          Effect.succeed(
+            threadId.startsWith("dream")
+              ? {
+                  threadId,
+                  runId,
+                  status: "completed",
+                  isLatestRun: threadId !== "dream-old",
+                  createdBy: threadId === "dream-reopened" ? ("user" as const) : ("agent" as const),
+                  assistantText: null,
+                  output: null,
+                }
+              : null,
+          ),
         findSilentRuns: () => Effect.succeed([]),
         interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
@@ -701,6 +724,10 @@ describe("skill review feed", () => {
       const deps = { stateDir, store, orchestration };
       yield* applyThreadLifecycleEvent(deps, completed("home"), review);
       yield* applyThreadLifecycleEvent(deps, completed("session"), review);
+      for (const threadId of ["dream-user-named", "dream-old", "dream-reopened", "dream-current"]) {
+        yield* applyThreadLifecycleEvent(deps, completed(threadId), review);
+      }
+      expect(settled).toEqual(["dream-current"]);
       expect(counted).toEqual([
         ["main", "home"],
         ["main", "session"],

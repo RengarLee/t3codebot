@@ -16,7 +16,7 @@ const QUERIES = {
   bot_facts: `SELECT * FROM bot_facts ${LIVE_ORDER}`,
   bot_notes: `SELECT * FROM bot_notes ${LIVE_ORDER}`,
   bot_domains: "SELECT * FROM bot_domains ORDER BY archived, name",
-  bot_bans: "SELECT * FROM bot_bans ORDER BY status = 'void', created_at DESC",
+  bot_bans: "SELECT rowid AS short_id, * FROM bot_bans ORDER BY status = 'void', created_at DESC",
 } as const;
 
 function stringList(value: unknown): ReadonlyArray<string> {
@@ -41,6 +41,9 @@ const memoryEntry = (row: Row, prefix: "f" | "n") => ({
   uses: row.uses,
   lastUsedAt: row.last_used_at,
   threadId: row.thread_id,
+  ...(typeof row.thread_id === "string" && typeof row.message_id === "string"
+    ? { messageId: row.message_id }
+    : {}),
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -87,12 +90,15 @@ export function readBotMemoryView(sqlitePath: string): Effect.Effect<BotMemoryVi
               updatedAt: row.updated_at,
             })),
             bans: read("bot_bans").map((row) => ({
-              id: `b${row.id}`,
+              id: `b${row.short_id}`,
               action: row.action,
               target: row.target,
               rule: row.rule,
               status: row.status,
               threadId: row.thread_id,
+              ...(typeof row.thread_id === "string" && typeof row.message_id === "string"
+                ? { messageId: row.message_id }
+                : {}),
               createdAt: row.created_at,
             })),
           };

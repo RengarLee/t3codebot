@@ -1,11 +1,19 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { readBanOrders } from "./banEvidence.ts";
+import { readBanIdLift, readBanOrders } from "./banEvidence.ts";
 
 const intentFor = (text: string, host = "example.com") =>
   readBanOrders(text).find((order) => order.host === host)?.intent;
 
 describe("what the user's words order about a site", () => {
+  it.each(["算了，撤销 b1", "撤销 b1 的禁令", "移除 b1", "please forget b1", "cancel the ban b1"])(
+    "reads the same numbered lift for website and memory bans: %s",
+    (text) => {
+      expect(readBanIdLift(text)).toBe("b1");
+      expect(readBanIdLift("如果合适，" + text)).toBeNull();
+    },
+  );
+
   it.each([
     "以后永远不要打开 example.com",
     "example.com 绝对不能访问。",
@@ -13,6 +21,7 @@ describe("what the user's words order about a site", () => {
     "From now on, don't visit example.com",
     "好的。以后别再打开example.com",
     "以后也不要打开 example.com",
+    "不要再打开 example.com",
     "永远都别访问 example.com",
   ])("reads %s as a ban", (text) => {
     expect(intentFor(text)).toBe("ban");
@@ -20,6 +29,8 @@ describe("what the user's words order about a site", () => {
 
   it.each([
     "别打开 example.com，先看本地文件",
+    "这次不要打开 example.com",
+    "不要再打开 example.com 吗？",
     "以后永远不要打开 example.com 吗？",
     "以后永远不要打开 example.com？",
     "以后永远不要打开 example.com。如果下雨的话",

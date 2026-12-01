@@ -66,6 +66,7 @@ export interface BotHostLaunchThreadInput {
 }
 
 export interface BotHostLaunchThreadResult {
+  readonly initialRunId?: string | undefined;
   readonly threadId: string;
   readonly projectId: string;
   readonly resumed: boolean;
@@ -119,6 +120,7 @@ export interface BotHostThreadRunResult {
 /** One message of a thread's conversation, in the order the thread shows them. */
 export interface BotHostThreadMessage {
   readonly id: string;
+  readonly createdAt?: string;
   readonly role: "user" | "assistant";
   readonly text: string;
   /** Who wrote it: the person, an agent (a dispatched task, say), or unknown. */
@@ -127,7 +129,11 @@ export interface BotHostThreadMessage {
 
 export interface BotDeliveryMemoryContext {
   readonly ordinal: number;
-  readonly sources: ReadonlyArray<{ readonly ordinal: number; readonly messageId: string }>;
+  readonly sources: ReadonlyArray<{
+    readonly ordinal: number;
+    readonly messageId: string;
+    readonly dispatchMessageId?: string | null;
+  }>;
 }
 
 export type BotHostThreadLifecycleEvent =
@@ -246,7 +252,7 @@ export interface BotHostOrchestrationShape {
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 
-/** `read` lists bots and sessions; `operate` changes bot state or reads private bot files. */
+/** `read` lists bots, sessions and memory, including their referenced messages; `operate` changes bot state or reads private bot files. */
 export type BotRequestAccess = "read" | "operate";
 
 export class BotHostAuthError extends Schema.TaggedError<

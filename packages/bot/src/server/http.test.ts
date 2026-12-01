@@ -11,6 +11,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 
 import {
   BOT_FILES_ROUTE_PREFIX,
+  BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
   BOT_MEMORY_ROUTE,
@@ -143,7 +144,7 @@ describe("bot server module", () => {
       expect(yield* fs.exists(`${created.path}/SOUL.md`)).toBe(false);
       expect(yield* fs.exists(`${created.path}/POLICY.md`)).toBe(false);
       expect(yield* fs.exists(`${created.path}/INSTRUCTIONS.md`)).toBe(false);
-      expect(yield* fs.exists(`${created.path}/MEMORY.md`)).toBe(true);
+      expect(yield* fs.exists(`${created.path}/MEMORY.md`)).toBe(false);
 
       const duplicate = yield* Effect.exit(createBotInStateDir(stateDir, { name: "代码评审助手" }));
       expect(Exit.isFailure(duplicate)).toBe(true);
@@ -186,7 +187,9 @@ describe("bot server module", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const stateDir = yield* fs.makeTempDirectoryScoped();
+      const accesses: string[] = [];
       const authorize: BotServerHostShape["authorize"] = (request, access) => {
+        accesses.push(access);
         const credential = request.headers.authorization;
         if (credential === undefined) {
           return Effect.fail(new BotHostAuthError({ status: 401, detail: "Missing credential." }));
@@ -245,11 +248,16 @@ describe("bot server module", () => {
               (await handler(send(BOT_LIST_ROUTE, { method: "GET", token: "reader" }))).status,
             ).toBe(200);
             expect((await handler(send(BOT_MEMORY_ROUTE, { method: "GET" }))).status).toBe(401);
-            const memory = await handler(
+            const memoryView = await handler(
               send(BOT_MEMORY_ROUTE, { method: "GET", token: "reader" }),
             );
-            expect(memory.status).toBe(200);
-            expect(await memory.json()).toEqual({ facts: [], notes: [], domains: [], bans: [] });
+            expect(memoryView.status).toBe(200);
+            expect(await memoryView.json()).toEqual({
+              facts: [],
+              notes: [],
+              domains: [],
+              bans: [],
+            });
 
             const read = await handler(
               send(`${BOT_FILES_ROUTE_PREFIX}/read`, {
@@ -259,6 +267,24 @@ describe("bot server module", () => {
             );
             expect(read.status).toBe(200);
             expect(JSON.stringify(await read.json())).not.toContain("pwned");
+
+            const memory = (command: string, token: string, body: unknown = {}) =>
+              handler(send(`${BOT_MEMORY_ROUTE_PREFIX}/${command}`, { token, body }));
+            accesses.length = 0;
+            expect((await memory("list", "reader")).status).toBe(200);
+            expect((await memory("dreamNow", "reader")).status).toBe(403);
+            const tidy = await memory("dreamNow", "operator");
+            expect(tidy.status).toBe(200);
+            expect(await tidy.json()).toEqual({ started: false, reason: "Bot is not running yet" });
+            expect((await memory("search", "reader", { query: "周报" })).status).toBe(200);
+            expect(accesses).toEqual(["read", "operate", "operate", "read"]);
+            const list = await memory("list", "operator");
+            expect(list.status).toBe(200);
+            expect(await list.json()).toEqual({ facts: [], notes: [], domains: [], bans: [] });
+            const search = await memory("search", "operator", { query: "周报" });
+            expect(await search.json()).toEqual({ hits: [] });
+            expect((await memory("search", "operator", { nope: 1 })).status).toBe(400);
+            expect((await memory("forget", "operator")).status).toBe(404);
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );

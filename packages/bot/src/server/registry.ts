@@ -1,4 +1,5 @@
-import { readStandingNotes } from "./standingNotes.ts";
+import { readActiveMemory, renderMemorySection } from "./memoryRender.ts";
+import { readCustomInstructions } from "./standingNotes.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- Uses node:crypto for UUID v4 generation.
 import * as NodeCrypto from "node:crypto";
 
@@ -7,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import { MAIN_BOT_ID, type BotListResponse, type BotSummary } from "../contracts.ts";
 import type { BotHome, BotStoreShape } from "./db.ts";
@@ -320,13 +322,15 @@ export const writeFileIfChanged = Effect.fn("bot.writeFileIfChanged")(function* 
   );
 });
 
+const instructionsLock = Semaphore.makeUnsafe(1);
+
 /**
  * The main bot is created on first use so the user always has one to open. Its `AGENTS.md` is
- * bot-managed and regenerated from its custom instructions and memory.
+ * bot-managed and regenerated from its custom instructions and the current memory store.
  */
 export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* (
   stateDir: string,
-  store: Pick<BotStoreShape, "getHomesByBot" | "listActiveBans">,
+  store: Pick<BotStoreShape, "getHomesByBot" | "memory">,
 ) {
   const path = yield* Path.Path;
   const { bots } = yield* listStateDirBots(stateDir, yield* store.getHomesByBot());
@@ -337,15 +341,19 @@ export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* 
       name: "Bot",
       summary: "Takes every request, dispatches sessions, and reports back.",
     }));
+  const agentsPath = path.join(main.path, "workspace", "AGENTS.md");
+  const memory = renderMemorySection(
+    yield* readActiveMemory(store.memory),
+    yield* store.memory.listBans(),
+  );
   yield* writeFileIfChanged(
-    path.join(main.path, "workspace", "AGENTS.md"),
-    renderMainBotInstructions(
-      botSkillRoots(path, main),
-      yield* readStandingNotes(main.path),
-      yield* store.listActiveBans(),
-    ),
+    agentsPath,
+    renderMainBotInstructions(botSkillRoots(path, main), {
+      instructions: yield* readCustomInstructions(main.path),
+      memory,
+    }),
   );
   const sessionLog = path.join(main.path, "workspace", "SESSIONS.md");
   if (!(yield* isFile(sessionLog))) yield* writeFileIfChanged(sessionLog, renderSessionLog([]));
   return main;
-});
+}, instructionsLock.withPermits(1));

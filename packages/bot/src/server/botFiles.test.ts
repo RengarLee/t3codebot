@@ -8,8 +8,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { BotFileResponseSchema } from "../contracts.ts";
-import { makeBotFileService, runBotFileCommand } from "./botFiles.ts";
-import { openBotStore } from "./db.ts";
+import { runBotFileCommand } from "./botFiles.ts";
 import { createBotInStateDir } from "./registry.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -23,7 +22,7 @@ const setup = Effect.gen(function* () {
 });
 
 describe("bot file commands", () => {
-  it.effect("reads and saves instructions and memory files", () =>
+  it.effect("reads and saves the custom instructions file", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -49,45 +48,28 @@ describe("bot file commands", () => {
       expect(yield* fs.readFileString(path.join(bot.path, "INSTRUCTIONS.md"))).toBe(
         "Be concise.\n",
       );
-
-      const { file: loadedMemory } = decodeFile(
-        yield* runBotFileCommand(stateDir, "read", { botId: bot.id, path: "MEMORY.md" }),
-      );
-      expect(loadedMemory.version).not.toBeNull();
-      const { file: savedMemory } = decodeFile(
-        yield* runBotFileCommand(stateDir, "save", {
-          botId: bot.id,
-          path: "MEMORY.md",
-          content: "# MEMORY.md\n新内容\n",
-          expectedVersion: loadedMemory.version,
-        }),
-      );
-      expect(savedMemory.version).not.toBe(loadedMemory.version);
-      expect(yield* fs.readFileString(path.join(bot.path, "MEMORY.md"))).toBe(
-        "# MEMORY.md\n新内容\n",
-      );
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
-  it.effect("refuses a save when the bot changed the file after it was loaded", () =>
+  it.effect("refuses a save when the file changed after it was loaded", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const { stateDir, bot } = yield* setup;
       const { file } = decodeFile(
-        yield* runBotFileCommand(stateDir, "read", { botId: bot.id, path: "MEMORY.md" }),
+        yield* runBotFileCommand(stateDir, "read", { botId: bot.id, path: "INSTRUCTIONS.md" }),
       );
-      const target = path.join(bot.path, "MEMORY.md");
-      yield* fs.writeFileString(target, "written by the bot");
+      const target = path.join(bot.path, "INSTRUCTIONS.md");
+      yield* fs.writeFileString(target, "written elsewhere");
 
       const error = yield* runBotFileCommand(stateDir, "save", {
         botId: bot.id,
-        path: "MEMORY.md",
+        path: "INSTRUCTIONS.md",
         content: "from the editor",
         expectedVersion: file.version,
       }).pipe(Effect.flip);
       expect(error._tag).toBe("BotFileConflictError");
-      expect(yield* fs.readFileString(target)).toBe("written by the bot");
+      expect(yield* fs.readFileString(target)).toBe("written elsewhere");
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -99,6 +81,8 @@ describe("bot file commands", () => {
         "POLICY.md",
         "bot.yaml",
         "LESSONS.md",
+        "MEMORY.md",
+        "USER.md",
         "../other/INSTRUCTIONS.md",
         "memory/daily/../../x.md",
       ]) {
@@ -116,62 +100,3 @@ describe("bot file commands", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
-
-it.effect("serializes manual saves, review, shared memory and restore with real history", () =>
-  Effect.gen(function* () {
-    const { stateDir, bot } = yield* setup;
-    const path = yield* Path.Path;
-    const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-    const service = yield* makeBotFileService(stateDir, store);
-    const initial = yield* service.read(bot.id, "MEMORY.md");
-    const request = {
-      botId: bot.id,
-      path: "MEMORY.md",
-      expectedVersion: initial.version,
-      content: "- manual\n",
-    };
-    const results = yield* Effect.all(
-      [
-        service.command("save", request).pipe(Effect.result),
-        service.command("save", { ...request, content: "- second\n" }).pipe(Effect.result),
-      ],
-      { concurrency: "unbounded" },
-    );
-    expect(results.filter((result) => result._tag === "Success")).toHaveLength(1);
-    const saved = yield* service.read(bot.id, "MEMORY.md");
-    const conflict = yield* service
-      .applyOperations(
-        bot.id,
-        "bot",
-        initial.version,
-        [{ scope: "bot", op: "add", old: "", text: "late" }],
-        "review",
-        "thread",
-      )
-      .pipe(Effect.flip);
-    expect(conflict._tag).toBe("BotFileConflictError");
-    expect((yield* service.read(bot.id, "MEMORY.md")).content).toBe(saved.content);
-    const history = yield* store.listMemoryRevisions(`bot:${bot.id}`, 50);
-    expect(history).toHaveLength(2);
-    yield* service.command("restore", {
-      botId: bot.id,
-      path: "MEMORY.md",
-      revision: 1,
-      expectedVersion: saved.version,
-    });
-    expect((yield* service.read(bot.id, "MEMORY.md")).content).toBe(initial.content);
-    expect((yield* store.latestMemoryRevision(`bot:${bot.id}`))?.reason).toBe("restore");
-    const other = yield* createBotInStateDir(stateDir, { name: "Other", summary: "Other" });
-    const shared = yield* service.read(bot.id, "USER.md");
-    yield* service.applyOperations(
-      bot.id,
-      "user",
-      shared.version,
-      [{ scope: "user", op: "add", old: "", text: "shared preference" }],
-      "remember",
-      "thread",
-    );
-    expect((yield* service.read(other.id, "USER.md")).content).toContain("shared preference");
-    expect((yield* store.latestMemoryRevision("shared"))?.trigger).toBe("review");
-  }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
-);

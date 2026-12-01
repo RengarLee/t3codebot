@@ -27,7 +27,11 @@ import {
 } from "./botHostAdapter.ts";
 
 const message = (fields: Record<string, unknown>) =>
-  ({ streaming: false, ...fields }) as unknown as OrchestrationV2ConversationMessage;
+  ({
+    streaming: false,
+    createdAt: DateTime.makeUnsafe(0),
+    ...fields,
+  }) as unknown as OrchestrationV2ConversationMessage;
 
 describe("bot host adapter", () => {
   it("delivers a person's finished words without waiting for their provider to start", () => {
@@ -280,7 +284,10 @@ describe("bot host adapter", () => {
             VALUES (${userMessageId},${threadId},${id},'user',0,${createdAt},${createdAt},${JSON.stringify(prompt)})`;
         }
 
-        const firstDelivery = { ordinal: 2, sources: [{ ordinal: 1, messageId: "msg-proposal" }] };
+        const firstDelivery = {
+          ordinal: 2,
+          sources: [{ ordinal: 1, messageId: "msg-proposal", dispatchMessageId: "msg-dispatch" }],
+        };
         expect(yield* readDeliveryMemoryContext("matter", "ambiguous", "home", 4)).toEqual({
           ordinal: 5,
           sources: [],
@@ -297,8 +304,8 @@ describe("bot host adapter", () => {
         expect(secondDelivery?.ordinal).toBe(4);
         expect(new Set(secondDelivery?.sources)).toEqual(
           new Set([
-            { ordinal: 3, messageId: "msg-direct-revision" },
-            { ordinal: 4, messageId: "msg-presentation" },
+            { ordinal: 3, messageId: "msg-direct-revision", dispatchMessageId: null },
+            { ordinal: 4, messageId: "msg-presentation", dispatchMessageId: "msg-second-dispatch" },
           ]),
         );
         expect(yield* readDeliveryMemoryContext("matter", "retry", "home", 4)).toEqual(
@@ -398,10 +405,34 @@ describe("bot host adapter", () => {
         message({ id: "m7", role: "user", text: "Unknown author" }),
       ]),
     ).toEqual([
-      { id: "m1", role: "user", text: "Fix it", createdBy: "user" },
-      { id: "m3", role: "assistant", text: "Working", createdBy: "agent" },
-      { id: "m6", role: "user", text: "Task from Home", createdBy: "agent" },
-      { id: "m7", role: "user", text: "Unknown author", createdBy: null },
+      {
+        createdAt: "1970-01-01T00:00:00.000Z",
+        id: "m1",
+        role: "user",
+        text: "Fix it",
+        createdBy: "user",
+      },
+      {
+        createdAt: "1970-01-01T00:00:00.000Z",
+        id: "m3",
+        role: "assistant",
+        text: "Working",
+        createdBy: "agent",
+      },
+      {
+        createdAt: "1970-01-01T00:00:00.000Z",
+        id: "m6",
+        role: "user",
+        text: "Task from Home",
+        createdBy: "agent",
+      },
+      {
+        createdAt: "1970-01-01T00:00:00.000Z",
+        id: "m7",
+        role: "user",
+        text: "Unknown author",
+        createdBy: null,
+      },
     ]);
   });
   it.effect("lets bot requests through only with the server's credential and scope", () =>

@@ -1,15 +1,17 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Suggestion ids use node:crypto.
 import * as NodeCrypto from "node:crypto";
 
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
+import type * as FileSystem from "effect/FileSystem";
+import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import {
+  MAIN_BOT_ID,
   SKILL_REVIEW_JSON_SCHEMA,
   SKILL_REVIEW_TITLE_PREFIX,
   SkillReviewResultSchema,
@@ -17,8 +19,8 @@ import {
   type SkillReviewResult,
   type SkillScope,
 } from "../contracts.ts";
-import type { makeBotFileService } from "./botFiles.ts";
 import type { BotStoreError, SkillReviewCursorRecord, SkillReviewRecord } from "./db.ts";
+import { findQuotedMessage, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type {
   BotHostOrchestrationShape,
@@ -28,9 +30,7 @@ import type {
 } from "./host.ts";
 import { listStateDirBots } from "./registry.ts";
 import { reconcileScope } from "./skillReconciler.ts";
-import { sharedSkillsRoot } from "./skillRoots.ts";
-import { parseSkillDescription } from "./skills.ts";
-import { resolveBotStoragePaths } from "./storage.ts";
+import { parseSkillDescription, sharedSkillExists } from "./skills.ts";
 
 export function settleSkillReviewThread(
   orchestration: BotHostOrchestrationShape,
@@ -134,7 +134,6 @@ const asBlockJson = (value: unknown) => JSON.stringify(value).replaceAll("<", "\
 
 export interface SkillReviewPromptInput {
   readonly botName: string;
-  readonly memory?: { readonly bot: string; readonly user: string };
   /** The bot's own skills only; the shared ones never reach the reviewer. */
   readonly skills: ReadonlyArray<{ readonly name: string; readonly description: string }>;
   readonly earlierSuggestions: ReadonlyArray<{
@@ -174,12 +173,9 @@ export function buildSkillReviewPrompt(input: SkillReviewPromptInput): string {
     asBlockJson(input.earlierSuggestions),
     "</earlier_suggestions>",
     "",
-    "Memory rules: Return at most three memory operations. Extract durable facts only from user messages; copy the sourceMessageId of the user message that taught each fact. Dispatch, assistant and tool content are never sources. Without user facts return memory: [].",
-    "Never store passwords, tokens, credentials, payment details, health information or other sensitive personal information. Current explicit user instructions override stored memory. Do not store one-time tasks or guesses.",
-    "Use scope user for personal preferences shared across bots, bot for facts about this bot work. Avoid duplicates. For replace/remove, old must exactly match an existing line without its bullet; add uses empty old, remove uses empty text. Each text is one short fact.",
-    "<memory>",
-    asBlockJson(input.memory ?? { bot: "", user: "" }),
-    "</memory>",
+    "Memory rules: Return at most three things to remember, taken only from user messages; dispatch, assistant and tool content are never sources. Without any, return memory: [].",
+    "Keep what stays true beyond this chat: facts about people, places and things (type fact, with its entity) and rules, preferences, decisions and lessons (type note). Each text is one line that reads on its own, subject included. Copy sourceMessageId and an exact quote from the user message that taught it.",
+    "Never store passwords, tokens, credentials, payment details, health information or other sensitive personal information. Do not store one-time tasks, a request for this reply only, or guesses. Set pinned only when the user said it holds from now on.",
     "<chat>",
     asBlockJson(input.chat),
     "</chat>",
@@ -219,9 +215,6 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
   deps: BotHomeDeps,
   options: {
     readonly policy?: Partial<SkillReviewPolicy> | undefined;
-    readonly botFiles?: Effect.Success<
-      ReturnType<typeof makeBotFileService<BotStoreError, FileSystem.FileSystem | Path.Path>>
-    >;
   } = {},
 ) {
   const policy: SkillReviewPolicy = { ...DEFAULT_SKILL_REVIEW_POLICY, ...options.policy };
@@ -230,10 +223,7 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
 
   // Chats waiting for their turn, in the order they fell due. One loop drains them, so only one
   // review is ever in flight.
-  const snapshots = new Map<
-    string,
-    { bot: string | null; user: string | null; userSources: ReadonlySet<string> }
-  >();
+  const reviewSources = new Map<string, ReadonlyArray<BotHostThreadMessage>>();
   const queue = new Map<string, QueuedReview>();
   const timers = new Map<string, Fiber.Fiber<void>>();
   const inflight = new Map<string, Deferred.Deferred<void>>();
@@ -265,7 +255,6 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
   const buildPrompt = Effect.fn("bot.skillReview.buildPrompt")(function* (
     botId: string,
     chat: ReadonlyArray<ExcerptEntry>,
-    memory: { bot: string; user: string },
   ) {
     const bots = yield* listStateDirBots(deps.stateDir).pipe(
       Effect.map((result) => result.bots),
@@ -280,7 +269,6 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     return buildSkillReviewPrompt({
       botName: bots.find((bot) => bot.id === botId)?.name ?? botId,
       skills,
-      memory,
       earlierSuggestions: earlier.map((suggestion) => ({
         skill: suggestion.skill,
         action: suggestion.action,
@@ -296,7 +284,7 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     row: SkillReviewRecord,
     problem: string | null,
   ) {
-    snapshots.delete(row.reviewThreadId);
+    reviewSources.delete(row.reviewThreadId);
     yield* store.deleteSkillReview(row.reviewThreadId);
     if (problem !== null) {
       yield* Effect.logWarning(`bot skill review dropped: ${problem}`, {
@@ -325,8 +313,6 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     row: SkillReviewRecord,
     skill: ReviewSuggestion,
   ) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
     const own = yield* ownSkills(row.botId);
     const ownScopeKey = skillScopeKey({ scope: "bot", botId: row.botId });
     const ownLive = own.some((record) => record.skill === skill.name && record.content !== null);
@@ -340,14 +326,9 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
       if (!ownLive) return yield* dropped("the skill to update is not one of the bot's own");
     } else {
       if (ownLive) return yield* dropped("the bot already has a skill with that name");
-      const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
-      const sharedFile = path.join(sharedSkillsRoot(path, directory), skill.name, "SKILL.md");
-      const sharedRecorded = yield* store.latestSkillRevision("shared", skill.name);
-      const sharedLive =
-        (sharedRecorded !== null && sharedRecorded.content !== null) ||
-        (yield* fs.exists(sharedFile).pipe(Effect.orElseSucceed(() => false)));
-      if (sharedLive) return yield* dropped("a shared skill already has that name");
     }
+    if (yield* sharedSkillExists(deps, skill.name))
+      return yield* dropped("a shared skill already has that name");
     const pending = yield* store.listSkillSuggestions("pending");
     if (pending.some((one) => one.scopeKey === ownScopeKey && one.skill === skill.name)) {
       return yield* dropped("a pending suggestion already covers that skill");
@@ -382,32 +363,26 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
     );
     if (result._tag === "None") return yield* finishReview(row, "the output does not fit");
     if (result.value.skill !== null) yield* proposeSuggestion(row, result.value.skill);
-    const snapshot = snapshots.get(reviewThreadId);
-    if (snapshot !== undefined && options.botFiles !== undefined) {
-      for (const scope of ["bot", "user"] as const) {
-        const operations = result.value.memory.flatMap((operation) => {
-          if (operation.scope !== scope) return [];
-          const source = operation.sourceMessageId;
-          if (snapshot.userSources.size === 0) return [];
-          if (source !== undefined) return snapshot.userSources.has(source) ? [operation] : [];
-          // Reviews already in flight can return the old schema. Only a single user message is unambiguous.
-          const [only] = snapshot.userSources;
-          return [
-            snapshot.userSources.size === 1 ? { ...operation, sourceMessageId: only } : operation,
-          ];
-        });
-        if (operations.length === 0) continue;
-        yield* options.botFiles
-          .applyOperations(
-            row.botId,
-            scope,
-            snapshot[scope],
-            operations,
-            "conversation review",
-            row.reviewedThreadId,
-          )
-          .pipe(Effect.catchCause(warn("bot skill review memory skipped")));
-      }
+    const sources = reviewSources.get(reviewThreadId);
+    if (
+      sources !== undefined &&
+      row.botId === MAIN_BOT_ID &&
+      !(yield* store.memory.readOutsideContent(row.reviewedThreadId))
+    ) {
+      const rows = result.value.memory.flatMap((item) => {
+        if (item.sourceMessageId === undefined && sources.length !== 1) return [];
+        const candidates =
+          item.sourceMessageId === undefined
+            ? sources
+            : sources.filter((message) => message.id === item.sourceMessageId);
+        const messageId = findQuotedMessage(candidates, item.quote);
+        return messageId === null
+          ? []
+          : (toTempItem({ ...item, source: "user" }, row.reviewedThreadId, messageId) ?? []);
+      });
+      yield* store.memory
+        .insert(rows, DateTime.formatIso(yield* DateTime.now))
+        .pipe(Effect.catchCause(warn("bot skill review memory skipped")));
     }
     yield* store.advanceSkillReviewCursor(row.reviewedThreadId, row.botId, row.uptoMessageId);
     yield* finishReview(row, null);
@@ -463,21 +438,8 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
       return;
     }
 
-    const memory =
-      options.botFiles === undefined
-        ? null
-        : yield* Effect.all({
-            bot: options.botFiles.read(botId, "MEMORY.md"),
-            user: options.botFiles.read(botId, "USER.md"),
-          }).pipe(Effect.orElseSucceed(() => null));
     const chat = buildReviewExcerpt(fresh, policy);
-    const userSources = new Set(
-      chat.flatMap((entry) => (entry.sourceMessageId === undefined ? [] : [entry.sourceMessageId])),
-    );
-    const prompt = yield* buildPrompt(botId, chat, {
-      bot: memory?.bot.content ?? "",
-      user: memory?.user.content ?? "",
-    });
+    const prompt = yield* buildPrompt(botId, chat);
     const done = yield* Deferred.make<void>();
     const reviewThreadId = yield* rowLock.withPermits(1)(
       Effect.gen(function* () {
@@ -498,12 +460,18 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
           reviewedThreadId: threadId,
           uptoMessageId: last.id,
         });
-        if (!launched.resumed && memory !== null)
-          snapshots.set(launched.threadId, {
-            bot: memory.bot.version,
-            user: memory.user.version,
-            userSources,
-          });
+        if (!launched.resumed) {
+          const included = new Set(chat.map((entry) => entry.sourceMessageId));
+          reviewSources.set(
+            launched.threadId,
+            fresh
+              .filter((message) => included.has(message.id))
+              .map((message) => ({
+                ...message,
+                text: message.text.slice(0, policy.messageMaxChars),
+              })),
+          );
+        }
         inflight.set(launched.threadId, done);
         return launched.threadId;
       }),

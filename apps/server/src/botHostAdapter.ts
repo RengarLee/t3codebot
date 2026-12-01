@@ -345,14 +345,18 @@ export const readDeliveryMemoryContext = Effect.fn("botHostAdapter.readDeliveryM
     const [target] = yield* sql<{ ordinal: number }>`
     SELECT ordinal FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId} AND run_id = ${runId}`;
     if (target === undefined) return null;
-    const sources = yield* sql<{ ordinal: number; messageId: string }>`
+    const sources = yield* sql<{
+      ordinal: number;
+      messageId: string;
+      dispatchMessageId: string | null;
+    }>`
     WITH messages AS (
       SELECT r.ordinal, m.message_id, m.created_at, m.payload_json
       FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.run_id = r.run_id
       WHERE r.thread_id = ${threadId} AND r.ordinal > ${afterOrdinal < target.ordinal ? afterOrdinal : 0}
         AND r.ordinal <= ${target.ordinal} AND m.role = 'user'
     ), dispatches AS (
-      SELECT m.ordinal, m.created_at, MIN(h.run_id) AS home_run_id
+      SELECT m.ordinal, m.message_id AS dispatch_id, m.created_at, MIN(h.run_id) AS home_run_id
       FROM messages m JOIN orchestration_v2_projection_runs h ON h.thread_id = ${homeThreadId}
         AND json_extract(h.payload_json, '$.startedAt') <= m.created_at
         AND (h.completed_at IS NULL OR h.completed_at >= m.created_at)
@@ -360,9 +364,9 @@ export const readDeliveryMemoryContext = Effect.fn("botHostAdapter.readDeliveryM
         AND json_extract(m.payload_json, '$.createdBy') = 'agent'
       GROUP BY m.message_id HAVING COUNT(*) = 1
     )
-    SELECT ordinal, message_id AS "messageId" FROM messages WHERE json_extract(payload_json, '$.createdBy') = 'user'
+    SELECT ordinal, message_id AS "messageId", NULL AS "dispatchMessageId" FROM messages WHERE json_extract(payload_json, '$.createdBy') = 'user'
     UNION
-    SELECT d.ordinal, u.message_id AS "messageId" FROM dispatches d
+    SELECT d.ordinal, u.message_id AS "messageId", d.dispatch_id AS "dispatchMessageId" FROM dispatches d
     JOIN orchestration_v2_projection_messages u ON u.run_id = d.home_run_id AND u.role = 'user'
       AND u.created_at <= d.created_at AND json_extract(u.payload_json, '$.createdBy') = 'user'`;
     return { ordinal: target.ordinal, sources };
@@ -382,6 +386,7 @@ export function toHostThreadMessages(
             id: message.id,
             role: message.role,
             text: message.text,
+            createdAt: DateTime.formatIso(message.createdAt),
             createdBy:
               message.createdBy === "user" || message.createdBy === "agent"
                 ? message.createdBy
@@ -598,6 +603,7 @@ const layerBotServerHostLive = Layer.effect(
 
         return {
           threadId: launched.threadId,
+          initialRunId: launched.projection.runs.find((run) => run.ordinal === 1)?.id,
           projectId: project.projectId,
           resumed: launched.resumed,
         };

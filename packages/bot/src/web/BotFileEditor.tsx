@@ -17,7 +17,7 @@ export interface BotFileEditorProps {
 
 type SaveState = "idle" | "saving" | "saved" | "failed" | "conflict";
 
-/** Edits one of a bot's markdown files. The bot writes these too, so saves are refused when stale. */
+/** Edits a bot's user-written markdown file; a save is refused when the file changed meanwhile. */
 export function BotFileEditor(props: BotFileEditorProps) {
   return <FileEditor key={`${props.httpBaseUrl}:${props.botId}:${props.path}`} {...props} />;
 }

@@ -224,9 +224,58 @@ describe("website bans from the user's Home words", () => {
       expect(agents).toContain(
         '## Hard bans\n\n- Never open example.com or its subdomains. The user said: "以后永远不要打开 example.com"',
       );
-      expect(agents.indexOf("## Hard bans")).toBeLessThan(
-        agents.indexOf("## Custom instructions and memory"),
-      );
+      const begin = agents.indexOf("<!-- memory:begin -->");
+      const bans = agents.indexOf("### Hard bans");
+      const end = agents.indexOf("<!-- memory:end -->");
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(bans).toBeGreaterThan(begin);
+      expect(end).toBeGreaterThan(bans);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect(
+    "reconciles direct ban IDs without reactivating an old order or lifting a replacement",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* makeFixture;
+        yield* f.say("home", "m1", "不要再打开 bad.test");
+        yield* f.say("home", "m2", "Never open bad.test");
+        yield* f.say("home", "question", "可以解除 b1 吗？");
+        yield* f.say("home", "quoted", "The user said: cancel b1");
+        yield* f.say("elsewhere", "foreign", "cancel b1");
+        expect(yield* f.store.listActiveBans()).toHaveLength(1);
+        yield* f.say("home", "m3", "撤销 b1 的禁令。");
+        yield* makeBanPolicy(f.deps).syncHomeBans("home");
+        expect(yield* f.store.listActiveBans()).toEqual([]);
+        f.chats.set("home", [
+          ...f.chats.get("home")!,
+          userSays("m4", "Never open bad.test"),
+          userSays("m5", "cancel b1"),
+        ]);
+        yield* f.policy.syncHomeBans("home");
+        yield* makeBanPolicy(f.deps).syncHomeBans("home");
+        expect(yield* f.store.listActiveBans()).toMatchObject([
+          { messageId: "m4", target: "bad.test" },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("gives a new ban its own ID when its predecessor was lifted in the same catch-up", () =>
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.say("home", "m1", "Never open bad.test");
+      f.chats.set("home", [
+        ...f.chats.get("home")!,
+        userSays("m2", "cancel b1"),
+        userSays("m3", "Never open bad.test"),
+        userSays("m4", "cancel b1"),
+      ]);
+      yield* f.policy.syncHomeBans("home");
+      yield* makeBanPolicy(f.deps).syncHomeBans("home");
+      expect(yield* f.store.memory.listBans()).toMatchObject([
+        { id: 1, status: "void", messageId: "m1" },
+        { id: 2, status: "active", messageId: "m3" },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 

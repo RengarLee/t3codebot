@@ -2,16 +2,25 @@ import * as Effect from "effect/Effect";
 import type * as Semaphore from "effect/Semaphore";
 
 import { MAIN_BOT_ID } from "../contracts.ts";
-import { readBanOrders, type BanOrder } from "./banEvidence.ts";
+import { readBanIdLift, readBanOrders, type BanOrder } from "./banEvidence.ts";
 import type { BotToolGuardInput } from "./banGuard.ts";
+import type { MemoryBan } from "./memoryStore.ts";
 import { banStateMessage, formatBanStop } from "./banMessages.ts";
 import { banHost, checkBannedAction, isEnforceableBan } from "./bans.ts";
 import type { BotBan, BotStoreShape } from "./db.ts";
 import type { HomeBanEvidence, BotServerHostShape } from "./host.ts";
 
+type HomeSiteOrder = BanOrder & {
+  readonly messageId: string;
+  readonly liftedRow?: MemoryBan;
+};
+
 export interface BanPolicyDeps {
   readonly lock: Semaphore.Semaphore;
-  readonly store: Pick<BotStoreShape, "getHome" | "listActiveBans" | "addBan" | "voidBans">;
+  readonly store: Pick<
+    BotStoreShape,
+    "getHome" | "listActiveBans" | "addBan" | "voidBans" | "memory"
+  >;
   readonly readEvidence: BotServerHostShape["readHomeBanEvidence"];
   readonly postNotice: BotServerHostShape["postNotice"];
   /** Rewrites the main bot's AGENTS.md, serialized with its other writers. */
@@ -26,39 +35,84 @@ export function makeBanPolicy(deps: BanPolicyDeps) {
     threadId: string,
     messages: HomeBanEvidence["messages"],
   ) {
-    const orders = new Map<string, { order: BanOrder; messageId: string }>();
+    const bySite = new Map<string, HomeSiteOrder[]>();
     for (const message of messages) {
-      for (const order of readBanOrders(message.text)) {
-        orders.set(order.host, { order, messageId: message.id });
+      let orders: HomeSiteOrder[];
+      const ref = readBanIdLift(message.text);
+      if (ref === null) {
+        orders = readBanOrders(message.text).map((order) => ({ ...order, messageId: message.id }));
+      } else {
+        const row = yield* deps.store.memory.getBanByRef(ref);
+        const host = row?.action === "open_url" ? banHost(row.target) : null;
+        orders =
+          row && host
+            ? [
+                {
+                  intent: "lift",
+                  host,
+                  words: message.text.trim(),
+                  messageId: message.id,
+                  liftedRow: row,
+                },
+              ]
+            : [];
+      }
+      for (const order of orders) {
+        const existing = bySite.get(order.host);
+        if (existing) existing.push(order);
+        else bySite.set(order.host, [order]);
       }
     }
-
-    if (orders.size === 0) return;
+    if (bySite.size === 0) return;
     const active = yield* deps.store.listActiveBans();
     const changes: Array<{ readonly ban: BotBan; readonly state: "active" | "lifted" }> = [];
-    for (const { order, messageId } of orders.values()) {
+    for (const [host, history] of bySite) {
       const matching = active.filter(
-        (ban) => ban.action === "open_url" && banHost(ban.target) === order.host,
+        (ban) => ban.action === "open_url" && banHost(ban.target) === host,
       );
-      if (order.intent === "ban") {
-        if (matching.length > 0) continue;
+      const key = `home-site-order:${threadId}:${host}`;
+      const last = yield* deps.store.memory.getSetting(key);
+      // A redelivered event includes every newer Home order. After an upgrade the active row's
+      // source is the last order known to have taken effect.
+      const start = history.findLastIndex(
+        (item) =>
+          item.messageId === last ||
+          matching.some((ban) => ban.threadId === threadId && ban.messageId === item.messageId),
+      );
+      if (start === history.length - 1) continue;
+      const retiring = new Map<BotBan, string>();
+      let pending: HomeSiteOrder | null = null;
+      for (const order of history.slice(start + 1)) {
+        if (order.intent === "ban") {
+          if (matching.length === retiring.size) pending ??= order;
+          continue;
+        }
+        const ref = order.liftedRow;
+        if (!ref || (ref.threadId === threadId && pending?.messageId === ref.messageId))
+          pending = null;
+        for (const ban of matching) {
+          if (retiring.has(ban)) continue;
+          if (ref && (yield* deps.store.memory.getBanByRef(ban.id))?.id !== ref.id) continue;
+          retiring.set(ban, order.words);
+        }
+      }
+      for (const [ban, words] of retiring) {
+        needsRefresh = true;
+        if ((yield* deps.store.voidBans([ban.id])) > 0 && !pending)
+          changes.push({ ban: { ...ban, rule: words }, state: "lifted" });
+      }
+      if (pending) {
         needsRefresh = true;
         const added = yield* deps.store.addBan({
           action: "open_url",
-          target: order.host,
-          rule: order.words,
+          target: host,
+          rule: pending.words,
           threadId,
-          messageId,
+          messageId: pending.messageId,
         });
-        if (added !== null) changes.push({ ban: added, state: "active" });
-        continue;
+        if (added) changes.push({ ban: added, state: "active" });
       }
-      for (const ban of matching) {
-        needsRefresh = true;
-        if ((yield* deps.store.voidBans([ban.id])) > 0) {
-          changes.push({ ban: { ...ban, rule: order.words }, state: "lifted" });
-        }
-      }
+      yield* deps.store.memory.setSetting(key, history[history.length - 1]!.messageId);
     }
     for (const { ban, state } of changes) {
       yield* deps

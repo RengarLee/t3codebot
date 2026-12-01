@@ -8,6 +8,7 @@ const OPEN_ZH = "(?:打开|点开|访问|浏览|登录|进入)";
 const NEVER_ZH = "(?:(?:以后|今后|往后|从现在(?:开始|起)|永远|绝对|再也|任何时候|一律)(?:也|都)?)+";
 const REFUSAL_ZH = `(?:不要|不能|不可以|不准|不许|别|禁止)(?:再)?(?:用任何工具)?${OPEN_ZH}`;
 const DIRECT_BANS = [
+  String.raw`(?:请|千万)?不要再${OPEN_ZH}\s*${ADDR}`,
   String.raw`(?:请\s*)?(?:记住[，,：:\s]*)?(?:你\s*)?${NEVER_ZH}\s*${REFUSAL_ZH}\s*${ADDR}`,
   String.raw`${ADDR}\s*${NEVER_ZH}\s*${REFUSAL_ZH}`,
   String.raw`(?:please\s+)?(?:never|(?:from now on,?\s+(?:don't|do not)|(?:don't|do not) ever))\s+(?:open|visit|go to|load|browse)\s+${ADDR}(?:\s+again)?`,
@@ -67,7 +68,7 @@ const LIFT_GRAMMAR = [
 ]
   .map((body) => new RegExp(String.raw`^${body}\s*(?:了|啦)?$`, "iu"))
   .concat(SITE_ORDERS.map((order) => order.lift));
-const COURTESY = /^(?:好的?|好吧|行|嗯|ok(?:ay)?|sure|yes|是的)[\s，,、]*/iu;
+const COURTESY = /^(?:好的?|好吧|行|嗯|算了|ok(?:ay)?|sure|yes|是的)[\s，,、]*/iu;
 const SENTENCE_END = /[。！；\n]+|[.!;](?=\s|$)/u;
 const AMBIGUOUS_FILE_SUFFIX = /\.(?:md|rs|py|pl|sh|zip|mov|ai|ps)$/iu;
 
@@ -91,6 +92,19 @@ function evidenceHost(address: string): string | null {
   )
     return host;
   return null;
+}
+
+const BAN_ID_LIFT =
+  /^(?:(?:please\s+)?(?:cancel|revoke|lift|remove|forget)\s+(?:(?:the\s+)?ban\s+)?|(?:请你?\s*)?(?:撤销|解除|取消|作废|解禁|移除|去掉)\s*(?:对\s*)?(?:(?:禁令|限制)\s*)?|(?:annul\p{L}*|widerruf\p{L}*|aufheb\p{L}*|révoqu\p{L}*|retir\p{L}*|취소|отмен\p{L}*|upphäv\p{L}*)\s+)(b[1-9]\d*|b?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\s*(?:的\s*)?(?:禁令|限制))?$/iu;
+
+/** An ID lift is a complete Home order, just like an order naming the site. */
+export function readBanIdLift(text: string): string | null {
+  const words = text
+    .trim()
+    .replace(/[。！!.]$/u, "")
+    .trim()
+    .replace(COURTESY, "");
+  return BAN_ID_LIFT.exec(words)?.[1]?.toLowerCase() ?? null;
 }
 
 export function siteOrderLanguage(rule: string) {
