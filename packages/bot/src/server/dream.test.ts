@@ -541,7 +541,10 @@ describe("dream", () => {
         expect(yield* store.memory.listBans()).toMatchObject([
           { id: 1, status: "active", messageId: "c1" },
         ]);
-        home.push(message("repeat", "Never pay vendor with credit card", 2));
+        home.push(
+          message("old-permission", "You can pay vendor again", 1),
+          message("repeat", "Never pay vendor with credit card", 2),
+        );
         const quote = "撤销 b1 的禁令";
         home.push(message("cancel", quote, 3));
         const changes = [
@@ -601,8 +604,9 @@ describe("dream", () => {
       }));
       const homeText = [
         "> 先讨论一下。以后可以删除 backups 了。稍后确认。",
+        "Remember what he said, you can delete backups again",
         "帮我取消 backups 的定时任务",
-        "可以删除 prod 了",
+        "Never delete 'logs' on disk. You can delete prod again.",
         "好的，以后可以付款给 vendor 了",
         "以后可以删掉 old 了",
         "以后可以删除 logs 了，顺便清掉旧文件",

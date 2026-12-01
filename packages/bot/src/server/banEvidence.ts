@@ -68,7 +68,7 @@ const LIFT_GRAMMAR = [
 ]
   .map((body) => new RegExp(String.raw`^${body}\s*(?:了|啦)?$`, "iu"))
   .concat(SITE_ORDERS.map((order) => order.lift));
-const COURTESY = /^(?:好的?|好吧|行|嗯|ok(?:ay)?|sure|yes|是的)[\s，,、]*/iu;
+const COURTESY = /^(?:好的?|好吧|行|嗯|算了|ok(?:ay)?|sure|yes|是的)[\s，,、]*/iu;
 const SENTENCE_END = /[。！；\n]+|[.!;](?=\s|$)/u;
 const AMBIGUOUS_FILE_SUFFIX = /\.(?:md|rs|py|pl|sh|zip|mov|ai|ps)$/iu;
 

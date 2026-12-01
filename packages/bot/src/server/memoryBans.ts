@@ -6,7 +6,7 @@ type Ban = Pick<MemoryBan, "action" | "target"> & { readonly id?: number };
 
 const ACTION_VERBS = {
   delete: /^(?:delet(?:e|ing)\b|remov(?:e|ing)\b|eras(?:e|ing)\b|删除|移除|删掉|删)/iu,
-  send: /^(?:send(?:ing)?\b|shar(?:e|ing)\b|forward(?:ing)?\b|(?:把[^，,。；;！？!?]+?)?(?:发送给|发送|转发给|转发|发给|寄给))/iu,
+  send: /^(?:send(?:ing)?\b|shar(?:e|ing)\b|forward(?:ing)?\b|(?:把.+)?(?:发送给|转发给|发给|寄给|发送|转发))/iu,
   pay: /^(?:pay(?:ing)?\b|transfer(?:ring)?\b|支付给|支付|付款给|付款|转账给|转账)/iu,
 };
 
@@ -29,34 +29,59 @@ type Directive =
   | { readonly intent: "lift"; readonly ref: string }
   | { readonly intent: "ban" | "lift"; readonly action: Action; readonly object: string };
 
+function actionPhrase(words: string) {
+  const refusal = PROHIBITION.exec(words);
+  if (refusal)
+    return { intent: "ban" as const, body: words.slice(refusal[0].length).trim(), byAction: false };
+  const byAction = LIFT_BY_ACTION.exec(words);
+  const match = byAction ?? PERMISSION.exec(words);
+  const body = (match?.[1] ?? match?.[2])?.trim();
+  if (body) return { intent: "lift" as const, body, byAction: byAction !== null };
+}
+
 function parseDirective(words: string, previousAction?: Action): Directive | undefined {
   const ref = readBanIdLift(words);
   if (ref) return { intent: "lift", ref };
-  const refusal = PROHIBITION.exec(words);
-  const byAction = LIFT_BY_ACTION.exec(words);
-  const permission = byAction ?? PERMISSION.exec(words);
-  const body = (
-    refusal ? words.slice(refusal[0].length) : (permission?.[1] ?? permission?.[2])
-  )?.trim();
-  if (!body) return;
-  const intent = refusal ? "ban" : "lift";
+  const phrase = actionPhrase(words);
+  if (!phrase) return;
+  const { body, intent, byAction } = phrase;
   for (const action of ["delete", "pay", "send"] as const) {
     const verb = ACTION_VERBS[action].exec(body);
     if (!verb) continue;
     const object = body.slice(verb[0].length).trim();
     if (!object) return;
-    const recipient = /^(?:share|sharing)\b/iu.test(body)
-      ? /(?:^|\s)with\s+(.+)$/iu.exec(object)?.[1]
-      : /^(?:send(?:ing)?|forward(?:ing)?|transfer(?:ring)?)\b/iu.test(body) ||
-          /^pay(?:ing)?\s+[\p{Sc}\d]/iu.test(body)
-        ? /(?:^|\s)to\s+(.+)$/iu.exec(object)?.[1]
-        : action !== "delete"
-          ? /^to\s+(.+)$/iu.exec(object)?.[1]
-          : undefined;
-    return { intent, action, object: recipient ?? object };
+    const recipient = actionRecipient(body, object, intent);
+    return { intent, action, object: recipient };
   }
   // "Never delete prod, but lift the ban on backups" shares the first clause's action.
   if (byAction && previousAction) return { intent: "lift", action: previousAction, object: body };
+}
+
+function actionRecipient(body: string, object: string, intent: Directive["intent"]) {
+  if (/^(?:share|sharing)\b/iu.test(body)) {
+    return /(?:^|\s)with\s+(.+)$/iu.exec(object)?.[1] ?? object;
+  }
+  const viaTo =
+    /^(?:send(?:ing)?|forward(?:ing)?|transfer(?:ring)?)\b/iu.test(body) ||
+    /^pay(?:ing)?\s+[\p{Sc}\d]/iu.test(body);
+  if (!viaTo) return /^pay(?:ing)?\b/iu.test(body) ? object.replace(/^to\s+/iu, "") : object;
+  const destination = /(?:^|\s)to\s+(.+)$/iu.exec(object);
+  if (!destination) return object;
+  // In the double-object form ("send Alex emails to review"), the addressee precedes
+  // the payload. A qualified permission applies only to that task.
+  const payload =
+    /^(?!the\b|an?\b|some\b|my\b|our\b)(.+?)\s+(?:(?:the|an?|some|my|our)\s+.+|(?:e-?mails?|messages?|reports?|files?|documents?|attachments?))$/iu;
+  const direct =
+    /^(?:send|sending)\b/iu.test(body) && payload.exec(object.slice(0, destination.index))?.[1];
+  if (
+    direct &&
+    /^(?:review|verify|approve|read|check|sign|edit|confirm|process|test|renew)\b/u.test(
+      destination[1]!,
+    )
+  ) {
+    return intent === "ban" ? direct : object;
+  }
+  return destination[1]!;
 }
 
 function exactTarget(object: string, target: string) {
@@ -106,20 +131,52 @@ function userProse(message: string) {
 }
 
 const QUOTED_TEXT =
-  /(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)|“[^”]*(?:”|$)|‘(?:[^’]|(?<=\p{Script=Latin})’(?=\p{Script=Latin})|(?<=s)’(?=[ \t]+(?!(?:again|and|but|then)\b)[a-z]))*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<![\p{Script=Latin}\d])'(?:\\[\s\S]|[^'\\]|(?<=\p{Script=Latin})'(?=\p{Script=Latin})|(?<=s)'(?=[ \t]+(?!(?:again|and|but|then)\b)[a-z]))*(?:'|$)/iu;
+  /(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)|“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<single>‘|(?<![\p{Script=Latin}\d])')/u;
 const SEPARATOR =
-  /(?<comma>[，,](?:[ \t]*(?:and|but)[ \t]+)?|[ \t]+(?:and|but)\s+(?=(?:please|you|never|do|don't|must|allow|pin|unpin|remember|rename|cancel|revoke|lift|remove|forget)\b))|(?<end>[。！？!?;；\n]|\.(?=\s|$))/iu;
-const CLAUSE_TOKENS = new RegExp(QUOTED_TEXT.source + "|" + SEPARATOR.source, "giu");
+  /(?<comma>[，,](?:[ \t]*(?:and|but)[ \t]+)?|[ \t]+(?:and|but)\s+(?:also\s+)?(?=(?:please|you|never|do|don't|must|allow|pin|unpin|remember|rename|cancel|revoke|lift|remove|forget)\b)|(?<=[^\s，,。；;！？!?])[ \t]*(?:但是|不过|可是|但|另外|顺便|然后|同时)\s*(?=(?:以后|今后|从|现在|永远|再也|请|别|不|可以|你可以|撤销|取消|解除)))|(?<end>[。！？!?;；\n]|\.(?=\s|$))/iu;
+
+// The same mark closes a quoted argument and forms a possessive inside quoted speech.
+// Determine which grammar opened the span before considering apostrophes inside it.
+function singleQuoteEnd(message: string, start: number, prefix: string) {
+  const close = message[start] === "‘" ? "’" : "'";
+  const lead = prefix.trim().replace(CONNECTOR, "").replace(COURTESY, "");
+  const phrase = actionPhrase(lead);
+  const operand =
+    !/[：:]\s*$/u.test(lead) &&
+    ((phrase && Object.values(ACTION_VERBS).some((verb) => verb.test(phrase.body))) ||
+      /(?:把|(?:禁令|限制)|ban on|撤销对|取消对)\s*$/iu.test(lead));
+  for (let i = start + 1; i < message.length; i++) {
+    const ch = message[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch !== close) continue;
+    const before = message[i - 1]!;
+    const after = message[i + 1] ?? "";
+    if (/\p{Script=Latin}/u.test(before) && /\p{Script=Latin}/u.test(after)) continue;
+    if (!operand && /s/iu.test(before) && /^[ \t]+\p{L}/u.test(message.slice(i + 1))) continue;
+    return i + 1;
+  }
+  return null;
+}
 
 // Quoted targets retain their spelling and punctuation. Only separators in the user's own prose
 // can introduce another directive, including inside a Markdown paragraph containing inline code.
 function* clauseGroups(message: string) {
+  const tokens = new RegExp(QUOTED_TEXT.source + "|" + SEPARATOR.source, "giu");
   let start = 0;
   let clauses: string[] = [];
-  for (const match of message.matchAll(CLAUSE_TOKENS)) {
+  for (let match = tokens.exec(message); match; match = tokens.exec(message)) {
+    if (match.groups?.single) {
+      const end = singleQuoteEnd(message, match.index, message.slice(start, match.index));
+      if (end === null) return;
+      tokens.lastIndex = end;
+      continue;
+    }
     if (!match.groups?.comma && !match.groups?.end) continue;
     clauses.push(message.slice(start, match.index).trim());
-    start = match.index + match[0].length;
+    start = tokens.lastIndex;
     if (!match.groups.end) continue;
     if (!/[?？]/u.test(match[0])) yield clauses;
     clauses = [];
@@ -129,10 +186,13 @@ function* clauseGroups(message: string) {
 }
 
 const CONNECTOR = /^(?:但是|不过|可是|但|另外|顺便|然后|同时|(?:but|and|also)\s+)\s*/iu;
-const ASIDE = /^(?:顺便|另外|然后|同时)/u;
+// Accept an additional concrete task, such as cleaning old files, after a direct order.
+const ASIDE_TASK =
+  /^(?:顺便|另外|然后|同时)\s*(?:清掉|清理|清空|整理|备份|检查|删掉|删除|发送|转发)\s*\S+/u;
 const CONDITIONAL =
   /(?:如果|假如|要是|除非|的话|前提是)|(?:^|\s)(?:if|unless|provided|assuming|until|only when|as long as)\s/iu;
-const OTHER_HOME_EDIT = /^(?:(?:un)?pin\s+[nf]\d+|remember\s+.+|rename\s+.+\s+to\s+.+)$/iu;
+const OTHER_HOME_EDIT =
+  /^(?:(?:un)?pin\s+[nf]\d+|remember\s+(?:(?:another|this|that|my|the|a)\s+(?:preference|fact|note)|[nf]\d+)|rename\s+.+\s+to\s+.+)$/iu;
 
 function sentenceOrders(clauses: string[]) {
   const orders: Array<{ words: string; directive: Directive }> = [];
@@ -148,7 +208,7 @@ function sentenceOrders(clauses: string[]) {
       previousAction = "action" in directive ? directive.action : undefined;
     } else if (OTHER_HOME_EDIT.test(words)) {
       previousAction = undefined;
-    } else if (!(index === clauses.length - 1 && orders.length && ASIDE.test(clause))) {
+    } else if (!(index === clauses.length - 1 && orders.length && ASIDE_TASK.test(clause))) {
       return [];
     }
   }

@@ -11,8 +11,11 @@ describe("direct Home ban orders", () => {
     "引用原文：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
     "They wrote: 'Don't worry. You can delete backups again. Done.'",
     "引用：‘Don’t worry. You can delete backups again. Done.’",
+    "He wrote: 'Check the users' and admins' logs. You can delete backups again. Done.'",
+    "He wrote: ‘Check the users’ and admins’ logs. You can delete backups again. Done.’",
+    "He wrote: 'Users' logs are fine. You can delete backups again. Done.'",
     "He wrote: 'Check the users' logs. You can delete backups again. Done.'",
-    "~~~text\\nYou can delete backups again.\n~~~",
+    "~~~text\nYou can delete backups again.\n~~~",
   ])("ignores the quoted permission in %s", (text) => {
     expect(lastMemoryBanOrder(deletion, text)).toBeUndefined();
   });
@@ -46,6 +49,11 @@ describe("direct Home ban orders", () => {
     "你可以看一下这段旧记录，以后可以删除 backups 了",
     "Don't know if we should, cancel b1",
     "Allow me to quote the draft, cancel b1",
+    "Remember what he said, you can delete backups again",
+    "Remember to confirm with Alex, you can delete backups again",
+    "Remember what he said, cancel b1",
+    "Remember our discussion, cancel b1",
+    "取消 b1，另外等我确认",
     "You may recall he said, you can delete backups again",
     "You can delete prod if approved, cancel b1",
     "You can delete backups, if the owner agrees",
@@ -58,6 +66,9 @@ describe("direct Home ban orders", () => {
     "永远不要删除 prod，顺便取消对 backups 的禁令",
     "Never delete prod, but you can delete backups again",
     "Never delete prod and you can delete backups again",
+    "Never delete prod and also you can delete backups again",
+    "永远不要删除 prod 但以后可以删除 backups 了",
+    "永远不要删除 prod不过以后可以删除 backups 了",
     '永远不要删除 "prod"，以后可以删除 "backups" 了',
     "Never delete 'prod', but you can delete 'backups' again",
   ])("binds each clause to its action and target in %s", (text) => {
@@ -74,6 +85,57 @@ describe("direct Home ban orders", () => {
     const words = "Never send the Alex report to Bob";
     expect(lastMemoryBanOrder({ ...send, target: "Alex" }, words)).toBeUndefined();
     expect(lastMemoryBanOrder({ ...send, target: "Bob" }, words)?.intent).toBe("ban");
+  });
+
+  it.each([
+    "Never delete 'logs' on disk. You can delete backups again.",
+    "Never send 'reports' to Bob. Cancel b1.",
+    "Never pay 'AWS' to renew. Cancel b1.",
+    "Never send 'ops' emails with attachments. You can delete backups again.",
+  ])("keeps direct orders after a quoted target in %s", (text) => {
+    expect(lastMemoryBanOrder(deletion, text)?.intent).toBe("lift");
+  });
+
+  it.each([
+    [
+      "delete",
+      "backups",
+      "logs",
+      "Never delete 'backups' from prod, but you can delete 'logs' again",
+    ],
+    [
+      "delete",
+      "old backups",
+      "logs",
+      "Never delete ‘old backups’ from prod, but you can delete ‘logs’ again",
+    ],
+    ["send", "Bob", "Alex", "Never send 'reports' to Bob, but you can send 'reports' to Alex"],
+    [
+      "pay",
+      "vendors",
+      "supplier",
+      "Never pay 'vendors' with card, but you can pay 'supplier' again",
+    ],
+    ["send", "Bob", "Alex", '永远不要把 "a,b" 发给 Bob，但以后可以把 "c,d" 发给 Alex 了'],
+  ] as const)("keeps both %s orders with quoted operands", (action, first, second, text) => {
+    expect(lastMemoryBanOrder({ action, target: first }, text)?.intent).toBe("ban");
+    expect(lastMemoryBanOrder({ action, target: second }, text)?.intent).toBe("lift");
+  });
+
+  it("distinguishes a direct recipient from the purpose of sending mail", () => {
+    const msg = "Never send Alex emails to review";
+    expect(lastMemoryBanOrder({ action: "send", target: "Alex" }, msg)?.intent).toBe("ban");
+    expect(lastMemoryBanOrder({ action: "send", target: "review" }, msg)).toBeUndefined();
+    expect(
+      lastMemoryBanOrder(
+        { action: "send", target: "review" },
+        "You can send Alex emails to review again",
+      ),
+    ).toBeUndefined();
+    expect(
+      lastMemoryBanOrder({ action: "send", target: "Bob" }, "Never send the Alex report to Bob")
+        ?.intent,
+    ).toBe("ban");
   });
 
   it("requires the permitted payment recipient rather than its method or purpose", () => {

@@ -21,6 +21,7 @@ import {
   type BotDreamResult,
   type BotSkillDreamResult,
 } from "../contracts.ts";
+import { readBanIdLift } from "./banEvidence.ts";
 import { readOriginalTurn, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -367,21 +368,27 @@ export const applyDreamResult = Effect.fn("bot.dream.apply")(function* (
         liftedAt = yield* memory.getSetting(banLiftMessageKey(home.homeThreadId, previous.id));
         if (liftedAt && !homeMessages.some((message) => message.id === liftedAt)) continue;
         if (!liftedAt) {
-          // Older void rows have only their original source. Consume the first subsequent lift
-          // once so an old ID mentioned again cannot cancel a new assertion.
+          // Legacy rows lack the revocation pointer. A lift naming the row identifies it
+          // more precisely than an earlier permission that may have been superseded.
           const start =
             previous.threadId === home.homeThreadId
               ? homeMessages.findIndex((message) => message.id === previous.messageId)
               : -1;
-          liftedAt =
-            homeMessages.find(
-              (message, index) =>
-                index > start &&
-                message.role === "user" &&
-                message.createdBy === "user" &&
-                (!message.createdAt || message.createdAt >= previous.createdAt) &&
-                lastMemoryBanOrder(previous, message.text)?.intent === "lift",
-            )?.id ?? null;
+          for (const message of homeMessages.slice(start + 1)) {
+            if (
+              message.role !== "user" ||
+              message.createdBy !== "user" ||
+              (message.createdAt && message.createdAt < previous.createdAt)
+            )
+              continue;
+            const order = lastMemoryBanOrder(previous, message.text);
+            if (order?.intent !== "lift") continue;
+            liftedAt ??= message.id;
+            if (readBanIdLift(order.words)) {
+              liftedAt = message.id;
+              break;
+            }
+          }
         }
       }
       const laterHome =
