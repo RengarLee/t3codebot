@@ -179,18 +179,20 @@ function EntryRow({
         <span className="min-w-0 break-words">
           {[
             t(`bots.memory.source.${entry.source}`),
-            !entry.pinned
-              ? t("bots.memory.usage", {
-                  uses: entry.uses,
-                  heat: heatOf(entry, new Date(nowMs).toISOString()).toFixed(2),
-                })
-              : used,
+            used,
             entry.lastUsedAt && formatSkillTime(entry.lastUsedAt, nowMs, locale),
             entry.domains.join(", "),
           ]
             .filter(Boolean)
             .join(" · ")}
         </span>
+        {!entry.pinned && (
+          <span>
+            {t("bots.memory.heat", {
+              heat: heatOf(entry, new Date(nowMs).toISOString()).toFixed(2),
+            })}
+          </span>
+        )}
         <code>{entry.id}</code>
         {entry.threadId && entry.messageId && (
           <button
