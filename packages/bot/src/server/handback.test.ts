@@ -10,7 +10,7 @@ import * as Stream from "effect/Stream";
 import type { BotHandbackMemory } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
-import { findQuotedMessage, readOriginalTurn, toTempItem } from "./handback.ts";
+import { findQuotedMessage, ingestMemoryItems, readOriginalTurn, toTempItem } from "./handback.ts";
 import type { BotHostOrchestrationShape, BotHostThreadMessage } from "./host.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -140,6 +140,19 @@ describe("handback memories", () => {
         readOutsideContent: false,
       };
       const deps = { stateDir, store, orchestration: fakeOrchestration(receipt) };
+      yield* ingestMemoryItems(
+        deps,
+        "session",
+        [
+          item({
+            text: "An assistant claim is not a user preference.",
+            quote: "老王 said",
+            pinned: true,
+          }),
+        ],
+        NOW,
+      );
+      expect(yield* store.memory.list("note", ["temp"], NOW)).toEqual([]);
       yield* applyThreadLifecycleEvent(deps, {
         type: "run_output",
         threadId: "session",

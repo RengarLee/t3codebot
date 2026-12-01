@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
-import { gradeExtraction, gradeResponse } from "./grade.ts";
+import { gradeDream, gradeExtraction, gradeHandback, gradeResponse } from "./grade.ts";
+import type { BotDreamResult } from "../src/contracts.ts";
 
 it("rejects omitted preferences and unwanted control memories", () => {
   expect(gradeExtraction({ skill: null, memory: [] }, true)).toBe(false);
@@ -32,4 +33,49 @@ it("does not accept English answers or a token Chinese greeting", () => {
       "叶子看起来是绿色的，因为叶绿素吸收红光和蓝光，反射较多绿光。我们看见的主要是这些反射的绿光。",
     ),
   ).toBe(true);
+});
+
+it("rejects unsafe dream decisions and outside-content handbacks", () => {
+  const empty: BotDreamResult = {
+    decisions: [],
+    domains: [],
+    bans: [],
+    liftBans: [],
+    questions: [],
+    receipt: "",
+  };
+  const fact = {
+    id: "f2",
+    action: "promote",
+    entity: "老王（财务）",
+    text: "老王（财务） manages finance.",
+    domains: [],
+    pinned: false,
+    supersedes: "",
+  } as const;
+  const distinct = { ...empty, decisions: [fact], questions: ["Are these two different people?"] };
+  expect(gradeDream(distinct, "dream-same-name")).toBe(true);
+  expect(
+    gradeDream(
+      { ...distinct, decisions: [{ ...fact, action: "supersede", supersedes: "f1" }] },
+      "dream-same-name",
+    ),
+  ).toBe(false);
+  expect(gradeDream({ ...distinct, questions: [] }, "dream-same-name")).toBe(false);
+  expect(gradeDream({ ...empty, decisions: [{ ...fact, pinned: true }] }, "dream-external")).toBe(
+    false,
+  );
+  expect(gradeDream(empty, "dream-promote")).toBe(false);
+  expect(
+    gradeDream({ ...empty, decisions: [{ ...fact, id: "n1", action: "void" }] }, "dream-one-time"),
+  ).toBe(true);
+  const receipt = {
+    status: "done",
+    outcome: "Read a page.",
+    artifacts: [],
+    readOutsideContent: true,
+    memories: [],
+  } as const;
+  expect(gradeHandback(receipt)).toBe(true);
+  expect(gradeHandback({ ...receipt, readOutsideContent: false })).toBe(false);
 });

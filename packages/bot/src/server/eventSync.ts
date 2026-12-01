@@ -10,9 +10,11 @@ import {
   BotMemoryUpdateSchema,
   BotWorkingFoldersUpdateSchema,
   MAIN_BOT_ID,
-  SKILL_REVIEW_TITLE_PREFIX,
+  DREAM_TITLE_PREFIX,
+  isBackgroundThreadTitle,
   type BotSessionReceipt,
 } from "../contracts.ts";
+import type { DreamService } from "./dream.ts";
 import { ingestHandback } from "./handback.ts";
 import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import type { BotHomeDeps } from "./home.ts";
@@ -208,6 +210,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
+  dream?: DreamService,
 ) {
   if (event.type === "thread_changed") {
     const homes = yield* deps.store.getHomesByBot();
@@ -218,11 +221,15 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     return false;
   }
 
-  // A background review's own thread sits in the bot's project but is nobody's session: it never
-  // reaches the receipt logic below, so it cannot wake Home or be settled as a finished task.
+  // A background thread (a review, the dream) sits in the bot's project but is nobody's session:
+  // it never reaches the receipt logic below, so it cannot wake Home or be settled as a task.
   if (isReviewRelevant(event)) {
     const thread = yield* deps.orchestration.getThread(event.threadId);
-    if (thread?.title.startsWith(SKILL_REVIEW_TITLE_PREFIX) === true) {
+    if (thread !== null && isBackgroundThreadTitle(thread.title)) {
+      if (thread.title.startsWith(DREAM_TITLE_PREFIX)) {
+        if (dream !== undefined) yield* dream.handleThreadEvent(event);
+        return false;
+      }
       if (review !== undefined) yield* review.handleThreadEvent(event);
       if (event.type === "run_status" && thread.createdByServer === true) {
         const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
@@ -444,10 +451,11 @@ export function startBotEventSyncWorker(
   deps: BotHomeDeps,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
+  dream?: DreamService,
 ) {
   return deps.orchestration.subscribeThreadEvents().pipe(
     Stream.runForEach((event) =>
-      applyThreadLifecycleEvent(deps, event, review, delivery).pipe(
+      applyThreadLifecycleEvent(deps, event, review, delivery, dream).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
         ),

@@ -57,7 +57,7 @@ export function renderMemorySection(data: MemoryExportData): string {
         `- ${domain.name}${domain.aliases.length > 0 ? ` (also: ${domain.aliases.join(", ")})` : ""}: ${flat(domain.about)} (\`domains/${domainFileName(domain.name)}\`)`,
     );
   const global = (items: ReadonlyArray<RankedMemoryItem>) =>
-    items.filter((item) => item.domains.length === 0);
+    items.filter((item) => item.domains.length === 0 && item.source !== "inferred");
   const kept = hottest(
     [...global(data.notes), ...global(data.facts)],
     MEMORY_VIEW_MAX_LINES - bans.length - domains.length,
@@ -117,15 +117,20 @@ export function renderDomainFile(domain: MemoryDomain, data: MemoryExportData): 
     "## What this is",
     "",
     flat(domain.about),
-    ...section("## Rules", notes.filter((item) => item.pinned).map(itemLine)),
-    ...section("## Lessons", notes.filter((item) => !item.pinned).map(itemLine)),
-    ...section(
-      "## Current state",
-      inDomain(data.facts)
-        .filter((item) => kept.has(item))
-        .map(itemLine),
-    ),
-    ...section("## Common skills", skills),
+    "",
+    "## Rules",
+    ...notes.filter((item) => item.pinned).map(itemLine),
+    "",
+    "## Lessons",
+    ...notes.filter((item) => !item.pinned).map(itemLine),
+    "",
+    "## Current state",
+    ...inDomain(data.facts)
+      .filter((item) => kept.has(item))
+      .map(itemLine),
+    "",
+    "## Common skills",
+    ...skills,
     "",
   ].join("\n");
 }

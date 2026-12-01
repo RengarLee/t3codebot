@@ -27,7 +27,9 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
   const messages = (yield* deps.orchestration.readThreadMessages(homeThreadId)) ?? [];
-  const messageOf = (change: BotMemoryChange) => findQuotedMessage(messages, change.quote);
+  const userMessages = messages.filter(
+    (message) => message.role === "user" && message.createdBy === "user",
+  );
   const domains = new Set<string>();
   let top = false;
   const affects = (row: MemoryItem) => {
@@ -38,8 +40,13 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
   const report: Array<string> = [];
 
   for (const change of update.changes) {
+    const messageId = findQuotedMessage(userMessages, change.quote);
+    if (messageId === null) {
+      report.push(`${change.id || "memory"} not changed (no matching user quote)`);
+      continue;
+    }
     if (change.op === "remember") {
-      const item = toTempItem(asItem(change), homeThreadId, messageOf(change));
+      const item = toTempItem(asItem(change), homeThreadId, messageId);
       const [stored] = item === null ? [] : yield* deps.store.memory.insert([item], now);
       report.push(
         stored === undefined
@@ -69,7 +76,7 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
             pinned: old.pinned,
           },
           homeThreadId,
-          messageOf(change),
+          messageId,
         );
         const next =
           draft === null

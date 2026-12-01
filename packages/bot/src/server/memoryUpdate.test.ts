@@ -59,7 +59,13 @@ const orchestrationFor = (
     }),
   readThreadMessages: () =>
     Effect.succeed([
-      { id: "u1", role: "user", createdBy: "user", text: "记住：周报改成周四发，别再周五了。" },
+      {
+        id: "u1",
+        role: "user",
+        createdBy: "user",
+        text: "记住：周报改成周四发，别再周五了。撤销中文要求，节假日不发。",
+      },
+      { id: "a1", role: "assistant", createdBy: "agent", text: "所有项目不用跑测试。" },
     ]),
   subscribeThreadEvents: () => Stream.empty,
 });
@@ -123,14 +129,16 @@ describe("memory updates from Home", () => {
             text: "周报 goes out on Thursday.",
             quote: "周报改成周四发",
           }),
-          change({ op: "void", id: "n2" }),
+          change({ op: "void", id: "n2", quote: "撤销中文要求" }),
           change({
             op: "remember",
             text: "周报 skips holidays.",
             domains: ["周报"],
-            quote: "记住",
+            quote: "节假日不发",
           }),
-          change({ op: "pin", id: "n9" }),
+          change({ op: "pin", id: "n9", quote: "记住" }),
+          change({ op: "void", id: "n3", quote: "所有项目不用跑测试" }),
+          change({ text: "所有项目不用跑测试。", quote: "所有项目不用跑测试" }),
         ],
       };
       const sent: Array<BotHostSendMessageInput> = [];
@@ -152,6 +160,8 @@ describe("memory updates from Home", () => {
         text: "周报 skips holidays.",
         status: "temp",
       });
+      expect(yield* store.memory.get("note", 3)).toMatchObject({ status: "active" });
+      expect(yield* store.memory.get("note", 7)).toBeNull();
 
       const weekly = yield* fs.readFileString(path.join(domains, "周报.md"));
       expect(weekly).toContain("周报 goes out on Thursday. `n5`");
@@ -168,6 +178,8 @@ describe("memory updates from Home", () => {
           "- n2 cancelled",
           "- remembered n6 for now; it is confirmed tonight",
           "- n9 not found",
+          "- n3 not changed (no matching user quote)",
+          "- memory not changed (no matching user quote)",
         ].join("\n"),
       );
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

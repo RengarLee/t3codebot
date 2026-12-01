@@ -1,5 +1,53 @@
 /** Summary, instructions, and memory copy. Spread into `BOT_MESSAGES`; every key carries all ten locales. */
 export const MEMORY_MESSAGES = {
+  "bots.memory.facts": { en: "Facts", zh: "事实" },
+  "bots.memory.notes": { en: "Preferences and experience", zh: "偏好与经验" },
+  "bots.memory.domains": { en: "Domains", zh: "领域" },
+  "bots.memory.bans": { en: "Hard rules", zh: "硬禁令" },
+  "bots.memory.search": { en: "Search memories and past work", zh: "搜索记忆与办事记录" },
+  "bots.memory.searchButton": { en: "Search", zh: "搜索" },
+  "bots.memory.refresh": { en: "Refresh", zh: "刷新" },
+  "bots.memory.clear": { en: "Clear search", zh: "清除搜索" },
+  "bots.memory.empty": { en: "Nothing here yet.", zh: "这里还没有内容。" },
+  "bots.memory.noMatches": {
+    en: "No matches. Try a name or a shorter keyword.",
+    zh: "没有找到，试试名称或更短的关键词。",
+  },
+  "bots.memory.readonly": {
+    en: "To correct or forget something, tell Bot in Home. This view is read-only.",
+    zh: "想纠正或忘掉某件事，直接在 Home 告诉 Bot。这里仅供查看。",
+  },
+  "bots.memory.temp": { en: "Temporary", zh: "临时" },
+  "bots.memory.active": { en: "Active", zh: "生效" },
+  "bots.memory.archived": { en: "Archived", zh: "归档" },
+  "bots.memory.void": { en: "Voided", zh: "作废" },
+  "bots.memory.user": { en: "You said", zh: "你说的" },
+  "bots.memory.dispatch": { en: "Session instruction", zh: "会话交代" },
+  "bots.memory.inferred": { en: "Inferred", zh: "推断" },
+  "bots.memory.external": { en: "External", zh: "外部来源" },
+  "bots.memory.pinned": { en: "Pinned", zh: "固定" },
+  "bots.memory.usage": {
+    en: "Used {uses} times · Heat {heat}",
+    zh: "使用 {uses} 次 · 热度 {heat}",
+  },
+  "bots.memory.source": { en: "Original turn", zh: "查看原回合" },
+  "bots.memory.noSource": {
+    en: "The original turn is no longer available.",
+    zh: "原回合已不可用。",
+  },
+  "bots.memory.hideSource": { en: "Close original turn", zh: "收起原回合" },
+  "bots.memory.assistant": { en: "Bot", zh: "Bot" },
+  "bots.memory.more": { en: "Show more", zh: "显示更多" },
+  "bots.memory.failed": {
+    en: "Couldn't load memories. Try refreshing.",
+    zh: "记忆未能加载，请刷新重试。",
+  },
+  "bots.memory.dream": { en: "Tidy up now", zh: "现在整理" },
+  "bots.memory.dreamStarted": {
+    en: "Tidy-up started. Refresh after Bot finishes.",
+    zh: "已开始整理。Bot 完成后刷新即可查看。",
+  },
+  "bots.memory.dreamIdle": { en: "No tidy-up started: {reason}.", zh: "未开始整理：{reason}。" },
   "bots.detail.summary.title": {
     en: "Summary",
     zh: "简介",

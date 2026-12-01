@@ -1,4 +1,4 @@
-import { SKILL_REVIEW_TITLE_PREFIX, type BotSessionReceipt } from "@t3tools/bot/contracts";
+import { isBackgroundThreadTitle, type BotSessionReceipt } from "@t3tools/bot/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
 import { resolveSidebarThreadStatus } from "../Sidebar.logic";
@@ -21,7 +21,7 @@ export const BOT_TICKET_PRIORITY = {
 export type BotTicketStatus = keyof typeof BOT_TICKET_PRIORITY;
 
 export function isBotTicketThread(thread: Pick<EnvironmentThreadShell, "archivedAt" | "title">) {
-  return thread.archivedAt === null && !thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX);
+  return thread.archivedAt === null && !isBackgroundThreadTitle(thread.title);
 }
 
 export function isBotTicketSnoozed(

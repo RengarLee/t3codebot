@@ -375,6 +375,29 @@ export interface MemoryStoreShape {
     lines: ReadonlyArray<string>,
     now: string,
   ) => Effect.Effect<number | null, BotStoreError>;
+  /** Changes the given fields of one row. Null when the row is unknown. */
+  readonly update: (
+    kind: MemoryKind,
+    id: number,
+    patch: MemoryPatch,
+    now: string,
+  ) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  /** Temporary rows created before `before` become `void`; returns how many. */
+  readonly voidStaleTemp: (before: string, now: string) => Effect.Effect<number, BotStoreError>;
+  /** Rows whose every domain is archived become `archived`; rows with a live domain come back. */
+  readonly syncArchivedDomains: (now: string) => Effect.Effect<void, BotStoreError>;
+  readonly voidBan: (id: number) => Effect.Effect<void, BotStoreError>;
+  readonly getSetting: (key: string) => Effect.Effect<string | null, BotStoreError>;
+  readonly setSetting: (key: string, value: string | null) => Effect.Effect<void, BotStoreError>;
+}
+
+export interface MemoryPatch {
+  readonly text?: string;
+  readonly entity?: string;
+  readonly domains?: ReadonlyArray<string>;
+  readonly pinned?: boolean;
+  readonly status?: MemoryStatus;
+  readonly supersededBy?: number | null;
 }
 
 interface RawItemRow {
@@ -748,5 +771,71 @@ export function makeMemoryStore(
           return inserted.length;
         }),
       ),
+    update: (kind, id, patch, now) =>
+      tryOp("memory.update", () => {
+        const columns = [
+          ["text", patch.text],
+          ["entity", kind === "fact" ? patch.entity : undefined],
+          ["domains_json", patch.domains === undefined ? undefined : JSON.stringify(patch.domains)],
+          ["pinned", patch.pinned === undefined ? undefined : patch.pinned ? 1 : 0],
+          ["status", patch.status],
+          ["superseded_by", patch.supersededBy],
+        ].filter((entry): entry is [string, string | number | null] => entry[1] !== undefined);
+        db.prepare(
+          `UPDATE ${TABLE[kind]} SET ${[...columns.map(([column]) => `${column} = ?`), "updated_at = ?"].join(", ")}
+            WHERE id = ?`,
+        ).run(...columns.map(([, value]) => value), now, id);
+        return selectItem(kind, id);
+      }),
+
+    voidStaleTemp: (before, now) =>
+      tryOp("memory.voidStaleTemp", () =>
+        transaction(() =>
+          Object.values(TABLE).reduce(
+            (count, table) =>
+              count +
+              Number(
+                db
+                  .prepare(
+                    `UPDATE ${table} SET status = 'void', updated_at = ?
+                      WHERE status = 'temp' AND created_at < ?`,
+                  )
+                  .run(now, before).changes,
+              ),
+            0,
+          ),
+        ),
+      ),
+
+    syncArchivedDomains: (now) =>
+      tryOp("memory.syncArchivedDomains", () =>
+        transaction(() => {
+          for (const table of Object.values(TABLE)) {
+            const live = `EXISTS (SELECT 1 FROM json_each(${table}.domains_json) AS d
+              WHERE d.value NOT IN (SELECT name FROM bot_domains WHERE archived = 1))`;
+            db.prepare(
+              `UPDATE ${table} SET status = 'archived', updated_at = ?
+                WHERE status = 'active' AND json_array_length(domains_json) > 0 AND NOT ${live}`,
+            ).run(now);
+            db.prepare(
+              `UPDATE ${table} SET status = 'active', updated_at = ?
+                WHERE status = 'archived' AND (json_array_length(domains_json) = 0 OR ${live})`,
+            ).run(now);
+          }
+        }),
+      ),
+
+    voidBan: (id) =>
+      tryOp("memory.voidBan", () => {
+        db.prepare("UPDATE bot_bans SET status = 'void' WHERE id = ?").run(id);
+      }),
+
+    getSetting: (key) => tryOp("memory.getSetting", () => readSetting(key)?.value ?? null),
+
+    setSetting: (key, value) =>
+      tryOp("memory.setSetting", () => {
+        if (value === null) db.prepare("DELETE FROM bot_settings WHERE key = ?").run(key);
+        else writeSetting(key, value);
+      }),
   };
 }

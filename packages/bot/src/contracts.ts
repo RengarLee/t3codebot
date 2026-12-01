@@ -548,6 +548,267 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 
+/** The nightly tidy-up's threads; like review threads they are nobody's session. */
+export const DREAM_TITLE_PREFIX = "Dream: ";
+
+/** A thread the bot server runs in the background: never a ticket, never shown as a session. */
+export function isBackgroundThreadTitle(title: string): boolean {
+  return title.startsWith(SKILL_REVIEW_TITLE_PREFIX) || title.startsWith(DREAM_TITLE_PREFIX);
+}
+
+/** What one temporary memory becomes tonight. `supersedes` is the id of the row it replaces. */
+export const BotDreamDecisionSchema = Schema.Struct({
+  id: Schema.String,
+  action: Schema.Literals(["promote", "supersede", "void", "keep"]),
+  text: Schema.String,
+  entity: Schema.String,
+  domains: Schema.Array(Schema.String),
+  pinned: Schema.Boolean,
+  supersedes: Schema.String,
+});
+
+/** The memory step of the dream: decisions on today's temporary rows plus domains and bans. */
+export const BotDreamResultSchema = Schema.Struct({
+  decisions: Schema.Array(BotDreamDecisionSchema),
+  domains: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      about: Schema.String,
+      aliases: Schema.Array(Schema.String),
+      archived: Schema.Boolean,
+    }),
+  ),
+  bans: Schema.Array(
+    Schema.Struct({
+      action: Schema.Literals(["open_url", "delete", "send", "pay"]),
+      target: Schema.String,
+      rule: Schema.String,
+      threadId: Schema.String,
+      messageId: Schema.String,
+    }),
+  ),
+  liftBans: Schema.Array(Schema.String),
+  questions: Schema.Array(Schema.String),
+  receipt: Schema.String,
+});
+export type BotDreamResult = typeof BotDreamResultSchema.Type;
+
+const stringArray = (description: string) =>
+  ({ type: "array", items: { type: "string" }, description }) as const;
+
+/** `BotDreamResultSchema` as the JSON Schema the dream's thread hands back. */
+export const BOT_DREAM_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["decisions", "domains", "bans", "liftBans", "questions", "receipt"],
+  properties: {
+    decisions: {
+      type: "array",
+      description: "One per temporary memory you can judge; leave out the ones you cannot yet.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "action", "text", "entity", "domains", "pinned", "supersedes"],
+        properties: {
+          id: { type: "string", description: "The temporary memory's id (f12, n7)." },
+          action: { type: "string", enum: ["promote", "supersede", "void", "keep"] },
+          text: {
+            type: "string",
+            description: "The final self-contained sentence. Empty to keep the current text.",
+          },
+          entity: { type: "string", description: "For a fact: its subject. Empty for a note." },
+          domains: stringArray("The domains it belongs to. Empty when it holds everywhere."),
+          pinned: {
+            type: "boolean",
+            description: "True only when the user said it holds from now on.",
+          },
+          supersedes: {
+            type: "string",
+            description: "For supersede: the id of the confirmed memory it replaces. Else empty.",
+          },
+        },
+      },
+    },
+    domains: {
+      type: "array",
+      description: "Domains to create or change. Leave out the ones that stay as they are.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "about", "aliases", "archived"],
+        properties: {
+          name: { type: "string" },
+          about: { type: "string", description: "One sentence: what this domain is about." },
+          aliases: stringArray("Other names the user uses for it."),
+          archived: { type: "boolean" },
+        },
+      },
+    },
+    bans: {
+      type: "array",
+      description: "Hard bans the user's own words ask for. Usually empty.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "target", "rule", "threadId", "messageId"],
+        properties: {
+          action: { type: "string", enum: ["open_url", "delete", "send", "pay"] },
+          target: {
+            type: "string",
+            description: "What it applies to, such as a site or a person.",
+          },
+          rule: { type: "string", description: "The user's words." },
+          threadId: { type: "string" },
+          messageId: { type: "string" },
+        },
+      },
+    },
+    liftBans: stringArray("Ids (b3) of bans the user's own words lifted."),
+    questions: stringArray("Questions for the user, in their language. Usually empty."),
+    receipt: {
+      type: "string",
+      description:
+        "One or two sentences for the user about what changed, in their language. Empty when nothing is news.",
+    },
+  },
+} as const;
+
+/** The skill step of the dream: suggestions for work done again and again without a skill. */
+export const BotSkillDreamResultSchema = Schema.Struct({
+  suggestions: Schema.Array(
+    Schema.Struct({
+      skill: SkillNameSchema,
+      action: Schema.Literals(["create", "update"]),
+      message: Schema.String,
+    }),
+  ).check(Schema.isMaxLength(3)),
+});
+export type BotSkillDreamResult = typeof BotSkillDreamResultSchema.Type;
+
+/** `BotSkillDreamResultSchema` as the JSON Schema the skill step's thread hands back. */
+export const BOT_SKILL_DREAM_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["suggestions"],
+  properties: {
+    suggestions: {
+      type: "array",
+      maxItems: 3,
+      description: "At most three. Empty when no repeated work lacks a skill.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["skill", "action", "message"],
+        properties: {
+          skill: {
+            type: "string",
+            description: "A lowercase hyphenated class-level name of two to five words.",
+          },
+          action: { type: "string", enum: ["create", "update"] },
+          message: {
+            type: "string",
+            description:
+              "One to three sentences in the user's language: the steps that keep repeating and why a skill helps.",
+          },
+        },
+      },
+    },
+  },
+} as const;
+
+/** `POST /api/bots/memory/<command>`; every command but `dreamNow` only reads. */
+export const BOT_MEMORY_ROUTE_PREFIX = `${BOT_API_PREFIX}/memory` as const;
+export const BOT_MEMORY_COMMANDS = {
+  list: "list",
+  search: "search",
+  source: "source",
+  dreamNow: "dreamNow",
+} as const;
+
+const MemoryRowFields = {
+  id: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  status: Schema.Literals(["temp", "active", "archived", "void"]),
+  pinned: Schema.Boolean,
+  uses: Schema.Int,
+  lastUsedAt: Schema.NullOr(Schema.String),
+  /** Null for a pinned row: it never cools. */
+  heat: Schema.NullOr(Schema.Number),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+};
+
+/** A fact or note as Settings shows it. */
+export const BotMemoryRowSchema = Schema.Union([
+  Schema.Struct({
+    ...MemoryRowFields,
+    kind: Schema.Literal("fact"),
+    entity: Schema.String,
+    source: Schema.Literals(["user", "inferred", "external"]),
+  }),
+  Schema.Struct({
+    ...MemoryRowFields,
+    kind: Schema.Literal("note"),
+    source: Schema.Literals(["user", "inferred"]),
+  }),
+]);
+export type BotMemoryRow = typeof BotMemoryRowSchema.Type;
+
+export const BotMemoryListResponseSchema = Schema.Struct({
+  facts: Schema.Array(BotMemoryRowSchema),
+  notes: Schema.Array(BotMemoryRowSchema),
+  domains: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      about: Schema.String,
+      aliases: Schema.Array(Schema.String),
+      archived: Schema.Boolean,
+      updatedAt: Schema.String,
+    }),
+  ),
+  bans: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      action: Schema.Literals(["open_url", "delete", "send", "pay"]),
+      target: Schema.String,
+      rule: Schema.String,
+      status: Schema.Literals(["active", "void"]),
+      createdAt: Schema.String,
+    }),
+  ),
+});
+export type BotMemoryListResponse = typeof BotMemoryListResponseSchema.Type;
+
+export const BotMemorySearchRequestSchema = Schema.Struct({ query: Schema.String });
+export const BotMemorySearchResponseSchema = Schema.Struct({
+  hits: Schema.Array(Schema.Struct({ id: Schema.String, line: Schema.String })),
+});
+export type BotMemorySearchResponse = typeof BotMemorySearchResponseSchema.Type;
+
+export const BotMemorySourceRequestSchema = Schema.Struct({
+  threadId: Schema.String,
+  messageId: Schema.String,
+});
+const SourceMessage = Schema.Struct({
+  id: Schema.String,
+  role: Schema.Literals(["user", "assistant"]),
+  createdBy: Schema.NullOr(Schema.Literals(["user", "agent"])),
+  text: Schema.String,
+});
+export const BotMemorySourceResponseSchema = Schema.Struct({
+  message: Schema.NullOr(SourceMessage),
+  neighbor: Schema.NullOr(SourceMessage),
+});
+export type BotMemorySourceResponse = typeof BotMemorySourceResponseSchema.Type;
+
+export const BotDreamNowResponseSchema = Schema.Struct({
+  started: Schema.Boolean,
+  reason: Schema.String,
+});
+export type BotDreamNowResponse = typeof BotDreamNowResponseSchema.Type;
+
 const { source: _source, ...reviewMemoryFields } = BotHandbackMemorySchema.fields;
 /** A memory a chat review hands back; it reads only the user's own words, so the source is the user. */
 export const BotReviewMemorySchema = Schema.Struct(reviewMemoryFields);

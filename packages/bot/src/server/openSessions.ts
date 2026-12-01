@@ -2,7 +2,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
-import { MAIN_BOT_ID, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
+import { MAIN_BOT_ID, isBackgroundThreadTitle } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -12,8 +12,7 @@ export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (
   const projectIds = [...homes.values()].flatMap((home) => home.projectId ?? []);
   const homeIds = new Set([...homes.values()].map((home) => home.homeThreadId));
   return (yield* deps.orchestration.readOpenSessions(projectIds)).filter(
-    (thread) =>
-      !homeIds.has(thread.threadId) && !thread.title.startsWith(SKILL_REVIEW_TITLE_PREFIX),
+    (thread) => !homeIds.has(thread.threadId) && !isBackgroundThreadTitle(thread.title),
   );
 });
 

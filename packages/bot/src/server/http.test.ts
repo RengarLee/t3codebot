@@ -11,6 +11,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 
 import {
   BOT_FILES_ROUTE_PREFIX,
+  BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
   BOT_INSTRUCTIONS_FILE,
@@ -241,6 +242,19 @@ describe("bot server module", () => {
             );
             expect(read.status).toBe(200);
             expect(JSON.stringify(await read.json())).not.toContain("pwned");
+
+            const memory = (command: string, token: string, body: unknown = {}) =>
+              handler(send(`${BOT_MEMORY_ROUTE_PREFIX}/${command}`, { token, body }));
+            expect((await memory("list", "reader")).status).toBe(200);
+            expect((await memory("dreamNow", "reader")).status).toBe(403);
+            expect((await memory("search", "reader", { query: "周报" })).status).toBe(200);
+            const list = await memory("list", "operator");
+            expect(list.status).toBe(200);
+            expect(await list.json()).toEqual({ facts: [], notes: [], domains: [], bans: [] });
+            const search = await memory("search", "operator", { query: "周报" });
+            expect(await search.json()).toEqual({ hits: [] });
+            expect((await memory("search", "operator", { nope: 1 })).status).toBe(400);
+            expect((await memory("forget", "operator")).status).toBe(404);
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );

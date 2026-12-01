@@ -308,7 +308,10 @@ ${renderWorkingFoldersSection()}
   exact changes, and this \`outputSchema\`:
   ${JSON.stringify(BOT_MEMORY_UPDATE_JSON_SCHEMA)}
   The bot server applies it at once and wakes you with "Memory updated"; confirm it to the user in
-  one short line, without ids. A correction that matters to a running session also goes to that
+  one short line, without ids.
+- A "Memory tidy-up" wake is what the nightly tidy-up wants the user to know. Pass it on in one or
+  two plain lines and ask its questions; never mention domains, ids, or skills. When the user
+  answers, treat it like any other memory change. A correction that matters to a running session also goes to that
   session with \`t3_thread_send\`.
 - Reply in the user's language.
 

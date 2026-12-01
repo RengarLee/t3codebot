@@ -12,6 +12,11 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE_PREFIX,
+  BotMemoryListResponseSchema,
+  BotMemorySearchResponseSchema,
+  BotMemorySourceResponseSchema,
+  BotDreamNowResponseSchema,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
   BotSessionReceiptsResponseSchema,
@@ -299,6 +304,36 @@ function postSkillCommand<A>(
     schema,
     options,
   );
+}
+
+export function listBotMemory(options?: BotApiClientOptions) {
+  return postCommand(`${BOT_MEMORY_ROUTE_PREFIX}/list`, {}, BotMemoryListResponseSchema, options);
+}
+
+export function searchBotMemory(query: string, options?: BotApiClientOptions) {
+  return postCommand(
+    `${BOT_MEMORY_ROUTE_PREFIX}/search`,
+    { query },
+    BotMemorySearchResponseSchema,
+    options,
+  );
+}
+
+export function readBotMemorySource(
+  threadId: string,
+  messageId: string,
+  options?: BotApiClientOptions,
+) {
+  return postCommand(
+    `${BOT_MEMORY_ROUTE_PREFIX}/source`,
+    { threadId, messageId },
+    BotMemorySourceResponseSchema,
+    options,
+  );
+}
+
+export function startBotDream(options?: BotApiClientOptions) {
+  return postCommand(`${BOT_MEMORY_ROUTE_PREFIX}/dreamNow`, {}, BotDreamNowResponseSchema, options);
 }
 
 function postFileCommand<A>(

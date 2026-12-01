@@ -71,9 +71,15 @@ export const ingestMemoryItems = Effect.fn("bot.memory.ingestItems")(function* (
 ) {
   if (items.length === 0) return [];
   const messages = (yield* deps.orchestration.readThreadMessages(threadId)) ?? [];
-  const rows = items.flatMap(
-    (item) => toTempItem(item, threadId, findQuotedMessage(messages, item.quote)) ?? [],
-  );
+  const rows = items.flatMap((item) => {
+    const candidates =
+      item.source === "user"
+        ? messages.filter((message) => message.role === "user" && message.createdBy === "user")
+        : messages;
+    const messageId = findQuotedMessage(candidates, item.quote);
+    if (item.source === "user" && messageId === null) return [];
+    return toTempItem(item, threadId, messageId) ?? [];
+  });
   return yield* deps.store.memory.insert(rows, now);
 });
 

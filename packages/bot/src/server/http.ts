@@ -15,6 +15,8 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
+  BOT_MEMORY_COMMANDS,
+  BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
   BotSessionReceiptsResponseSchema,
@@ -46,6 +48,8 @@ import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import { writeMemoryCli } from "./memoryCli.ts";
 import { exportMemory } from "./memoryExport.ts";
 import { importLegacyMemory } from "./memoryImport.ts";
+import { makeDream } from "./dream.ts";
+import { runMemoryCommand } from "./memoryCommands.ts";
 import { makeSkillReview } from "./skillReview.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -156,6 +160,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
 
     // Background review of chats; its timers and loop live as long as this layer.
     const skillReview = homeDeps === null ? undefined : yield* makeSkillReview(homeDeps);
+    const dream = homeDeps === null ? undefined : yield* makeDream(homeDeps);
 
     const skillDeps: SkillCommandDeps = {
       stateDir,
@@ -186,7 +191,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       );
       const notices = yield* makeHomeNoticeDelivery(homeDeps);
       yield* notices.start;
-      yield* startBotEventSyncWorker(homeDeps, skillReview, notices);
+      yield* startBotEventSyncWorker(homeDeps, skillReview, notices, dream);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))
@@ -453,6 +458,37 @@ export const botHttpRoutesLayer = Layer.unwrap(
       ),
     );
 
+    // POST /api/bots/memory/<command>: Settings reads memory; dreamNow starts the tidy-up.
+    const memoryRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      `${BOT_MEMORY_ROUTE_PREFIX}/*`,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const command = parseCommandParam(request.originalUrl, BOT_MEMORY_ROUTE_PREFIX);
+        if (command === null || !Object.values<string>(BOT_MEMORY_COMMANDS).includes(command)) {
+          return jsonError("Unknown memory command.", 404);
+        }
+        if (command === BOT_MEMORY_COMMANDS.dreamNow) yield* host.authorize(request, "operate");
+        const rawBody = yield* request.json.pipe(Effect.option);
+        if (rawBody._tag === "None") return jsonError("Invalid JSON request body.", 400);
+        return jsonOk(
+          yield* runMemoryCommand(
+            { store, orchestration: host.orchestration, dream },
+            command,
+            rawBody.value,
+          ),
+        );
+      }).pipe(
+        Effect.catchTags({
+          BotFileValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
+          BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotHostAuthError: (error) => Effect.succeed(jsonError(error.detail, error.status)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
     const scheduleRoute = (update: boolean) =>
       addAuthorizedRoute(
         "operate",
@@ -491,6 +527,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       profileRoute,
       skillsRoute,
       filesRoute,
+      memoryRoute,
     );
   }),
 );

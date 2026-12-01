@@ -21,6 +21,7 @@ const row = (item: {
   readonly domains?: ReadonlyArray<string>;
   readonly pinned?: boolean;
   readonly status?: "temp" | "active";
+  readonly source?: "user" | "inferred";
 }): NewMemoryItem =>
   ({
     kind: "note",
@@ -60,6 +61,7 @@ describe("memory export", () => {
             text: "周报 lives in 周报/2026.",
             domains: ["周报"],
           }),
+          row({ text: "The user may prefer tables.", source: "inferred" }),
         ],
         NOW,
       );
@@ -97,6 +99,7 @@ describe("memory export", () => {
       expect(agents).toContain("- 老王 owns the backend. `f1`");
       expect(agents).toContain("周报 (also: weekly): The weekly report for the boss.");
       expect(agents).not.toContain("A temporary guess.");
+      expect(agents).not.toContain("The user may prefer tables.");
       expect(agents).not.toContain("周报 goes out on Friday.");
       expect(agents.indexOf("Never open")).toBeLessThan(agents.indexOf("Call the user"));
       expect(agents.indexOf("Call the user")).toBeLessThan(agents.indexOf("老王 owns"));
