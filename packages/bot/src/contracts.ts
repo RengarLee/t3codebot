@@ -56,7 +56,7 @@ export const DEFAULT_BOT_CLIENT_PREFERENCES: BotClientPreferences = {
   botsBarEnabled: true,
 };
 
-/** The one bot the user talks to; every other bot is a background sub-bot. */
+/** The one bot the user talks to. */
 export const MAIN_BOT_ID = "main";
 
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
@@ -71,18 +71,11 @@ export function isHiddenBotWakeNotification(
   return item?.type === "notification" && item.detail === BOT_WAKE_NOTIFICATION_DETAIL;
 }
 
-export const BotRoleSchema = Schema.Literals(["main", "sub"]);
-export type BotRole = typeof BotRoleSchema.Type;
-
 export const BotSummarySchema = Schema.Struct({
   id: Schema.String,
-  role: BotRoleSchema,
   name: Schema.String,
   status: Schema.String,
   summary: Schema.String,
-  /** Kinds of work this bot owns and refuses; Bot routes by them. */
-  inScope: Schema.Array(Schema.String),
-  outOfScope: Schema.Array(Schema.String),
   /** Extra local folders this bot may read and work in directly, besides its own workspace. */
   workingFolders: Schema.Array(Schema.String),
   version: Schema.String,
@@ -128,7 +121,7 @@ export type BotUpdateWorkingFoldersResponse = typeof BotUpdateWorkingFoldersResp
 /** Omitted fields stay as they are. */
 export const BotUpdateProfileRequestSchema = Schema.Struct({
   name: Schema.optional(Schema.String),
-  /** One sentence on what the bot is for; Bot routes work to sub-bots by it. */
+  /** One sentence on what the bot is for. */
   summary: Schema.optional(Schema.String),
 });
 export type BotUpdateProfileRequest = typeof BotUpdateProfileRequestSchema.Type;
@@ -175,67 +168,8 @@ export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   },
 } as const;
 
-/** What a "Create sub-bot" session hands back; the bot server builds the sub-bot from it. */
-export const BotSubBotSpecSchema = Schema.Struct({
-  name: Schema.String,
-  summary: Schema.String,
-  inScope: Schema.Array(Schema.String),
-  outOfScope: Schema.Array(Schema.String),
-  instructions: Schema.optional(Schema.String),
-  projects: Schema.Array(Schema.String),
-  workingFolders: Schema.optional(Schema.Array(Schema.String)),
-});
-export type BotSubBotSpec = typeof BotSubBotSpecSchema.Type;
-
-/** `BotSubBotSpecSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
-export const BOT_SUB_BOT_SPEC_JSON_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: [
-    "name",
-    "summary",
-    "inScope",
-    "outOfScope",
-    "instructions",
-    "projects",
-    "workingFolders",
-  ],
-  properties: {
-    name: { type: "string", description: "Short display name, unique among sub-bots." },
-    summary: { type: "string", description: "One sentence: what this sub-bot is for." },
-    inScope: {
-      type: "array",
-      items: { type: "string" },
-      description: "2-5 short phrases of work it owns, split by workflow (used for Home routing).",
-    },
-    outOfScope: {
-      type: "array",
-      items: { type: "string" },
-      description: "Short phrases of work it must not take, and where that work goes instead.",
-    },
-    instructions: {
-      type: "string",
-      description:
-        "Concise standing instructions for this sub-bot's role, tone, and boundaries in the user's language (no generic boilerplate). When workingFolders already contain project docs, defer to them instead of inventing a conflicting syllabus. Empty when unnecessary.",
-    },
-    projects: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "Absolute folder paths of the projects it may hand code work to. Empty when it does no code work.",
-    },
-    workingFolders: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "Absolute local folder paths the user explicitly approved this sub-bot to read and work in directly. Empty when none were requested.",
-    },
-  },
-} as const;
-
 /** What an "Update working folders" session hands back; the bot server validates and applies it. */
 export const BotWorkingFoldersUpdateSchema = Schema.Struct({
-  botId: Schema.String,
   add: Schema.Array(Schema.String),
   remove: Schema.Array(Schema.String),
 });
@@ -245,12 +179,8 @@ export type BotWorkingFoldersUpdate = typeof BotWorkingFoldersUpdateSchema.Type;
 export const BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["botId", "add", "remove"],
+  required: ["add", "remove"],
   properties: {
-    botId: {
-      type: "string",
-      description: 'Target bot id ("main" for Bot itself, or the sub-bot botId from the roster).',
-    },
     add: {
       type: "array",
       items: { type: "string" },

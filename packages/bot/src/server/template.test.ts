@@ -1,11 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import {
-  renderBotFiles,
-  renderMainBotInstructions,
-  renderSubBotInstructions,
-  type BotStandingNotes,
-} from "./template.ts";
+import { renderBotFiles, renderMainBotInstructions, type BotStandingNotes } from "./template.ts";
 
 const skillRoots = {
   botId: "tutor",
@@ -26,9 +21,6 @@ describe("bot prompt templates", () => {
         id: "tutor",
         name: "English Tutor",
         summary: "Helps with daily English lessons.",
-        inScope: ["Daily lessons"],
-        outOfScope: ["Coding"],
-        projects: [],
         workingFolders: [],
         createdAt: "2026-11-27T00:00:00.000Z",
       }),
@@ -44,10 +36,7 @@ describe("bot prompt templates", () => {
         id: "tutor",
         name: "English Tutor",
         summary: "Helps with daily English lessons.",
-        inScope: ["Daily lessons"],
-        outOfScope: ["Coding"],
         instructions: "Teach like a patient private tutor.",
-        projects: [],
         workingFolders: [],
         createdAt: "2026-11-27T00:00:00.000Z",
       }),
@@ -57,7 +46,7 @@ describe("bot prompt templates", () => {
   });
 
   it("compiles system boundaries, natural style, and faithful Home dispatch without boilerplate blocks", () => {
-    const main = renderMainBotInstructions([], skillRoots, emptyNotes);
+    const main = renderMainBotInstructions(skillRoots, emptyNotes);
     expect(main).toContain("## Custom instructions and memory");
     expect(main).not.toContain("<instructions>");
     expect(main).not.toContain("<persona>");
@@ -67,25 +56,15 @@ describe("bot prompt templates", () => {
     expect(main).toContain("write one brief plain line before your first tool call");
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
     expect(main).toContain("Do not invent unasked progress recaps");
-    expect(main).toContain("defer to\nthose docs instead of inventing a conflicting syllabus");
+    expect(main.toLowerCase()).not.toContain("sub-bot");
   });
 
   it("injects custom instructions when present and keeps natural response style and system boundaries", () => {
-    const sub = renderSubBotInstructions(
-      {
-        name: "English Tutor",
-        summary: "Helps with daily English lessons.",
-        inScope: ["Daily lessons"],
-        outOfScope: ["Coding"],
-      },
-      [],
-      skillRoots,
-      {
-        instructions: "Teach in plain, friendly sentences.",
-        user: "",
-        memory: "",
-      },
-    );
+    const sub = renderMainBotInstructions(skillRoots, {
+      instructions: "Teach in plain, friendly sentences.",
+      user: "",
+      memory: "",
+    });
 
     expect(sub).toContain("## Custom instructions and memory");
     expect(sub).toContain("<instructions>\nTeach in plain, friendly sentences.\n</instructions>");

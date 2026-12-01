@@ -43,10 +43,7 @@ export interface BotCreateInput {
   readonly summary?: string | undefined;
   /** Fixed directory and id; a random UUID otherwise. */
   readonly id?: string | undefined;
-  readonly inScope?: ReadonlyArray<string> | undefined;
-  readonly outOfScope?: ReadonlyArray<string> | undefined;
   readonly instructions?: string | undefined;
-  readonly projects?: ReadonlyArray<string> | undefined;
   readonly workingFolders?: ReadonlyArray<string> | undefined;
 }
 
@@ -57,9 +54,6 @@ export interface ParsedBotYaml {
   readonly summary?: string;
   readonly version?: string;
   readonly sessionMode?: string;
-  readonly inScope?: ReadonlyArray<string>;
-  readonly outOfScope?: ReadonlyArray<string>;
-  readonly projects?: ReadonlyArray<string>;
   readonly workingFolders?: ReadonlyArray<string>;
 }
 
@@ -100,9 +94,6 @@ export function parseBotYaml(source: string): ParsedBotYaml {
     summary?: string;
     version?: string;
     sessionMode?: string;
-    inScope?: ReadonlyArray<string>;
-    outOfScope?: ReadonlyArray<string>;
-    projects?: ReadonlyArray<string>;
     workingFolders?: ReadonlyArray<string>;
   } = {};
   let inRuntime = false;
@@ -117,18 +108,10 @@ export function parseBotYaml(source: string): ParsedBotYaml {
       const match = /^([a-zA-Z0-9_]+)\s*:\s*(.*)$/.exec(trimmed);
       if (!match) continue;
       const key = match[1];
-      if (
-        key === "in_scope" ||
-        key === "out_of_scope" ||
-        key === "projects" ||
-        key === "working_folders"
-      ) {
+      if (key === "working_folders") {
         const list = decodeStringList((match[2] ?? "").trim());
         if (list._tag === "Some") {
-          if (key === "in_scope") result.inScope = list.value;
-          else if (key === "out_of_scope") result.outOfScope = list.value;
-          else if (key === "projects") result.projects = list.value;
-          else result.workingFolders = list.value;
+          result.workingFolders = list.value;
         }
         continue;
       }
@@ -241,12 +224,9 @@ export const listBotsInDirectory = Effect.fn("bot.listBotsInDirectory")(function
     const skillsCount = yield* countBotLocalSkills(botDir);
     bots.push({
       id,
-      role: id === MAIN_BOT_ID ? "main" : "sub",
       name: parsed.name?.trim() || entry,
       status: parsed.status?.trim() || "draft",
       summary: parsed.summary?.trim() || "",
-      inScope: parsed.inScope ?? [],
-      outOfScope: parsed.outOfScope ?? [],
       workingFolders: parsed.workingFolders ?? [],
       version: parsed.version?.trim() || "0.1.0",
       sessionMode: parsed.sessionMode?.trim() || "fresh_per_run",
@@ -304,10 +284,7 @@ export const createBotInStateDir = Effect.fn("bot.createInStateDir")(function* (
     id: botId,
     name,
     summary: input.summary?.trim() ?? "",
-    inScope: input.inScope ?? [],
-    outOfScope: input.outOfScope ?? [],
     instructions: input.instructions,
-    projects: input.projects ?? [],
     workingFolders: input.workingFolders ?? [],
     createdAt: DateTime.formatIso(yield* DateTime.now),
   });
@@ -343,14 +320,9 @@ export const writeFileIfChanged = Effect.fn("bot.writeFileIfChanged")(function* 
   );
 });
 
-/** Sub-bots Bot may route to: active and already given their own T3 project. */
-export function routableSubBots(bots: ReadonlyArray<BotSummary>): ReadonlyArray<BotSummary> {
-  return bots.filter((bot) => bot.role === "sub" && bot.status === "active" && bot.projectId);
-}
-
 /**
  * The main bot is created on first use so the user always has one to open. Its `AGENTS.md` is
- * bot-managed and regenerated, so the roster stays in step with the sub-bots on disk.
+ * bot-managed and regenerated from its custom instructions and memory.
  */
 export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* (
   stateDir: string,
@@ -367,11 +339,7 @@ export const ensureMainBotInStateDir = Effect.fn("bot.ensureMainBot")(function* 
     }));
   yield* writeFileIfChanged(
     path.join(main.path, "workspace", "AGENTS.md"),
-    renderMainBotInstructions(
-      routableSubBots(bots),
-      botSkillRoots(path, main),
-      yield* readStandingNotes(main.path),
-    ),
+    renderMainBotInstructions(botSkillRoots(path, main), yield* readStandingNotes(main.path)),
   );
   const sessionLog = path.join(main.path, "workspace", "SESSIONS.md");
   if (!(yield* isFile(sessionLog))) yield* writeFileIfChanged(sessionLog, renderSessionLog([]));
