@@ -14,7 +14,6 @@ import {
 } from "../contracts.ts";
 import { BotNotFoundError, ensureBotProject, type BotHomeDeps } from "./home.ts";
 import type { BotHostTrackedFolder } from "./host.ts";
-import { refreshSubBotInstructions } from "./instructions.ts";
 import {
   BotCreateIoError,
   ensureMainBotInStateDir,
@@ -212,9 +211,6 @@ export const updateBotWorkingFolders = Effect.fn("bot.workingFolders.update")(fu
   yield* writeFileIfChanged(yamlPath, nextYaml);
 
   const refreshedHomes = yield* deps.store.getHomesByBot();
-  if (bot.id !== MAIN_BOT_ID) {
-    yield* refreshSubBotInstructions(deps, { ...bot, workingFolders });
-  }
   yield* ensureMainBotInStateDir(deps.stateDir, refreshedHomes);
 
   const updated = (yield* listStateDirBots(deps.stateDir, refreshedHomes)).bots.find(
@@ -235,12 +231,6 @@ export const applyBotWorkingFoldersUpdate = Effect.fn("bot.workingFolders.applyU
   update: BotWorkingFoldersUpdate,
 ) {
   const path = yield* Path.Path;
-  const targetKey = update.botId.trim();
-  if (targetKey.length === 0) {
-    return yield* new BotWorkingFoldersValidationError({
-      detail: "Target botId is required.",
-    });
-  }
   if (update.add.length === 0 && update.remove.length === 0) {
     return yield* new BotWorkingFoldersValidationError({
       detail: "Specify at least one folder to add or remove.",
@@ -249,16 +239,9 @@ export const applyBotWorkingFoldersUpdate = Effect.fn("bot.workingFolders.applyU
 
   const homes = yield* deps.store.getHomesByBot();
   const { bots } = yield* listStateDirBots(deps.stateDir, homes);
-  const bot =
-    bots.find((candidate) => candidate.id === targetKey) ??
-    bots.find((candidate) => candidate.projectId === targetKey) ??
-    (() => {
-      const lower = targetKey.toLowerCase();
-      const byName = bots.filter((candidate) => candidate.name.toLowerCase() === lower);
-      return byName.length === 1 ? byName[0] : undefined;
-    })();
+  const bot = bots.find((candidate) => candidate.id === MAIN_BOT_ID);
   if (bot === undefined) {
-    return yield* new BotNotFoundError({ botId: targetKey });
+    return yield* new BotNotFoundError({ botId: MAIN_BOT_ID });
   }
 
   const removeKeys = new Set<string>();

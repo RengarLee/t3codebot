@@ -662,17 +662,15 @@ describe("bot shared skills", () => {
         expect(sharedClash._tag).toBe("SkillValidationError");
         expect(yield* fs.exists(path.join(roots.helper, "demo"))).toBe(false);
 
-        // Both bots' instructions name the same shared folder.
+        // The main bot's instructions name the shared folder.
         yield* refreshBotsForSkills({ stateDir, store, orchestration: deps.orchestration });
         yield* ensureMainBotInStateDir(stateDir, yield* store.getHomesByBot());
-        for (const botId of [MAIN_BOT_ID, "helper"]) {
-          const agents = yield* fs.readFileString(
-            path.join(stateDir, "bots", botId, "workspace", "AGENTS.md"),
-          );
-          expect(agents).toContain(roots.shared);
-          expect(agents).toContain("skill-improver");
-          expect(agents).toContain("Skills change only with the user's OK");
-        }
+        const agents = yield* fs.readFileString(
+          path.join(stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md"),
+        );
+        expect(agents).toContain(roots.shared);
+        expect(agents).toContain("skill-improver");
+        expect(agents).toContain("Skills change only with the user's OK");
 
         // A run ending in either bot's project records an edit to the shared folder.
         yield* putInbox(roots.shared, "c-1", change("demo", { botId: "helper" }));
@@ -743,14 +741,11 @@ describe("bot shared skills", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
-  it.effect("grants every bot's project both skill folders and refreshes existing sub-bots", () =>
+  it.effect("grants every bot's project both skill folders", () =>
     Effect.gen(function* () {
-      const { deps, roots, fs, path, stateDir, store, synced, helper } = yield* setup;
-      const stale = path.join(helper.path, "workspace", "AGENTS.md");
-      yield* fs.writeFileString(stale, "# Helper\n\nOld instructions.\n");
+      const { deps, roots, stateDir, store, synced } = yield* setup;
 
       yield* refreshBotsForSkills({ stateDir, store, orchestration: deps.orchestration });
-      expect(yield* fs.readFileString(stale)).toContain(roots.shared);
       expect(synced.map((s) => [s.projectId, s.folders.map((f) => f.path)])).toEqual([
         ["p-helper", [roots.shared, roots.helper]],
         ["p-main", [roots.shared, roots.main]],

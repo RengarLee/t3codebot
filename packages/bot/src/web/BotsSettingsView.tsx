@@ -383,9 +383,6 @@ function BotDetailView({
           <BotGlyph main={isMain} />
           <div className="flex min-w-0 items-center gap-2">
             <h2 className="truncate text-base font-semibold text-foreground">{bot.name}</h2>
-            <span className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 text-xs leading-none font-medium text-muted-foreground">
-              {isMain ? t("bots.role.main") : t("bots.role.sub")}
-            </span>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -732,9 +729,6 @@ export function BotsSettingsView({
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-center gap-2">
                     <span className="truncate text-sm font-medium text-foreground">{bot.name}</span>
-                    <span className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 text-xs leading-none font-medium text-muted-foreground">
-                      {isMain ? t("bots.role.main") : t("bots.role.sub")}
-                    </span>
                     {bot.workingFolders.length > 0 ? (
                       <span className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 font-mono text-xs leading-none text-muted-foreground">
                         {bot.workingFolders.length}

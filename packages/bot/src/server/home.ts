@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import type { BotSummary } from "../contracts.ts";
+import { MAIN_BOT_ID, type BotSummary } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
 import { listStateDirBots } from "./registry.ts";
@@ -75,7 +75,7 @@ export const ensureBotHome = Effect.fn("bot.home.ensure")(function* (
 
   const launched = yield* deps.orchestration.launchThread({
     projectId,
-    title: bot.role === "main" ? "Home" : `${bot.name} Home`,
+    title: bot.id === MAIN_BOT_ID ? "Home" : `${bot.name} Home`,
   });
   return yield* deps.store.upsertHome(bot.id, {
     homeThreadId: launched.threadId,

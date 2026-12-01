@@ -42,13 +42,10 @@ function resetFixture() {
   currentBots = [
     {
       id: "main",
-      role: "main",
       name: "Bot",
       status: "active",
       summary: "Main bot",
-      inScope: [],
-      outOfScope: [],
-      workingFolders: [],
+      workingFolders: ["/work/notes"],
       version: "0.1.0",
       sessionMode: "fresh_per_run",
       skillsCount: 0,
@@ -56,26 +53,10 @@ function resetFixture() {
       projectId: "proj-main",
       homeThreadId: "home-main",
     },
-    {
-      id: "sub-1",
-      role: "sub",
-      name: "Researcher",
-      status: "active",
-      summary: "Reads docs and summarizes.",
-      inScope: ["research"],
-      outOfScope: [],
-      workingFolders: ["/work/notes"],
-      version: "0.1.0",
-      sessionMode: "fresh_per_run",
-      skillsCount: 0,
-      path: "/state/bots/sub-1",
-      projectId: "proj-sub-1",
-      homeThreadId: null,
-    },
   ];
 }
 
-it("lists bots like Projects, opens bot details, renames, adds via dialog, and removes folders", async () => {
+it("lists the bot, opens its details, renames, adds via dialog, and removes folders", async () => {
   resetFixture();
   const view = () => (
     <BotsSettingsView locale="en" httpBaseUrl="http://127.0.0.1:3773" onOpenThread={() => {}} />
@@ -83,7 +64,6 @@ it("lists bots like Projects, opens bot details, renames, adds via dialog, and r
 
   await using screen = await render(view());
   await expect.element(screen.getByTestId("settings-bot-row-main")).toBeVisible();
-  await expect.element(screen.getByTestId("settings-bot-row-sub-1")).toBeVisible();
 
   await screen.getByTestId("settings-bot-row-main").click();
   await expect.element(screen.getByTestId("bot-detail-main")).toBeVisible();
@@ -101,18 +81,18 @@ it("lists bots like Projects, opens bot details, renames, adds via dialog, and r
   // Add folder via dialog
   await screen.getByTestId("bot-folder-input").fill("/work/reports");
   await screen.getByTestId("bot-folder-submit").click();
-  expect(updateWorkingFoldersMock).toHaveBeenCalledWith("main", ["/work/reports"], {
+  expect(updateWorkingFoldersMock).toHaveBeenCalledWith("main", ["/work/notes", "/work/reports"], {
     httpBaseUrl: "http://127.0.0.1:3773",
   });
 
   await screen.rerender(view());
   await expect.element(screen.getByText("/work/reports")).toBeVisible();
 
-  // Back to list and open sub-bot detail to remove an existing folder
+  // Back to the list and reopen the bot to remove an existing folder
   await screen.getByTestId("bot-detail-back").click();
-  await screen.getByTestId("settings-bot-row-sub-1").click();
+  await screen.getByTestId("settings-bot-row-main").click();
   await screen.getByRole("button", { name: "Remove notes" }).click();
-  expect(updateWorkingFoldersMock).toHaveBeenLastCalledWith("sub-1", [], {
+  expect(updateWorkingFoldersMock).toHaveBeenLastCalledWith("main", ["/work/reports"], {
     httpBaseUrl: "http://127.0.0.1:3773",
   });
 });

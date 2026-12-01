@@ -5,12 +5,9 @@ vi.mock(import("@t3tools/bot/web/botList"), () => ({
   useBotList: (url: string | null | undefined) => [
     {
       id: "bot",
-      role: "sub" as const,
       name: url === "remote" ? "Remote reviewer" : "Local reviewer",
       status: "active",
       summary: "",
-      inScope: [],
-      outOfScope: [],
       workingFolders: [],
       version: "1",
       sessionMode: "session",

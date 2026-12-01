@@ -22,7 +22,6 @@ import type {
   BotHostThreadLifecycleEvent,
   BotHostThreadMessage,
 } from "./host.ts";
-import { refreshBotsForSkills } from "./instructions.ts";
 import { createBotInStateDir, ensureMainBotInStateDir } from "./registry.ts";
 import { makeSkillReview, type SkillReviewPolicy } from "./skillReview.ts";
 
@@ -172,7 +171,7 @@ const setup = Effect.fn("test.setup")(function* (
 });
 
 describe("cross-session standing memory", () => {
-  it.effect("shares a reviewed preference with another bot and removes it after restore", () =>
+  it.effect("shows a reviewed preference to the bot and removes it after restore", () =>
     Effect.gen(function* () {
       const fixture = yield* setup();
       fixture.addChat("t1", [
@@ -185,33 +184,32 @@ describe("cross-session standing memory", () => {
         memory: [{ op: "add", scope: "user", old: "", text: "Prefers Chinese responses." }],
       });
       yield* fixture.review.idle;
-      yield* createBotInStateDir(fixture.stateDir, { name: "Reader", id: "reader" });
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const agents = path.join(fixture.stateDir, "bots", "reader", "workspace", "AGENTS.md");
+      const agents = path.join(fixture.stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md");
       const reopened = yield* openBotStore(fixture.sqlitePath);
-      yield* refreshBotsForSkills({ stateDir: fixture.stateDir, store: reopened });
+      yield* ensureMainBotInStateDir(fixture.stateDir);
       expect(yield* fs.readFileString(agents)).toContain("Prefers Chinese responses.");
       const revisions = yield* reopened.listMemoryRevisions("shared", 50);
       const original = revisions.find((entry) => entry.content === "");
       if (!original) throw new Error("Missing initial revision");
-      const current = yield* fixture.botFiles.read("reader", "USER.md");
+      const current = yield* fixture.botFiles.read(MAIN_BOT_ID, "USER.md");
       yield* fixture.botFiles.command("restore", {
-        botId: "reader",
+        botId: MAIN_BOT_ID,
         path: "USER.md",
         expectedVersion: current.version,
         revision: original.revision,
       });
-      yield* refreshBotsForSkills({ stateDir: fixture.stateDir, store: reopened });
+      yield* ensureMainBotInStateDir(fixture.stateDir);
       expect(yield* fs.readFileString(agents)).not.toContain("Prefers Chinese responses.");
       fixture.addChat("t1", [
         { id: "pref2", role: "user", createdBy: "user", text: "Always answer in Chinese." },
       ]);
       yield* fixture.completeRuns("t1", 10);
       yield* fixture.nextLaunch;
-      const restored = yield* fixture.botFiles.read("reader", "USER.md");
+      const restored = yield* fixture.botFiles.read(MAIN_BOT_ID, "USER.md");
       yield* fixture.botFiles.command("save", {
-        botId: "reader",
+        botId: MAIN_BOT_ID,
         path: "USER.md",
         expectedVersion: restored.version,
         content: "- Prefers French responses.\n",
@@ -221,7 +219,7 @@ describe("cross-session standing memory", () => {
         memory: [{ op: "add", scope: "user", old: "", text: "Prefers Chinese responses." }],
       });
       yield* fixture.review.idle;
-      yield* refreshBotsForSkills({ stateDir: fixture.stateDir, store: reopened });
+      yield* ensureMainBotInStateDir(fixture.stateDir);
       expect(yield* fs.readFileString(agents)).toContain("Prefers French responses.");
       expect(yield* fs.readFileString(agents)).not.toContain("Prefers Chinese responses.");
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

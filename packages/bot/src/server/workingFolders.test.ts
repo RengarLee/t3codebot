@@ -15,7 +15,6 @@ import {
   type BotHostSyncProjectFoldersInput,
 } from "./host.ts";
 import {
-  createBotInStateDir,
   ensureMainBotInStateDir,
   listStateDirBots,
   parseBotYaml,
@@ -149,30 +148,6 @@ describe("bot working folders", () => {
         );
         expect(cleared.workingFolders).toEqual([]);
         expect(yield* fs.readFileString(mainAgentsPath)).toContain("<workspace_folders>");
-
-        // Sub-bot keeps its code projects table while keeping local working folder paths out of AGENTS.md.
-        const sub = yield* createBotInStateDir(stateDir, {
-          name: "Editor",
-          summary: "Edits drafts and docs.",
-          projects: [repoDir],
-        });
-        const updatedSub = yield* updateBotWorkingFolders(
-          { stateDir, store, orchestration: host.orchestration },
-          sub.id,
-          [reportsDir],
-        );
-        expect(updatedSub.workingFolders).toEqual([reportsDir]);
-        const subAgents = yield* fs.readFileString(path.join(sub.path, "workspace", "AGENTS.md"));
-        expect(subAgents).toContain("<workspace_folders>");
-        expect(subAgents).not.toContain(reportsDir);
-        expect(subAgents).toContain(`| ${repoDir} |`);
-        expect(subAgents).not.toContain("Settings → Bots");
-        const rosterAgents = yield* fs.readFileString(mainAgentsPath);
-        expect(rosterAgents).not.toContain(reportsDir);
-        expect(rosterAgents).not.toContain("Settings → Bots");
-        expect(subAgents).toContain(path.join(stateDir, "bots", "_shared", "skills"));
-        expect(subAgents).toContain(path.join(sub.path, "skills"));
-        expect(subAgents).toContain(`your bot id is \`${sub.id}\``);
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -191,24 +166,18 @@ describe("bot working folders", () => {
       yield* fs.makeDirectory(listeningDir, { recursive: true });
 
       yield* ensureMainBotInStateDir(stateDir);
-      const tutor = yield* createBotInStateDir(stateDir, {
-        name: "英语教练",
-        summary: "Helps practice English.",
-        workingFolders: [grammarDir],
-      });
-      yield* store.upsertHome(tutor.id, { homeThreadId: null, projectId: "proj-tutor" });
+      yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: null, projectId: "proj-main" });
 
-      // Adding a new folder by botId keeps existing working folders intact.
+      // Adding a new folder keeps existing working folders intact.
+      yield* applyBotWorkingFoldersUpdate(deps, { add: [grammarDir], remove: [] });
       const added = yield* applyBotWorkingFoldersUpdate(deps, {
-        botId: tutor.id,
         add: [listeningDir],
         remove: [],
       });
       expect(added.workingFolders).toEqual([grammarDir, listeningDir]);
 
-      // Removing a folder by display name removes only that entry.
+      // Removing a folder removes only that entry.
       const removed = yield* applyBotWorkingFoldersUpdate(deps, {
-        botId: "英语教练",
         add: [],
         remove: [grammarDir],
       });
@@ -216,13 +185,12 @@ describe("bot working folders", () => {
 
       // Empty delta and missing folder fail validation without mutating stored folders.
       const emptyDeltaErr = yield* Effect.flip(
-        applyBotWorkingFoldersUpdate(deps, { botId: tutor.id, add: [], remove: [] }),
+        applyBotWorkingFoldersUpdate(deps, { add: [], remove: [] }),
       );
       expect(emptyDeltaErr._tag).toBe("BotWorkingFoldersValidationError");
 
       const missingDirErr = yield* Effect.flip(
         applyBotWorkingFoldersUpdate(deps, {
-          botId: tutor.id,
           add: [path.join(stateDir, "missing-folder")],
           remove: [],
         }),
@@ -230,7 +198,7 @@ describe("bot working folders", () => {
       expect(missingDirErr._tag).toBe("BotWorkingFoldersValidationError");
 
       const listed = yield* listStateDirBots(stateDir, yield* store.getHomesByBot());
-      expect(listed.bots.find((bot) => bot.id === tutor.id)?.workingFolders).toEqual([
+      expect(listed.bots.find((bot) => bot.id === MAIN_BOT_ID)?.workingFolders).toEqual([
         listeningDir,
       ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

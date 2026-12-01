@@ -1,10 +1,5 @@
 import { configureBotHttpAuthorization } from "@t3tools/bot/web/apiClient";
-import {
-  useBotList,
-  useBotReceipts,
-  useBotProjectIds,
-  useReloadBotListOnNewProjects,
-} from "@t3tools/bot/web/botList";
+import { useBotList, useBotReceipts, useBotProjectIds } from "@t3tools/bot/web/botList";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { useBotClientPreferences } from "@t3tools/bot/web/preferences";
 import { SidebarMainBotEntry } from "@t3tools/bot/web/SidebarMainBotEntry";
@@ -242,10 +237,6 @@ export function useThreadsWithoutBotSessions<
   const environmentId = usePrimaryEnvironmentId();
   const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const botProjectIds = useBotProjectIds(httpBaseUrl);
-  useReloadBotListOnNewProjects(
-    httpBaseUrl,
-    threads.map((thread) => thread.projectId),
-  );
   if (botProjectIds.size === 0) return threads;
   return threads.filter(
     (thread) => thread.environmentId !== environmentId || !botProjectIds.has(thread.projectId),

@@ -17,14 +17,10 @@ describe("bot session interaction", () => {
     expect(isBotTicketSnoozed(thread, Date.parse(at(20)))).toBe(false);
   });
 
-  it("identifies one-off and sub-bot sessions while excluding Home", () => {
-    const bots = [
-      { projectId: "proj-main", homeThreadId: "thread-home" },
-      { projectId: "proj-sub", homeThreadId: null },
-    ];
+  it("identifies bot sessions while excluding Home", () => {
+    const bots = [{ projectId: "proj-main", homeThreadId: "thread-home" }];
     expect(isBotSessionThread(bots, "proj-main", "thread-home")).toBe(false);
     expect(isBotSessionThread(bots, "proj-main", "thread-oneoff")).toBe(true);
-    expect(isBotSessionThread(bots, "proj-sub", "thread-sub-session")).toBe(true);
     expect(isBotSessionThread(bots, "proj-other", "thread-normal")).toBe(false);
     expect(isBotSessionThread(bots, null, "thread-normal")).toBe(false);
   });
