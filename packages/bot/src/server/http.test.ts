@@ -198,6 +198,7 @@ describe("bot server module", () => {
           Layer.succeed(BotServerHost, {
             stateDir,
             authorize,
+            readHomeBanEvidence: () => Effect.die("unused"),
             registerToolGuard: () => Effect.void,
             postNotice: () => Effect.void,
           }),

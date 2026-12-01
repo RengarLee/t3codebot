@@ -4,14 +4,16 @@ import * as NodeSqlite from "node:sqlite";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
 import { MAIN_BOT_ID } from "../contracts.ts";
-import { syncHomeBans, checkBotPermission, type BanPolicyDeps } from "./banPolicy.ts";
+import { makeBanPolicy, type BanPolicyDeps } from "./banPolicy.ts";
 import { openBotStore } from "./db.ts";
 import type { BotHostThreadMessage } from "./host.ts";
 import { ensureMainBotInStateDir } from "./registry.ts";
@@ -29,19 +31,29 @@ const makeFixture = Effect.gen(function* () {
     [];
   const chats = new Map<string, ReadonlyArray<BotHostThreadMessage>>();
   chats.set("home", []);
+  const cursors: Array<number | null> = [];
+  let failRefresh = false;
   const deps: BanPolicyDeps = {
     store,
     lock: yield* Semaphore.make(1),
-    orchestration: {
-      readThreadMessages: (threadId) => Effect.succeed(chats.get(threadId) ?? null),
-    },
+    readEvidence: (threadId, after) =>
+      Effect.sync(() => {
+        cursors.push(after);
+        const messages = chats.get(threadId);
+        if (!messages) throw new Error("No Home thread");
+        return {
+          cursor: messages.length,
+          messages: messages
+            .slice(after ?? 0)
+            .filter((m) => m.createdBy === "user" && m.role === "user"),
+        };
+      }),
     postNotice: (notice) => Effect.sync(() => void notices.push(notice)),
-    refreshInstructions: ensureMainBotInStateDir(stateDir, store).pipe(
-      Effect.asVoid,
-      Effect.orDie,
-      Effect.provide(services),
-    ),
+    refreshInstructions: Effect.suspend(() =>
+      failRefresh ? Effect.die(new Error("file busy")) : ensureMainBotInStateDir(stateDir, store),
+    ).pipe(Effect.asVoid, Effect.orDie, Effect.provide(services)),
   };
+  const policy = makeBanPolicy(deps);
   yield* deps.refreshInstructions;
   const agents = path.join(stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md");
   const ledger = () => {
@@ -53,8 +65,14 @@ const makeFixture = Effect.gen(function* () {
     }
   };
   return {
-    store,
     deps,
+    store,
+    policy,
+    cursors,
+    lock: deps.lock,
+    setRefreshFailure: (fail: boolean) => {
+      failRefresh = fail;
+    },
     notices,
     chats,
     ledger,
@@ -65,7 +83,7 @@ const makeFixture = Effect.gen(function* () {
         if (!messages.some((message) => message.id === messageId)) {
           chats.set(threadId, [...messages, userSays(messageId, text)]);
         }
-        yield* syncHomeBans(deps, threadId);
+        yield* policy.syncHomeBans(threadId);
       }),
   };
 });
@@ -78,6 +96,79 @@ const userSays = (id: string, text: string): BotHostThreadMessage => ({
 });
 
 describe("website bans from the user's Home words", () => {
+  it.effect("retries publishing the committed ledger after a failed instruction refresh", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture;
+      yield* fixture.say("home", "m1", "Never open example.com");
+      fixture.setRefreshFailure(true);
+      expect((yield* Effect.exit(fixture.say("home", "m2", "unblock example.com")))._tag).toBe(
+        "Failure",
+      );
+      expect(fixture.ledger()).toEqual([
+        { target: "example.com", action: "open_url", status: "void" },
+      ]);
+      expect(yield* fixture.readAgents).toContain("## Hard bans");
+      fixture.setRefreshFailure(false);
+      yield* fixture.policy.syncHomeBans("home");
+      expect(yield* fixture.readAgents).not.toContain("## Hard bans");
+      expect(fixture.notices).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect(
+    "checks an unchanged Home without waiting for the reconciliation lock or rereading history",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture;
+        yield* fixture.say("home", "m1", "Never open example.com");
+        const check = fixture.policy.checkBotPermission({
+          threadId: "session",
+          projectId: "bot-project",
+          provider: "codex",
+        });
+        expect(yield* fixture.lock.withPermit(check)).not.toBeNull();
+        expect(fixture.cursors).toEqual([null, 1]);
+        yield* fixture.say("home", "m2", "unblock example.com");
+        expect(yield* check).toBeNull();
+        expect(fixture.cursors).toEqual([null, 1, 1, 2]);
+      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("discards an in-flight evidence read after a newer decision is reconciled", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture;
+      const captured = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      let pauseNextRead = false;
+      const policy = makeBanPolicy({
+        ...fixture.deps,
+        readEvidence: (threadId, after) =>
+          Effect.gen(function* () {
+            const evidence = yield* fixture.deps.readEvidence(threadId, after);
+            if (pauseNextRead) {
+              pauseNextRead = false;
+              yield* Deferred.succeed(captured, undefined);
+              yield* Deferred.await(resume);
+            }
+            return evidence;
+          }),
+      });
+      yield* policy.syncHomeBans("home");
+      const ban = userSays("m1", "Never open example.com");
+      fixture.chats.set("home", [ban]);
+      pauseNextRead = true;
+      const earlier = yield* policy.syncHomeBans("home").pipe(Effect.forkChild);
+      yield* Deferred.await(captured);
+      fixture.chats.set("home", [ban, userSays("m2", "unblock example.com")]);
+      yield* policy.syncHomeBans("home");
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(earlier);
+      expect(yield* fixture.store.listActiveBans()).toEqual([]);
+      expect(fixture.notices).toEqual([]);
+      expect(fixture.cursors).toEqual([null, 0, 0, 2]);
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("ignores stale ban and lift events after the user changes the rule", () =>
     Effect.gen(function* () {
       const fixture = yield* makeFixture;
@@ -99,7 +190,7 @@ describe("website bans from the user's Home words", () => {
         { id: "agent", role: "user", text: "Never open example.com", createdBy: "agent" },
         userSays("user", "Check the local files"),
       ]);
-      yield* syncHomeBans(fixture.deps, "home");
+      yield* fixture.policy.syncHomeBans("home");
       expect(yield* fixture.store.listActiveBans()).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
@@ -198,7 +289,7 @@ describe("checking the main bot's tool calls and turns", () => {
       const fixture = yield* makeFixture;
       fixture.chats.set("home", [userSays("m1", "Never open example.com")]);
       expect(
-        yield* checkBotPermission(fixture.deps, {
+        yield* fixture.policy.checkBotPermission({
           threadId: "home",
           projectId: "bot-project",
           provider: "claudeAgent",
@@ -213,8 +304,8 @@ describe("checking the main bot's tool calls and turns", () => {
   it.effect("refuses banned sites in the bot's project only, and other providers' turns", () =>
     Effect.gen(function* () {
       const fixture = yield* makeFixture;
-      const check = (input: Partial<Parameters<typeof checkBotPermission>[1]>) =>
-        checkBotPermission(fixture.deps, {
+      const check = (input: Partial<Parameters<typeof fixture.policy.checkBotPermission>[0]>) =>
+        fixture.policy.checkBotPermission({
           threadId: "session",
           projectId: "bot-project",
           provider: "claudeAgent",
@@ -246,7 +337,11 @@ describe("checking the main bot's tool calls and turns", () => {
         { id: "n1", role: "user", text: "Session finished", createdBy: "agent" },
       ]);
       const admit = (threadId: string) =>
-        checkBotPermission(fixture.deps, { threadId, projectId: "bot-project", provider: "codex" });
+        fixture.policy.checkBotPermission({
+          threadId,
+          projectId: "bot-project",
+          provider: "codex",
+        });
       expect(yield* admit("session")).toBeNull();
       expect(yield* admit("home")).toBeNull();
       expect(yield* fixture.store.listActiveBans()).toEqual([]);

@@ -204,7 +204,6 @@ export interface BotHostOrchestrationShape {
   /** The thread's conversation in order, or null when the thread is unknown or deleted. */
   readonly readThreadMessages: (
     threadId: string,
-    options?: { readonly userOnly: true },
   ) => Effect.Effect<ReadonlyArray<BotHostThreadMessage> | null, BotHostError>;
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
@@ -224,6 +223,11 @@ export class BotHostAuthError extends Schema.TaggedError<
   }
 }
 
+export interface HomeBanEvidence {
+  readonly cursor: number;
+  readonly messages: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+}
+
 export interface BotServerHostShape {
   readonly schedules?: {
     readonly list: (projectId: string) => Effect.Effect<BotSchedulesResponse, BotHostError>;
@@ -239,6 +243,11 @@ export interface BotServerHostShape {
     request: HttpServerRequest.HttpServerRequest,
     access: BotRequestAccess,
   ) => Effect.Effect<void, BotHostAuthError>;
+  /** Reads verified Home input after a committed host cursor, or the visible history on first use. */
+  readonly readHomeBanEvidence: (
+    threadId: string,
+    after: number | null,
+  ) => Effect.Effect<HomeBanEvidence, BotHostError>;
   /**
    * Consults the guard before every tool call the host can intercept, in every permission mode,
    * and before each turn on a provider it cannot, until the scope closes.

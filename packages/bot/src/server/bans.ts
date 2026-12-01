@@ -75,9 +75,21 @@ function accessOf({ toolName, input }: BotToolCall, projectId?: string): ToolAcc
       "mcp__t3-code__t3_thread_read",
       "mcp__t3-code__t3_thread_wait",
       "mcp__t3-code__t3_project_list",
+      "mcp__t3-code__t3_project_read",
     ].includes(toolName)
   )
     return local;
+  if (
+    toolName === "mcp__t3-code__t3_thread_organize" &&
+    !("environmentId" in input) &&
+    "action" in input &&
+    (input.action === "settle" ||
+      input.action === "unsettle" ||
+      input.action === "snooze" ||
+      input.action === "unsnooze")
+  ) {
+    return local;
+  }
   // Claude checks the built-in web-fetch agent's WebFetch calls with the same PreToolUse hook.
   if (
     toolName === "Agent" &&

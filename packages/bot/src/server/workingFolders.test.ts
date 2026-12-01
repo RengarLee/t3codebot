@@ -87,7 +87,7 @@ describe("bot working folders", () => {
   });
 
   it.effect(
-    "updates main bot and sub-bot working folders, syncs T3 trackedFolders, and regenerates AGENTS.md",
+    "syncs working folders to the project while AGENTS.md points to the runtime folder list",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;

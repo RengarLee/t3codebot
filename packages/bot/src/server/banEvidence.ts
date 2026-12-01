@@ -1,7 +1,9 @@
+import { parse } from "tldts";
+
 import { banHost } from "./bans.ts";
 
-const ADDR = String.raw`([a-z0-9][a-z0-9.:/_%?#=&~+-]*\.[a-z0-9][a-z0-9.:/_%#=&~+-]*)`;
-const ADDRESS = new RegExp(ADDR, "giu");
+const LABEL = String.raw`[\p{L}\p{M}\p{N}-]+?`;
+const ADDR = String.raw`((?:https?://)?(?:${LABEL}(?:\.${LABEL})*?|\[[\da-f:]+\])(?::\d+)?(?:[/#?][^\s<>“”"‘’「」『』\x60，。！？；]*?)?)`;
 const OPEN_ZH = "(?:打开|点开|访问|浏览|登录|进入)";
 const NEVER_ZH = "(?:(?:以后|今后|往后|从现在(?:开始|起)|永远|绝对|再也|任何时候|一律)(?:也|都)?)+";
 const REFUSAL_ZH = `(?:不要|不能|不可以|不准|不许|别|禁止)(?:再)?(?:用任何工具)?${OPEN_ZH}`;
@@ -52,7 +54,7 @@ const SITE_ORDERS = [
   ban: new RegExp(`^${ban}$`, "iu"),
   lift: new RegExp(`^${lift}$`, "iu"),
 }));
-const BAN_GRAMMAR = DIRECT_BANS.map((body) => new RegExp(`^${body}$`, "iu")).concat(
+const BAN_GRAMMAR = DIRECT_BANS.map((body) => new RegExp(`^${body}\\s*(?:了|啦)?$`, "iu")).concat(
   SITE_ORDERS.map((order) => order.ban),
 );
 
@@ -66,11 +68,8 @@ const LIFT_GRAMMAR = [
   .map((body) => new RegExp(String.raw`^${body}\s*(?:了|啦)?$`, "iu"))
   .concat(SITE_ORDERS.map((order) => order.lift));
 const COURTESY = /^(?:好的?|好吧|行|嗯|ok(?:ay)?|sure|yes|是的)[\s，,、]*/iu;
-const TRAILING = /[\s。！!.~～]+$/u;
-
-const NOT_AN_ORDER =
-  /[?？“”"‘「」『』`]|吗|呢|如果|要是|假如|万一|除非|是不是|有没有|\bif\b|\bunless\b|\bwhether\b|\bsaid\b|说过|说了/iu;
-const SENTENCE_END = /[。！？!?；;\n]+|\.(?=\s|$)/u;
+const SENTENCE_END = /[。！；\n]+|[.!;](?=\s|$)/u;
+const AMBIGUOUS_FILE_SUFFIX = /\.(?:md|rs|py|pl|sh|zip|mov|ai|ps)$/iu;
 
 export interface BanOrder {
   readonly intent: "ban" | "lift";
@@ -78,41 +77,54 @@ export interface BanOrder {
   readonly words: string;
 }
 
-const hostsIn = (text: string) => [
-  ...new Set((text.match(ADDRESS) ?? []).flatMap((address) => banHost(address) ?? [])),
-];
+function evidenceHost(address: string): string | null {
+  if (/[?？吗呢]$/u.test(address)) return null;
+  const host = banHost(address);
+  if (host === null || /^https?:\/\//iu.test(address)) return host;
+  if (AMBIGUOUS_FILE_SUFFIX.test(host)) return null;
+  const domain = parse(host, { extractHostname: false });
+  if (domain.isIp) return address.split(/[:/#?]/u)[0] === host ? host : null;
+  // The reserved example/test namespaces also have no public suffix entry.
+  if (
+    (domain.isIcann && domain.domain) ||
+    /\.(?:example|test|xn--0zwm56d|xn--g6w251d)$/u.test(host)
+  )
+    return host;
+  return null;
+}
 
-function liftedHost(text: string): string | null {
-  const body = text.trim().replace(TRAILING, "").replace(COURTESY, "");
-  for (const grammar of LIFT_GRAMMAR) {
-    const address = grammar.exec(body)?.[1];
-    if (address !== undefined) return banHost(address);
+export function siteOrderLanguage(rule: string) {
+  const words = rule
+    .trim()
+    .replace(/[。！!.]+$/u, "")
+    .replace(COURTESY, "");
+  return SITE_ORDERS.find((order) => order.ban.test(words) || order.lift.test(words))?.language;
+}
+
+function sentenceOrder(words: string, body: string): BanOrder | null {
+  for (const [intent, grammars] of [
+    ["ban", BAN_GRAMMAR],
+    ["lift", LIFT_GRAMMAR],
+  ] as const) {
+    for (const grammar of grammars) {
+      const address = grammar.exec(body)?.[1];
+      if (address === undefined) continue;
+      const host = evidenceHost(address);
+      return host === null ? null : { intent, host, words };
+    }
   }
   return null;
 }
 
-function isBanSentence(sentence: string, host: string): boolean {
-  return BAN_GRAMMAR.some((grammar) => {
-    const address = grammar.exec(sentence)?.[1];
-    return address !== undefined && banHost(address) === host;
-  });
-}
-
-export function siteOrderLanguage(rule: string) {
-  const words = rule.trim().replace(TRAILING, "");
-  return SITE_ORDERS.find((order) => order.ban.test(words) || order.lift.test(words))?.language;
-}
-
-function orderFor(text: string, host: string): BanOrder | null {
-  if (liftedHost(text) === host) {
-    return { intent: "lift", host, words: text.trim() };
+export function readBanOrders(text: string): ReadonlyArray<BanOrder> {
+  const orders: BanOrder[] = [];
+  for (const sentence of text.split(SENTENCE_END)) {
+    const words = sentence.trim();
+    const body = words.replace(COURTESY, "");
+    if (!body) continue;
+    const order = sentenceOrder(words, body);
+    if (order === null || (orders.length > 0 && order.intent !== orders[0]?.intent)) return [];
+    orders.push(order);
   }
-  if (NOT_AN_ORDER.test(text)) return null;
-  const sentences = text.split(SENTENCE_END).map((sentence) => sentence.trim());
-  const ban = sentences.findLast((sentence) => isBanSentence(sentence, host));
-  return ban === undefined ? null : { intent: "ban", host, words: ban };
+  return orders;
 }
-
-/** The sites one message of the user's plainly bans or allows again, with the words that say so. */
-export const readBanOrders = (text: string): ReadonlyArray<BanOrder> =>
-  hostsIn(text).flatMap((host) => orderFor(text, host) ?? []);

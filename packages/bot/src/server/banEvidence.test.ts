@@ -92,4 +92,36 @@ describe("what the user's words order about a site", () => {
   it("reads nothing from a message that names no site", () => {
     expect(readBanOrders("以后永远不要删除我的文件")).toEqual([]);
   });
+
+  it.each(["config.json", "private.pdf", "1.5", "README.md", "archive.zip", "it"])(
+    "does not register ambiguous bare target %s",
+    (target) => {
+      expect(readBanOrders(`Never open ${target}`)).toEqual([]);
+      expect(readBanOrders(`unblock ${target}`)).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["以后不要再打开example.com了", "example.com"],
+    ["好的，以后永远不要打开 example.com", "example.com"],
+    ["Never open https://if.example.com/watch?v=123&mode=active again", "if.example.com"],
+    ["以后不要打开 例子.测试", "xn--fsqu00a.xn--0zwm56d"],
+    ["以后不要打开例子.中国", "xn--fsqu00a.xn--fiqs8s"],
+    ["Never open https://archive.zip", "archive.zip"],
+    ["Never open internal.test", "internal.test"],
+    ["Never open https://internal.lan", "internal.lan"],
+  ])("registers the original rule %s", (words, host) => {
+    expect(readBanOrders(words)).toEqual([{ intent: "ban", host, words }]);
+  });
+
+  it("recognizes a URL with a query in an explicit lift, but never as a question", () => {
+    const words = "unblock https://if.example.com/watch?v=123";
+    expect(readBanOrders(words)).toEqual([{ intent: "lift", host: "if.example.com", words }]);
+    expect(readBanOrders(words + "?")).toEqual([]);
+  });
+
+  it("requires a separate message when instructions disagree", () => {
+    expect(readBanOrders("以后永远不要打开 example.com。现在可以打开 example.com 了")).toEqual([]);
+    expect(readBanOrders("unblock example.com. Never open example.com")).toEqual([]);
+  });
 });

@@ -11,7 +11,7 @@ import {
   SKILL_REVIEW_TITLE_PREFIX,
   type BotSessionReceipt,
 } from "../contracts.ts";
-import { syncHomeBans, type BanPolicyDeps } from "./banPolicy.ts";
+import type { BanPolicy } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type { HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
@@ -204,10 +204,10 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
-  bans?: BanPolicyDeps,
+  bans?: BanPolicy,
 ) {
   if (event.type === "user_message") {
-    if (bans !== undefined) yield* syncHomeBans(bans, event.threadId);
+    if (bans !== undefined) yield* bans.syncHomeBans(event.threadId);
     return false;
   }
   if (event.type === "thread_changed") {
@@ -399,7 +399,7 @@ export function startBotEventSyncWorker(
   deps: BotHomeDeps,
   review?: SkillReviewService,
   delivery?: HomeNoticeDelivery,
-  bans?: BanPolicyDeps,
+  bans?: BanPolicy,
 ) {
   return deps.orchestration.subscribeThreadEvents().pipe(
     Stream.runForEach((event) =>

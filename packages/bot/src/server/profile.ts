@@ -6,7 +6,6 @@ import * as Schema from "effect/Schema";
 import { BotNotFoundError } from "./home.ts";
 import {
   BotCreateIoError,
-  ensureMainBotInStateDir,
   listStateDirBots,
   upsertYamlStringField,
   writeFileIfChanged,
@@ -33,8 +32,7 @@ export interface BotProfileUpdateInput {
 }
 
 /**
- * Renames a bot or changes its summary in `bot.yaml`, updates its backing T3 project title when
- * present, and refreshes bot instructions so the main bot roster stays in sync.
+ * Renames a bot or changes its summary in `bot.yaml`, updating its backing T3 project title.
  */
 export const updateBotProfile = Effect.fn("bot.profile.update")(function* (
   deps: BotWorkingFoldersDeps,
@@ -87,7 +85,6 @@ export const updateBotProfile = Effect.fn("bot.profile.update")(function* (
   );
   yield* writeFileIfChanged(yamlPath, nextYaml);
 
-  yield* ensureMainBotInStateDir(deps.stateDir, deps.store);
   const refreshedHomes = yield* deps.store.getHomesByBot();
 
   const updated = (yield* listStateDirBots(deps.stateDir, refreshedHomes)).bots.find(

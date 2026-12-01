@@ -17,6 +17,7 @@ import {
   makeBotRequestAuthorizer,
   mapDomainEvent,
   readBotSessionRows,
+  makeReadHomeBanEvidence,
   toHostThreadMessages,
 } from "./botHostAdapter.ts";
 
@@ -31,23 +32,119 @@ describe("bot host adapter", () => {
       threadId: ThreadId.make("home"),
       occurredAt: DateTime.makeUnsafe(0),
     };
-    const words = { id: "m", role: "user", text: "可以打开 example.com 了" };
-    expect(mapDomainEvent({ ...base, payload: message({ ...words, createdBy: "user" }) })).toEqual({
-      type: "user_message",
-      threadId: "home",
-      messageId: "m",
-      text: words.text,
-    });
-    expect(
-      mapDomainEvent({ ...base, payload: message({ ...words, createdBy: "agent" }) }),
-    ).toBeNull();
-    expect(
-      mapDomainEvent({
-        ...base,
-        payload: message({ ...words, createdBy: "user", streaming: true }),
-      }),
-    ).toBeNull();
+    const words = {
+      id: "m",
+      role: "user",
+      text: "可以打开 example.com 了",
+      createdBy: "user",
+      creationSource: "web",
+    };
+    for (const creationSource of ["web", "mobile"]) {
+      expect(mapDomainEvent({ ...base, payload: message({ ...words, creationSource }) })).toEqual({
+        type: "user_message",
+        threadId: "home",
+        messageId: "m",
+        text: words.text,
+      });
+    }
+    for (const fields of [
+      { createdBy: "agent" },
+      { streaming: true },
+      { role: "assistant" },
+      { creationSource: "server" },
+      { creationSource: "provider" },
+      { creationSource: "mcp" },
+      { creationSource: undefined },
+      { scheduledTaskId: "schedule" },
+      { notification: {} },
+      { senderThreadId: "another" },
+      { linkedSender: {} },
+      { idleCompaction: {} },
+      { workflowScript: true },
+      { delegatedCompletion: {} },
+      { context: { guest: {} } },
+    ]) {
+      expect(mapDomainEvent({ ...base, payload: message({ ...words, ...fields }) })).toBeNull();
+    }
   });
+
+  it.effect(
+    "reads only direct Home decisions and keeps newer decisions after a stale event or a retention gap",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const readHomeBanEvidence = makeReadHomeBanEvidence(sql);
+        yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT)`;
+        yield* sql`CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT)`;
+        yield* sql`CREATE INDEX projection_thread_created ON orchestration_v2_projection_messages(thread_id, created_at, message_id)`;
+        yield* sql`CREATE TABLE orchestration_events (aggregate_kind TEXT, stream_id TEXT, stream_version INTEGER, event_type TEXT, application_event_version INTEGER, payload_json TEXT)`;
+        yield* sql`CREATE UNIQUE INDEX idx_orch_events_stream_version ON orchestration_events(aggregate_kind, stream_id, stream_version)`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('home',NULL)`;
+        const day = (n: number) => `2026-12-0${n}T00:00:00.000Z`;
+        const save = (
+          id: string,
+          text: string,
+          createdAt: string,
+          origin: Record<string, unknown> = {},
+        ) =>
+          sql`INSERT INTO orchestration_v2_projection_messages VALUES (${id}, 'home', 'user', 0, ${createdAt}, ${JSON.stringify(
+            {
+              id,
+              threadId: "home",
+              runId: null,
+              nodeId: null,
+              attachments: [],
+              createdAt,
+              updatedAt: createdAt,
+              role: "user",
+              streaming: false,
+              text,
+              createdBy: "user",
+              creationSource: "web",
+              ...origin,
+            },
+          )})`;
+        const event = (n: number, id: string, type = "message.updated") =>
+          sql`INSERT INTO orchestration_events VALUES ('thread','home',${n},${type},2,${JSON.stringify({ id, text: "stale event text" })})`;
+        yield* save("initial", "original words", day(1));
+        yield* event(0, "initial");
+        const initial = yield* readHomeBanEvidence("home", null);
+        expect(initial).toEqual({
+          cursor: 1,
+          messages: [{ id: "initial", text: "original words" }],
+        });
+        yield* save("z-ban", "禁止访问 example.com", day(2));
+        yield* event(1, "z-ban");
+        yield* save("a-lift", "可以打开 example.com 了", day(2), { creationSource: "mobile" });
+        yield* event(2, "a-lift");
+        yield* save("scheduled", "禁止访问 example.com", day(3), { scheduledTaskId: "schedule" });
+        yield* event(3, "scheduled");
+        yield* save("legacy", "禁止访问 example.com", day(3), { creationSource: undefined });
+        yield* event(4, "legacy");
+        const expected = [
+          { id: "z-ban", text: "禁止访问 example.com" },
+          { id: "a-lift", text: "可以打开 example.com 了" },
+        ];
+        const missed = yield* readHomeBanEvidence("home", initial.cursor);
+        expect(missed).toEqual({ cursor: 5, messages: expected });
+        yield* event(5, "z-ban");
+        expect(yield* readHomeBanEvidence("home", missed.cursor)).toEqual({
+          cursor: 6,
+          messages: expected,
+        });
+        yield* event(7, "run", "run.updated");
+        expect((yield* readHomeBanEvidence("home", 6)).messages).toEqual([
+          ...initial.messages,
+          ...expected,
+        ]);
+        yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = 'unreadable' WHERE message_id = 'initial'`;
+        expect(yield* readHomeBanEvidence("home", 8)).toEqual({ cursor: 8, messages: [] });
+        yield* event(8, "run", "run.updated");
+        expect(yield* readHomeBanEvidence("home", 8)).toEqual({ cursor: 9, messages: [] });
+        yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = 'deleted' WHERE thread_id = 'home'`;
+        expect((yield* Effect.flip(readHomeBanEvidence("home", 9)))._tag).toBe("BotHostError");
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
   it.effect(
     "reads cross-project creation chains, preserves the original sender, and pages history",
     () =>

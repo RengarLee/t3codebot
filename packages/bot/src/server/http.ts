@@ -35,7 +35,7 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
-import { checkBotPermission, type BanPolicyDeps } from "./banPolicy.ts";
+import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
@@ -125,26 +125,27 @@ export const botHttpRoutesLayer = Layer.unwrap(
 
     // Concurrent first requests must not write the main bot's directory twice.
     const mainBotLock = yield* Semaphore.make(1);
-    const ensureMainBot = mainBotLock
-      .withPermits(1)(ensureMainBotInStateDir(stateDir, store))
-      .pipe(
-        Effect.asVoid,
-        Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
-      );
-    const bans: BanPolicyDeps | null =
+    const refreshInstructions = mainBotLock
+      .withPermit(ensureMainBotInStateDir(stateDir, store))
+      .pipe(Effect.asVoid);
+    const ensureMainBot = refreshInstructions.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
+    );
+    const bans =
       homeDeps === null
         ? null
-        : {
+        : makeBanPolicy({
             store,
             lock: yield* Semaphore.make(1),
-            orchestration: homeDeps.orchestration,
+            readEvidence: host.readHomeBanEvidence,
             postNotice: host.postNotice,
-            refreshInstructions: ensureMainBot.pipe(
+            refreshInstructions: refreshInstructions.pipe(
+              Effect.orDie,
               Effect.provide(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),
             ),
-          };
+          });
     if (bans !== null) {
-      yield* host.registerToolGuard((input) => checkBotPermission(bans, input).pipe(Effect.orDie));
+      yield* host.registerToolGuard((input) => bans.checkBotPermission(input).pipe(Effect.orDie));
     }
     yield* ensureMainBot;
 
@@ -360,7 +361,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
           BotNotFoundError: (error) => Effect.succeed(jsonError(error.message, 404)),
           BotWorkingFoldersValidationError: (error) =>
             Effect.succeed(jsonError(error.message, 400)),
-          BotCreateValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotCreateIoError: (error) => Effect.succeed(jsonError(error.message, 500)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
@@ -400,7 +400,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
         Effect.catchTags({
           BotNotFoundError: (error) => Effect.succeed(jsonError(error.message, 404)),
           BotProfileValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
-          BotCreateValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotCreateIoError: (error) => Effect.succeed(jsonError(error.message, 500)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),

@@ -57,6 +57,22 @@ describe("website bans", () => {
     expect(check("WebFetch", { url: "https://ok.test" })).toBeNull();
   });
 
+  it.each([
+    ["t3_project_read", { projectId: "bot" }],
+    ["t3_thread_organize", { threadId: "ticket", action: "settle" }],
+    ["t3_thread_organize", { threadId: "ticket", action: "unsettle" }],
+    [
+      "t3_thread_organize",
+      { threadId: "ticket", action: "snooze", snoozedUntil: "2027-02-03T09:00:00Z" },
+    ],
+    ["t3_thread_organize", { threadId: "ticket", action: "unsnooze" }],
+  ] as const)("allows Home's local %s operation but guards linked environments", (name, args) => {
+    const tool = `mcp__t3-code__${name}`;
+    expect(check(tool, args)).toBeNull();
+    expect(check(tool, { ...args, environmentId: "linked" })?.reason).toBe("unknown");
+    expect(check(`mcp__thirdparty__${name}`, args)?.reason).toBe("unknown");
+  });
+
   it("normalizes equivalent hosts and preserves the scope of an explicit subdomain", () => {
     expect(banHost("WWW.Example.COM.")).toBe("www.example.com");
     expect(banHost("https://例子.测试/")).toBe(new URL("https://例子.测试/").hostname);

@@ -15,6 +15,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  OrchestrationV2ConversationMessageJson,
   ProjectId,
   RunId,
   ThreadId,
@@ -23,11 +24,13 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -53,6 +56,92 @@ function toHostError(operation: string, cause: unknown): BotHostError {
     detail: cause instanceof Error ? cause.message : String(cause),
   });
 }
+
+const EvidenceMessage = OrchestrationV2ConversationMessageJson.mapFields((fields) => ({
+  ...fields,
+  createdBy: Schema.optional(fields.createdBy),
+  creationSource: Schema.optional(fields.creationSource),
+}));
+const decodeEvidenceMessage = Schema.decodeUnknownEffect(Schema.fromJsonString(EvidenceMessage));
+
+function isDirectUserMessage(message: typeof EvidenceMessage.Type) {
+  return (
+    message.role === "user" &&
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    !message.streaming &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.senderThreadId === undefined &&
+    message.linkedSender === undefined &&
+    message.idleCompaction === undefined &&
+    !message.workflowScript &&
+    message.delegatedCompletion === undefined &&
+    message.context?.guest === undefined
+  );
+}
+
+export const makeReadHomeBanEvidence = (sql: SqlClient.SqlClient) =>
+  Effect.fn("botHostAdapter.readHomeBanEvidence")(
+    function* (threadId: string, after: number | null) {
+      const readCursor = Effect.gen(function* () {
+        const [home] = yield* sql<{ cursor: number }>`
+          SELECT COALESCE((SELECT MAX(stream_version) + 1 FROM orchestration_events
+            WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}), 0) AS cursor
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId} AND deleted_at IS NULL
+        `;
+        if (home === undefined) {
+          return yield* new BotHostError({
+            operation: "readHomeBanEvidence",
+            detail: "Home thread is unavailable",
+          });
+        }
+        return home.cursor;
+      });
+      if (after !== null && (yield* readCursor) === after) return { cursor: after, messages: [] };
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const cursor = yield* readCursor;
+          let earliest: string | null = null;
+          if (after !== null && after < cursor) {
+            const [delta] = yield* sql<{ versions: number; earliest: string | null }>`
+              SELECT COUNT(*) AS versions, MIN(m.created_at) AS earliest
+              FROM orchestration_events e LEFT JOIN orchestration_v2_projection_messages m
+                ON e.application_event_version = 2 AND e.event_type = 'message.updated'
+                AND m.message_id = json_extract(e.payload_json, '$.id')
+                AND m.thread_id = ${threadId} AND m.role = 'user' AND m.streaming = 0
+              WHERE e.aggregate_kind = 'thread' AND e.stream_id = ${threadId}
+                AND e.stream_version >= ${after} AND e.stream_version < ${cursor}
+            `;
+            // A gap means retention removed unread events. Recover from the current projection.
+            if (delta?.versions === cursor - after) {
+              earliest = delta.earliest;
+              if (earliest === null) return { cursor, messages: [] };
+            }
+          }
+          // Re-delivery of an old message must include any newer decisions that superseded it.
+          const rows = yield* sql<{ payload_json: string }>`
+            SELECT payload_json FROM orchestration_v2_projection_messages
+            WHERE thread_id = ${threadId} AND role = 'user' AND streaming = 0
+              ${earliest === null ? sql`` : sql`AND created_at >= ${earliest}`}
+            ORDER BY created_at ASC, rowid ASC
+          `;
+          const messages = yield* Effect.forEach(rows, (row) =>
+            decodeEvidenceMessage(row.payload_json),
+          );
+          return {
+            cursor,
+            messages: messages.filter(isDirectUserMessage).map(({ id, text }) => ({ id, text })),
+          };
+        }),
+      );
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError((cause) =>
+      cause._tag === "BotHostError" ? cause : toHostError("readHomeBanEvidence", cause),
+    ),
+  );
 
 export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(function* (
   input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
@@ -121,12 +210,7 @@ function mapRunStatus(
 export function mapDomainEvent(
   event: OrchestrationV2DomainEvent,
 ): BotHostThreadLifecycleEvent | null {
-  if (
-    event.type === "message.updated" &&
-    event.payload.role === "user" &&
-    event.payload.createdBy === "user" &&
-    !event.payload.streaming
-  ) {
+  if (event.type === "message.updated" && isDirectUserMessage(event.payload)) {
     return {
       type: "user_message",
       threadId: event.threadId,
@@ -520,19 +604,13 @@ const layerBotServerHostLive = Layer.effect(
         };
       }),
 
-      readThreadMessages: Effect.fn("botHostAdapter.readThreadMessages")(
-        function* (threadId, options) {
-          const records = yield* projections
-            .getThreadRecords(
-              ThreadId.make(threadId),
-              ["messages"],
-              options?.userOnly ? { messageRoles: ["user"] } : undefined,
-            )
-            .pipe(Effect.option);
-          if (records._tag === "None" || records.value.thread.deletedAt !== null) return null;
-          return toHostThreadMessages(records.value.messages);
-        },
-      ),
+      readThreadMessages: Effect.fn("botHostAdapter.readThreadMessages")(function* (threadId) {
+        const records = yield* projections
+          .getThreadRecords(ThreadId.make(threadId), ["messages"])
+          .pipe(Effect.option);
+        if (records._tag === "None" || records.value.thread.deletedAt !== null) return null;
+        return toHostThreadMessages(records.value.messages);
+      }),
 
       subscribeThreadEvents: () =>
         orchestrator.streamDomainEvents.pipe(
@@ -623,6 +701,7 @@ const layerBotServerHostLive = Layer.effect(
       },
       orchestration,
       authorize: makeBotRequestAuthorizer(auth),
+      readHomeBanEvidence: makeReadHomeBanEvidence(sql),
       registerToolGuard: toolGuards.register,
       postNotice: Effect.fn("botHostAdapter.postNotice")(function* (input) {
         const threadId = ThreadId.make(input.threadId);
