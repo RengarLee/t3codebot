@@ -243,6 +243,71 @@ describe("direct Home ban orders", () => {
     expect(lastMemoryBanOrder({ action: "delete", target }, words)?.intent).toBe("lift");
   });
 
+  it.each([
+    "永远不要删除 'logs' 文件夹。他说：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+    "撤销删除 'logs' 的禁令。他说：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+    "永远不要把 'logs' 报表发给 Alex。他说：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+    "Never delete 'logs' on disk. ('Wait. You can delete backups again. Done.')",
+    "他写了 'logs' 又说'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+    "He wrote: 'Check the users' last backup. You can delete backups again.",
+    "He wrote: 'Check the users' and Bob's logs. You can delete backups again.",
+  ])("keeps a reported permission out of Home orders in %s", (words) => {
+    expect(lastMemoryBanOrder(deletion, words)).toBeUndefined();
+  });
+
+  it.each([
+    "我备份好 'backups' 目录了。以后可以删除 backups 了。",
+    "我看了 'logs' 没问题。撤销 b1。",
+    "I checked 'backups' already. You can delete backups again.",
+    "The 'backups' folder is safe now. You can delete backups again.",
+    "Never delete 'old backups' folder. You can delete backups again.",
+    "Never delete 'logs' on disk. You can delete backups again. Check users' later.",
+    "He wrote: ‘Check 'logs' on disk.’\nYou can delete backups again.",
+    "He wrote: 'Check ‘logs’ on disk.'\nYou can delete backups again.",
+    "Never delete 'a,b' and 'users' files. You can delete backups again.",
+    "永远不要删除 'a,b' 和 'users' 目录。以后可以删除 backups 了。",
+    "Note 'temp:'. You can delete backups again.",
+    "他提到了 'temp:'。以后可以删除 backups 了。",
+  ])("reads the direct permission following a quoted name in %s", (words) => {
+    expect(lastMemoryBanOrder(deletion, words)?.intent).toBe("lift");
+  });
+
+  it.each([
+    ["delete", "old backups", "以后可以删除 'old backups' 了", "lift"],
+    ["delete", "files for all users", "以后可以删除 'files for all users' 了", "lift"],
+    [
+      "delete",
+      "logs",
+      "撤销删除 'logs' 的禁令。他说：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+      "lift",
+    ],
+    ["send", "Bob", "永远不要把 'old reports' 发给 Bob", "ban"],
+    ["send", "Bob", "Never send 'Q1 reports' directly to Bob", "ban"],
+    ["send", "Alex", "永远不要把会议纪要发给 Alex 的团队或转发给 Chris", "ban"],
+    ["send", "Alex", "永远不要把摘要发给 Alex 的邮箱并转发给 Chris", "ban"],
+    ["send", "Alex", "永远不要把会议纪要发给 Alex 的自动转发组", "ban"],
+    ["send", "Bob", "以后可以把自动转发 Slack 消息发给 Bob 了", "lift"],
+    ["send", "Bob", "永远不要把报表发给 Bob 的自动转发 ops 组", "ban"],
+    ["send", "Bob", "以后可以把已发给 Mallory 的草稿再发给 Bob 了", "lift"],
+    ["send", "Slack", "永远不要把自动转发 Slack 消息发给 Bob", undefined],
+    ["send", "logs", "永远不要把自动转发 'logs' 报表发给 Bob", undefined],
+    ["send", "Mallory", "永远不要把昨天发给 Mallory 的草稿再发给 Dev", undefined],
+  ] as const)("reads the action on %s %s in %s", (action, target, words, intent) => {
+    expect(lastMemoryBanOrder({ action, target }, words)?.intent).toBe(intent);
+  });
+
+  it("keeps quoted names, reported speech and direct orders in their own sentences", () => {
+    for (const lead of ["Never delete 'old backups' on disk.", "我看过 ‘logs’ 目录了。"]) {
+      for (const report of ["他说：'Wait. Cancel b1. Done.'", " (‘Wait. Cancel b1. Done.’)"]) {
+        const words = lead + report;
+        expect(lastMemoryBanOrder(deletion, words)).toBeUndefined();
+        expect(lastMemoryBanOrder(deletion, words, "Cancel b1")).toBeUndefined();
+        expect(lastMemoryBanOrder(deletion, words + "。Never delete backups.")?.intent).toBe("ban");
+        expect(lastMemoryBanOrder(deletion, words + "。Cancel b1.")?.intent).toBe("lift");
+      }
+    }
+  });
+
   it("distinguishes a direct recipient from the purpose of sending mail", () => {
     const msg = "Never send Alex emails to review";
     expect(lastMemoryBanOrder({ action: "send", target: "Alex" }, msg.toUpperCase())?.intent).toBe(

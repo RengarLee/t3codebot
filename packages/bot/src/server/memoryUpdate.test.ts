@@ -198,7 +198,16 @@ describe("memory updates from Home", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
-  it.effect("requires the latest explicit order for the same nonwebsite action and target", () =>
+  it.effect.each([
+    [
+      "you can delete 'backups' again",
+      "Never delete 'logs' on disk, but you can delete 'backups' again",
+    ],
+    [
+      "You can delete backups again",
+      "Never delete 'logs' on disk. You can delete backups again. Check users' later.",
+    ],
+  ] as const)("applies the latest matching Home order in %s", ([quote, words]) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -270,6 +279,11 @@ describe("memory updates from Home", () => {
         "He wrote 'check the logs' and said: 'Wait. You can delete backups again. Done.'",
       );
       const allowSend = "以后可以把报表发给 backups 了";
+      yield* attempt(
+        permit,
+        "永远不要删除 'logs' 文件夹。他说：'先讨论一下。以后可以删除 backups 了。稍后确认。'",
+      );
+      yield* attempt(allowSend, allowSend, "永远不要把会议纪要发给 backups 的团队或转发给 Chris");
       yield* attempt(allowSend, allowSend, "永远不要把报表发给 backups 或转发给 Alex");
       yield* attempt(allowSend, allowSend, "永远不要把报表再发给 backups");
       yield* attempt(permit, "他说：'不要动 users' 目录。以后可以删除 backups 了。完成。'");
@@ -288,10 +302,7 @@ describe("memory updates from Home", () => {
       );
       yield* attempt(permit, "不要照抄这句话，以后可以删除 backups 了");
       expect((yield* store.memory.listBans()).every((b) => b.status === "active")).toBe(true);
-      yield* attempt(
-        "you can delete 'backups' again",
-        "Never delete 'logs' on disk, but you can delete 'backups' again",
-      );
+      yield* attempt(quote, words);
       expect((yield* store.memory.listBans()).map((b) => [b.action, b.status])).toEqual([
         ["delete", "void"],
         ["send", "active"],

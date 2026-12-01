@@ -61,26 +61,29 @@ function parseDirective(words: string, previousAction?: Action): Directive | und
 
 function chineseSendRecipientStart(body: string) {
   const syntax = maskQuotations(body);
-  let predicate: { index: number; end: number; explicit: boolean } | undefined;
+  let predicate: { end: number; dative: boolean; recipient: boolean } | undefined;
   for (const match of syntax.matchAll(/(?:发送|转发)给?|发给|寄给/gu)) {
-    if (match.index <= 1) continue;
+    const payload = syntax.slice(1, match.index).trim();
+    // In "把昨天发给 A 的草稿发给 B", a time or manner modifier alone is not a 把 object.
+    if (
+      !payload ||
+      /^(?:(?:自动|准备|打算|原本|曾经?|此前|之前|已经?|昨天|今天|明天|刚才|刚刚?|先前|以前|要|想|还|将|正|原先|最初|上次)\s*)+$/u.test(
+        payload,
+      )
+    )
+      continue;
     const end = match.index + match[0].length;
-    const explicit =
-      match[0].endsWith("给") || /^[\s\p{Script=Latin}\uFFFC]/u.test(syntax.slice(end));
+    const dative = match[0].endsWith("给");
+    const recipient = dative || /^[\s\p{Script=Latin}\uFFFC]/u.test(syntax.slice(end));
     if (predicate) {
       const between = syntax.slice(predicate.end, match.index);
-      // An embedded delivery can modify the payload ("准备发给 A 的草稿").
-      // Coordinated deliveries share the ban once its main recipient is known.
       const relative = /的\s*[^\s的]/u.test(between);
-      const embedded = /(?:准备|打算|原本|曾经|此前|之前|已经|曾|要|想)\s*$/u.test(
-        syntax.slice(1, predicate.index),
-      );
       const coordinated = /(?:或(?:者)?|并(?:且)?|和|及|然后|同时|再)\s*$/u.test(between);
-      if (predicate.explicit && coordinated && !(relative && embedded)) break;
-      if (!relative && (predicate.explicit || !explicit)) continue;
-      if (predicate.explicit && !explicit && !embedded) continue;
+      if (predicate.recipient && coordinated) break;
+      if (predicate.dative && (!relative || !dative)) continue;
+      if (!dative && !recipient) continue;
     }
-    predicate = { index: match.index, end, explicit };
+    predicate = { end, dative, recipient };
   }
   return predicate?.end;
 }
@@ -131,10 +134,11 @@ function literalPattern(target: string) {
 }
 
 function namesTarget(text: string, target: string): boolean {
+  if (exactTarget(text.slice(0, target.length + 2), target)) return true;
   const pattern = literalPattern(target);
   const left = /^[\w.-]/u.test(target) ? "(?<![\\w.-])" : "";
   const right = /[\w.-]$/u.test(target) ? "(?![\\w.-])" : "";
-  return new RegExp(left + pattern + right, "iu").test(text);
+  return new RegExp(left + pattern + right, "iu").test(maskQuotations(text, target));
 }
 
 // Blockquotes include lazy continuation lines. Use the Markdown block positions so their punctuation
@@ -163,114 +167,130 @@ const QUOTATION =
 const SEPARATOR =
   /(?<comma>[，,](?:[ \t]*(?:and|but)[ \t]+)?|[ \t]+(?:and|but)\s+(?:also\s+)?(?=(?:please|you|never|do|don't|must|allow|pin|unpin|remember|rename|cancel|revoke|lift|remove|forget)\b)|(?<=[^\s，,。；;！？!?])[ \t]*(?:但是|不过|可是|但|另外|顺便|然后|同时)\s*(?=(?:以后|今后|从|现在|永远|再也|请|别|不|可以|你可以|撤销|取消|解除)))|(?<end>[。！？!?;；\n]|\.(?=\s|$))/giu;
 
-const ORDER_TOKENS = new RegExp(QUOTATION.source + "|" + SEPARATOR.source, "giu");
-const LATIN_WORD = /[\p{Script=Latin}\p{N}]/u;
-// An apostrophe before a noun or coordinated possessors belongs to the quoted
-// speech. A return to the narrator can close a quote even after a plural noun.
-function continuesPossessive(tail: string) {
-  if (/^[ \t]+(?:and|or)\s+(?:[\p{L}\p{N}-]+\s+)*[\p{L}\p{N}-]+['’](?=\s)/iu.test(tail))
-    return true;
-  return !/^[ \t]+(?:(?:and|or|but|then|again|he|she|they|yesterday|today|tomorrow|last|earlier|later|on|in|from|to|with)(?=[\s.,;:!?'"‘’“”]|$)|然后|随后|接着|他(?:说|写)|她(?:说|写)|的(?:禁令|限制))/iu.test(
-    tail,
-  );
-}
-
-function maskQuotations(text: string) {
-  type Span = { start: number; end?: number; mark?: string; argument?: boolean };
-  const spans: Span[] = [];
-  const stack: Span[] = [];
-  let previousEnd = 0;
-  let clauseStart = 0;
-  let actionClause: boolean | undefined;
-  for (const match of text.matchAll(ORDER_TOKENS)) {
-    const i = match.index;
-    const previous = previousEnd;
-    previousEnd = i + match[0].length;
-    if (match.groups?.comma || match.groups?.end) {
-      clauseStart = previousEnd;
-      actionClause = undefined;
-      continue;
+type QuoteMark = "'" | "’";
+type QuoteToken = { start: number; end: number } & (
+  | { mark: null }
+  | {
+      mark: QuoteMark;
+      opens: boolean;
+      nested: boolean;
+      plural: boolean;
+      reported: boolean;
+      availableClosers: number;
     }
+);
+const LATIN_WORD = /[\p{Script=Latin}\p{N}]/u;
+const REPORTER =
+  /[:：]\s*$|\b(?:says?|said|writes?|wrote|quotes?|quoted|reads?)\s*$|(?:说|写道|引用)\s*$/iu;
+const ATTRIBUTION =
+  /^[ \t]+(?:(?:(?:and|then|but)\s+)?(?:(?:he|she|they|I)\s+)?(?:said|added|continued|wrote|left|replied|explained)\b|(?:and|or|but)\s+['"‘“「『]|(?:yesterday|today|tomorrow|earlier|later|last\s+(?:week|night|month|year))(?=\s*[,.;!?]|$)|(?:然后|随后|接着|又|他|她)(?:说|转发|补充|写|又说))/iu;
+
+function quoteTokens(text: string) {
+  const tokens: QuoteToken[] = [];
+  let previousEnd = 0;
+  for (const match of text.matchAll(QUOTATION)) {
+    const start = match.index;
+    const end = start + match[0].length;
     const mark = match.groups?.single;
     if (!mark) {
-      spans.push({ start: i, end: i + match[0].length });
+      tokens.push({ start, end, mark: null });
+      previousEnd = end;
       continue;
     }
-    let slash = i;
+    let slash = start;
     while (text[slash - 1] === "\\") slash--;
-    if ((i - slash) % 2) continue;
-    const before = text[i - 1] ?? "";
-    const after = text[i + 1] ?? "";
-    if (mark !== "‘" && LATIN_WORD.test(before) && LATIN_WORD.test(after)) continue;
-
-    let top = stack.at(-1);
+    const before = text[start - 1] ?? "";
+    const after = text[end] ?? "";
+    if ((start - slash) % 2 || (mark !== "‘" && LATIN_WORD.test(before) && LATIN_WORD.test(after)))
+      continue;
+    const lead = text.slice(previousEnd, start);
+    const reported = REPORTER.test(lead);
+    const beginsText = !!after && !/[\s.,;!?，。；！？)\]}）]/u.test(after);
     const nested =
-      (/\s/u.test(before) || (!top?.argument && /[:：([{（]/u.test(before))) &&
-      !!after &&
-      !/\s/u.test(after);
-    const adjacent =
-      top?.end !== undefined &&
-      /[\p{L}\p{M}]/u.test(before) &&
-      !LATIN_WORD.test(before) &&
-      !!after &&
-      !/\s/u.test(after);
-    const opens =
-      mark === "‘" || (mark === "'" && (top ? nested || adjacent : !LATIN_WORD.test(before)));
-    if (opens) {
-      const lead = text.slice(previous, i);
-      if (actionClause === undefined) {
-        const clause = text
-          .slice(clauseStart, i)
-          .trim()
-          .replace(CONNECTOR, "")
-          .replace(COURTESY, "");
-        // The quoted operand and a Chinese lift's trailing 的禁令 are outside this prefix.
-        actionClause =
-          clause.startsWith("把") ||
-          !!actionPhrase(clause + " target") ||
-          !!actionPhrase(clause + " target 的禁令");
-      }
-      const reported =
-        /[:：]\s*$|\b(?:says?|said|writes?|wrote|quotes?|quoted|reads?)\s*$|(?:说|写道|提到|引用)\s*$/iu.test(
-          lead,
-        );
-      const span = {
-        start: i,
-        mark: mark === "‘" ? "’" : mark,
-        argument: !reported && actionClause,
-      };
-      stack.push(span);
-      spans.push(span);
-    } else if (top && top.mark === mark) {
-      const plural = /s/iu.test(before);
-      if (plural && /^[ \t]+[\p{L}\p{N}]/u.test(text.slice(i + 1))) {
-        const label = top.argument && !/\s/u.test(text.slice(top.start + 1, i).trim());
-        if (label || !continuesPossessive(text.slice(i + 1))) top.end = i + 1;
-        continue;
-      }
-      // A nested label can close before a qualifier. Reserve the definite delimiter
-      // for its enclosing passage if that passage still needs one.
-      while (
-        top.end !== undefined &&
-        stack.at(-2)?.mark === mark &&
-        stack.at(-2)?.end === undefined
-      ) {
-        stack.pop();
-        top = stack.at(-1)!;
-      }
-      if (!(plural && top.argument && top.end !== undefined)) top.end = i + 1;
-      stack.pop();
-    }
+      mark === "‘" ||
+      (mark === "'" && beginsText && (/\s/u.test(before) || /[([{（]/u.test(before) || reported));
+    const opens = mark === "‘" || (mark === "'" && !LATIN_WORD.test(before));
+    tokens.push({
+      start,
+      end,
+      mark: mark === "'" ? "'" : "’",
+      opens,
+      nested,
+      plural: /s/iu.test(before),
+      reported,
+      availableClosers: 0,
+    });
+    previousEnd = end;
   }
+  // Count available closing delimiters after each mark. A separately opened quotation
+  // consumes its own closer. A possessive apostrophe supplies none.
+  const remaining = { "'": 0, "’": 0 };
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const token = tokens[i]!;
+    if (!token.mark) continue;
+    token.availableClosers = remaining[token.mark];
+    if (token.nested || (token.opens && /^[^\s.,;!?，。；！？)\]}）]/u.test(text.slice(token.end))))
+      remaining[token.mark] = Math.max(0, token.availableClosers - 1);
+    else if (!token.plural) remaining[token.mark] = token.availableClosers + 1;
+  }
+  return tokens;
+}
+
+function maskQuotations(text: string, keepTarget?: string) {
+  if (!/['‘’"“「『`]/u.test(text)) return text;
   const parts: string[] = [];
+  const stack: Array<{ start: number; mark: QuoteMark; reported: boolean; depth: number }> = [];
+  const depths = { "'": 0, "’": 0 };
   let offset = 0;
-  for (const span of spans) {
-    if (span.start < offset) continue;
-    if (span.end === undefined) return parts.join("") + text.slice(offset, span.start);
-    parts.push(text.slice(offset, span.start), "\uFFFC".repeat(span.end - span.start));
-    offset = span.end;
+  function mask(start: number, end: number) {
+    const words = text.slice(start, end);
+    parts.push(
+      text.slice(offset, start),
+      keepTarget && exactTarget(words, keepTarget) ? words : "\uFFFC".repeat(end - start),
+    );
+    offset = end;
   }
-  return parts.join("") + text.slice(offset);
+  for (const token of quoteTokens(text)) {
+    const top = stack.at(-1);
+    if (!token.mark) {
+      if (!top) mask(token.start, token.end);
+      continue;
+    }
+    const literalColon =
+      top &&
+      !top.reported &&
+      /[:：]/u.test(text[token.start - 1] ?? "") &&
+      !/\s/u.test(text.slice(top.start + 1, token.start));
+    if (top ? token.nested && !literalColon : token.opens) {
+      const depth = ++depths[token.mark];
+      stack.push({ start: token.start, mark: token.mark, reported: token.reported, depth });
+      continue;
+    }
+    if (!top || top.mark !== token.mark) continue;
+    const tail = text.slice(token.end);
+    if (token.plural && /^[ \t]+[\p{L}\p{N}]/u.test(tail)) {
+      if (token.availableClosers >= top.depth) continue;
+      const content = text.slice(top.start + 1, token.start);
+      const speech =
+        top.reported || /\S\s+(?:the|all|our|your|their|these|those)\s+\S/iu.test(content);
+      const namedReference =
+        (!top.reported || !/\s/u.test(content)) &&
+        /^[ \t]+(?:(?:on|in|at|by|under|beside|from|with|near|before|after|to)\s+|(?:is|are|was|were)\s+|(?:的(?:禁令|限制)|了|发给|寄给))/iu.test(
+          tail,
+        );
+      if (
+        speech &&
+        !ATTRIBUTION.test(tail) &&
+        !namedReference &&
+        !(top.depth > 1 && !/\s/u.test(content))
+      )
+        continue;
+    }
+    stack.pop();
+    depths[token.mark]--;
+    if (!stack.length) mask(top.start, token.end);
+  }
+  return parts.join("") + text.slice(offset, stack[0]?.start ?? text.length);
 }
 
 // Use the original offsets for evidence. Delimiters and verbs inside a quoted payload are opaque.
