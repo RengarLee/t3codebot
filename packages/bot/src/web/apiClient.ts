@@ -12,6 +12,7 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
   BotSessionReceiptsResponseSchema,
@@ -24,9 +25,8 @@ import {
   BOT_WORKING_FOLDERS_ROUTE_PREFIX,
   BotEnsureHomeResponseSchema,
   BotFileResponseSchema,
-  BotFileHistoryResponseSchema,
-  type BotFileRestoreRequest,
   BotListResponseSchema,
+  BotMemoryViewSchema,
   BotUpdateProfileResponseSchema,
   BotUpdateWorkingFoldersResponseSchema,
   SkillDeleteRequestSchema,
@@ -46,6 +46,7 @@ import {
   type BotSkillCommand,
   type BotEnsureHomeResponse,
   type BotListResponse,
+  type BotMemoryView,
   type BotUpdateProfileRequest,
   type BotUpdateProfileResponse,
   type BotUpdateWorkingFoldersResponse,
@@ -148,6 +149,16 @@ export function fetchBotList(options?: BotApiClientOptions): Promise<BotListResp
     HttpClient.get(buildBotUrl(BOT_LIST_ROUTE, options?.httpBaseUrl)).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(BotListResponseSchema)),
+      Effect.provide(botHttpLayer(options?.httpBaseUrl)),
+    ),
+  );
+}
+
+export function fetchBotMemory(options?: BotApiClientOptions): Promise<BotMemoryView> {
+  return Effect.runPromise(
+    HttpClient.get(buildBotUrl(BOT_MEMORY_ROUTE, options?.httpBaseUrl)).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(BotMemoryViewSchema)),
       Effect.provide(botHttpLayer(options?.httpBaseUrl)),
     ),
   );
@@ -395,16 +406,6 @@ export function setSkillReviewEnabled(enabled: boolean, options?: BotApiClientOp
 /** Starts a review of the bot's unreviewed chats without waiting for them; ignores the switch. */
 export function startSkillReview(botId: string, options?: BotApiClientOptions) {
   return postSkillCommand("reviewNow", { botId }, SkillReviewNowResponseSchema, options);
-}
-
-export function readBotFileHistory(
-  input: Pick<BotFileRestoreRequest, "botId" | "path">,
-  options?: BotApiClientOptions,
-) {
-  return postFileCommand("history", input, BotFileHistoryResponseSchema, options);
-}
-export function restoreBotFile(input: BotFileRestoreRequest, options?: BotApiClientOptions) {
-  return postFileCommand("restore", input, BotFileResponseSchema, options);
 }
 
 export function listBotSchedules(botId: string, options?: BotApiClientOptions) {
