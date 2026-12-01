@@ -4,14 +4,11 @@ import { createBotTranslator } from "./i18n.ts";
 
 const INITIAL_COUNT = 10;
 const PAGE_COUNT = 25;
-// Top active list shows ~8 session rows (8 * 36px + 7 * 2px = 302px) before scrolling.
 const ACTIVE_LIST_MAX_HEIGHT = "19rem";
-// Collapsible Working / Settled lists show ~5 rows (5 * 36px + 4 * 2px = 188px) before scrolling.
 const SECTION_LIST_MAX_HEIGHT = "11.75rem";
 
 export interface BotOverviewDropdownRow {
   readonly kind: "working" | "settled";
-  readonly label: string;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   /** Shown on the Working row when > 0 (preparing / working / waiting). */
@@ -76,7 +73,6 @@ export function BotOverviewPanel({
         {workingSessionIds.length > 0
           ? renderDropdownRow({
               kind: "working",
-              label: t("bots.overview.working"),
               open: workingOpen,
               onOpenChange: setWorkingOpen,
               runningCount,
@@ -93,7 +89,6 @@ export function BotOverviewPanel({
           : null}
         {renderDropdownRow({
           kind: "settled",
-          label: t("bots.overview.settled"),
           open: settledOpen,
           onOpenChange: setSettledOpen,
           runningCount: 0,

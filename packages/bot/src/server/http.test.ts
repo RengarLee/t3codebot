@@ -11,15 +11,19 @@ import * as HttpRouter from "effect/http/HttpRouter";
 
 import {
   BOT_FILES_ROUTE_PREFIX,
+  BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE,
   BOT_INSTRUCTIONS_FILE,
+  BOT_MEMORY_TALLY_ROUTE,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
+import { openBotStore } from "./db.ts";
 import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
 import {
@@ -53,9 +57,6 @@ describe("bot server module", () => {
         'version: "0.2.0"',
         'status: "active" # draft | active',
         'summary: "日程统筹与待办跟踪"',
-        'in_scope: ["日程", "待办"]',
-        "out_of_scope: not-a-list",
-        'projects: ["/tmp/repo"]',
         'working_folders: ["/tmp/notes", "/tmp/docs"]',
         "runtime:",
         '  session_mode: "fresh_per_run"',
@@ -67,8 +68,6 @@ describe("bot server module", () => {
       version: "0.2.0",
       status: "active",
       summary: "日程统筹与待办跟踪",
-      inScope: ["日程", "待办"],
-      projects: ["/tmp/repo"],
       workingFolders: ["/tmp/notes", "/tmp/docs"],
       sessionMode: "fresh_per_run",
     });
@@ -145,7 +144,7 @@ describe("bot server module", () => {
       expect(yield* fs.exists(`${created.path}/SOUL.md`)).toBe(false);
       expect(yield* fs.exists(`${created.path}/POLICY.md`)).toBe(false);
       expect(yield* fs.exists(`${created.path}/INSTRUCTIONS.md`)).toBe(false);
-      expect(yield* fs.exists(`${created.path}/MEMORY.md`)).toBe(true);
+      expect(yield* fs.exists(`${created.path}/MEMORY.md`)).toBe(false);
 
       const duplicate = yield* Effect.exit(createBotInStateDir(stateDir, { name: "代码评审助手" }));
       expect(Exit.isFailure(duplicate)).toBe(true);
@@ -156,19 +155,15 @@ describe("bot server module", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
-  it.effect("keeps exactly one main bot and lists every other bot as a sub-bot", () =>
+  it.effect("keeps exactly one main bot with its instructions rendered", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped();
-      const sub = yield* createBotInStateDir(stateDir, {
-        name: "Bot",
-        summary: "Researches upstream T3 changes.",
-        inScope: ["external research"],
-      });
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
 
-      const main = yield* ensureMainBotInStateDir(stateDir);
-      expect(main).toMatchObject({ id: MAIN_BOT_ID, role: "main" });
+      const main = yield* ensureMainBotInStateDir(stateDir, store);
+      expect(main).toMatchObject({ id: MAIN_BOT_ID });
       expect(main.path).toBe(path.join(stateDir, "bots", MAIN_BOT_ID));
 
       const instructionsPath = path.join(main.path, "workspace", "AGENTS.md");
@@ -176,35 +171,25 @@ describe("bot server module", () => {
       expect(initialInstructions).toContain(JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA));
       expect(initialInstructions).toContain(JSON.stringify(BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA));
       expect(initialInstructions).not.toContain("Settings → Bots");
+      expect(initialInstructions.toLowerCase()).not.toContain("sub-bot");
       expect(yield* fs.readFileString(path.join(main.path, "workspace", "CLAUDE.md"))).toBe(
         "@AGENTS.md\n",
       );
-      expect(initialInstructions).toContain("No sub-bots yet.");
 
-      // Bot routes only to active sub-bots that already have their own project.
-      const again = yield* ensureMainBotInStateDir(
-        stateDir,
-        new Map([[sub.id, { projectId: "sub-project", homeThreadId: null }]]),
-      );
+      const again = yield* ensureMainBotInStateDir(stateDir, store);
       expect(again.path).toBe(main.path);
-      expect(yield* fs.readFileString(instructionsPath)).toContain(
-        `| Bot: Researches upstream T3 changes. | sub-project | ${sub.id} | external research |  |`,
-      );
 
       const listed = yield* listStateDirBots(stateDir);
-      expect(listed.bots.map((bot) => [bot.id, bot.role])).toEqual(
-        [
-          [MAIN_BOT_ID, "main"],
-          [sub.id, "sub"],
-        ].sort(([a], [b]) => String(a).localeCompare(String(b))),
-      );
+      expect(listed.bots.map((bot) => bot.id)).toEqual([MAIN_BOT_ID]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
   it.effect("refuses bot routes without a credential that grants the access", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const stateDir = yield* fs.makeTempDirectoryScoped();
+      const accesses: string[] = [];
       const authorize: BotServerHostShape["authorize"] = (request, access) => {
+        accesses.push(access);
         const credential = request.headers.authorization;
         if (credential === undefined) {
           return Effect.fail(new BotHostAuthError({ status: 401, detail: "Missing credential." }));
@@ -214,7 +199,15 @@ describe("bot server module", () => {
           : Effect.void;
       };
       const routes = botHttpRoutesLayer.pipe(
-        Layer.provide(Layer.succeed(BotServerHost, { stateDir, authorize })),
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize,
+            readHomeBanEvidence: () => Effect.die("unused"),
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+          }),
+        ),
         Layer.provide(nodeLayer),
       );
       const send = (path: string, init: { method?: string; token?: string; body?: unknown }) =>
@@ -254,6 +247,17 @@ describe("bot server module", () => {
             expect(
               (await handler(send(BOT_LIST_ROUTE, { method: "GET", token: "reader" }))).status,
             ).toBe(200);
+            expect((await handler(send(BOT_MEMORY_ROUTE, { method: "GET" }))).status).toBe(401);
+            const memoryView = await handler(
+              send(BOT_MEMORY_ROUTE, { method: "GET", token: "reader" }),
+            );
+            expect(memoryView.status).toBe(200);
+            expect(await memoryView.json()).toEqual({
+              facts: [],
+              notes: [],
+              domains: [],
+              bans: [],
+            });
 
             const read = await handler(
               send(`${BOT_FILES_ROUTE_PREFIX}/read`, {
@@ -263,6 +267,82 @@ describe("bot server module", () => {
             );
             expect(read.status).toBe(200);
             expect(JSON.stringify(await read.json())).not.toContain("pwned");
+
+            const memory = (command: string, token: string, body: unknown = {}) =>
+              handler(send(`${BOT_MEMORY_ROUTE_PREFIX}/${command}`, { token, body }));
+            accesses.length = 0;
+            expect((await memory("list", "reader")).status).toBe(200);
+            expect((await memory("dreamNow", "reader")).status).toBe(403);
+            const tidy = await memory("dreamNow", "operator");
+            expect(tidy.status).toBe(200);
+            expect(await tidy.json()).toEqual({ started: false, reason: "Bot is not running yet" });
+            expect((await memory("search", "reader", { query: "周报" })).status).toBe(200);
+            expect(accesses).toEqual(["read", "operate", "operate", "read"]);
+            const list = await memory("list", "operator");
+            expect(list.status).toBe(200);
+            expect(await list.json()).toEqual({ facts: [], notes: [], domains: [], bans: [] });
+            const search = await memory("search", "operator", { query: "周报" });
+            expect(await search.json()).toEqual({ hits: [] });
+            expect((await memory("search", "operator", { nope: 1 })).status).toBe(400);
+            expect((await memory("forget", "operator")).status).toBe(404);
+          }),
+        ({ dispose }) => Effect.promise(() => dispose()),
+      );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("tallies what each matter recalled and what its review saved to memory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore((yield* resolveBotStoragePaths(stateDir)).sqlitePath);
+      yield* store.recordDeliveryMemory("matter", "bot:receipt:one", ["Reports go to Alice"], {
+        ordinal: 1,
+        sources: [],
+      });
+
+      const routes = botHttpRoutesLayer.pipe(
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize: () => Effect.void,
+            readHomeBanEvidence: () => Effect.die("unused"),
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+          }),
+        ),
+        Layer.provide(nodeLayer),
+      );
+      const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+      const tally = (body: unknown) =>
+        new Request(`http://localhost${BOT_MEMORY_TALLY_ROUTE}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+        (web) =>
+          Effect.promise(async () => {
+            const response = await web.handler(
+              tally({ deliveryIds: ["bot:receipt:one", "quiet"] }),
+              services,
+            );
+            expect(await response.json()).toEqual({
+              tallies: [
+                {
+                  deliveryId: "bot:receipt:one",
+                  recalled: ["Reports go to Alice"],
+                  saved: [],
+                },
+                { deliveryId: "quiet", recalled: [], saved: [] },
+              ],
+            });
+            expect(
+              await (await web.handler(tally({ threadIds: ["matter"] }), services)).json(),
+            ).toEqual({ tallies: [] });
+            const tooMany = Array.from({ length: 21 }, (_, index) => `t${index}`);
+            expect((await web.handler(tally({ deliveryIds: tooMany }), services)).status).toBe(400);
           }),
         ({ dispose }) => Effect.promise(() => dispose()),
       );

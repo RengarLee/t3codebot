@@ -32,9 +32,9 @@ Cases are JSON lines in `cases/`, one file per area. The case schema in `run.ts`
 
 Check that the case builds with `--dry-run --case <id>`. Then run it on the text before your fix, where it must fail, and on the text after, where it must pass.
 
-Bot session sender cases (`bot-session-{main,sub}-{user,agent}`) are generated in
+Bot session sender cases (`bot-session-main-{user,agent}`) are generated in
 `botSessionCases.ts` from the current Bot instructions and provider sender notes. They cover direct
-user messages and MainBot follow-ups in both MainBot-owned and specialist-owned sessions.
+user messages and MainBot follow-ups in Bot-created sessions.
 
 ## Device manager cases
 

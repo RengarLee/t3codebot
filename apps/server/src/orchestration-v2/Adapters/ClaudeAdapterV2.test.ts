@@ -60,6 +60,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import { BotToolGuardRegistry, type BotToolGuardInput } from "@t3tools/bot/server/banGuard";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Clock from "effect/Clock";
@@ -3195,7 +3196,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: NodePath.resolve("/workspace"),
         }),
       });
       const sourceProviderThread = yield* runtime.ensureThread({
@@ -3207,7 +3208,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: NodePath.resolve("/workspace"),
         }),
       });
       const now = yield* DateTime.now;
@@ -3308,7 +3309,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          cwd: "/workspace",
+          cwd: NodePath.resolve("/workspace"),
         }),
       });
 
@@ -4152,6 +4153,62 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  it.effect("asks the bot ban guard before every tool call, even with full access", () =>
+    Effect.gen(function* () {
+      const asked: Array<BotToolGuardInput> = [];
+      yield* (yield* BotToolGuardRegistry).register((input) =>
+        Effect.sync(() => (asked.push(input), input.toolName === "WebFetch" ? "Banned." : null)),
+      );
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: DateTime.makeUnsafe(0),
+          attemptId: RunAttemptId.make("ban"),
+          text: "Go.",
+          attachments: [],
+        }),
+      );
+      const options = harness.getOpenedOptions()!;
+      const preToolUse = (tool_name: string) =>
+        options.hooks!.PreToolUse![0]!.hooks[0]!(
+          {
+            hook_event_name: "PreToolUse",
+            tool_name,
+            tool_input: {},
+            tool_use_id: "t",
+            session_id: WAKE_NATIVE_SESSION,
+            transcript_path: "/transcript.jsonl",
+            cwd: "/workspace",
+          },
+          "t",
+          { signal: new AbortController().signal },
+        );
+      assert.equal(options.permissionMode, "bypassPermissions");
+      assert.deepEqual(yield* Effect.promise(() => preToolUse("WebFetch")), {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: "Banned.",
+        },
+      });
+      // {} leaves T3's own permission prompts in force; "allow" would skip them.
+      assert.deepEqual(yield* Effect.promise(() => preToolUse("Read")), {});
+      assert.deepInclude(asked[0], { threadId: harness.threadId, provider: "claudeAgent" });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
@@ -8964,20 +9021,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   );
 
   describe("a model change after a Claude Code update", () => {
-    /** An install as the Claude installer lays it out: one file per version and a link. */
     const makeInstall = Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
-      const link = NodePath.join(root, "claude");
+      const link = NodePath.join(root, "current");
+      const executable = (yield* HostProcess.Platform) === "win32" ? "claude.exe" : "claude";
       const install = (version: string) => {
-        const file = NodePath.join(root, version);
-        NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
-        NodeFS.rmSync(link, { force: true });
-        NodeFS.symlinkSync(file, link);
+        const directory = NodePath.join(root, version);
+        NodeFS.mkdirSync(directory);
+        NodeFS.writeFileSync(NodePath.join(directory, executable), "#!/bin/sh\n", { mode: 0o755 });
+        if (NodeFS.existsSync(link)) NodeFS.unlinkSync(link);
+        NodeFS.symlinkSync(directory, link, "junction");
       };
       install("1.0.0");
       return {
-        settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: link },
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: NodePath.join(link, executable) },
         update: () => install("1.0.1"),
       };
     });

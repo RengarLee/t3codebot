@@ -15,7 +15,6 @@ import {
   type BotHostSyncProjectFoldersInput,
 } from "./host.ts";
 import {
-  createBotInStateDir,
   ensureMainBotInStateDir,
   listStateDirBots,
   parseBotYaml,
@@ -29,6 +28,8 @@ function makeHost(options?: { readonly failSync?: boolean }) {
   const projectsByRoot = new Map<string, string>();
   const synced: Array<BotHostSyncProjectFoldersInput> = [];
   const orchestration: BotHostOrchestrationShape = {
+    isThreadBusy: () => Effect.succeed(false),
+    readOpenSessions: () => Effect.succeed([]),
     readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
     ensureProject: ({ workspaceRoot }) =>
       Effect.sync(() => {
@@ -50,7 +51,10 @@ function makeHost(options?: { readonly failSync?: boolean }) {
     sendMessage: () => Effect.die("unused"),
     settleThread: () => Effect.void,
     readRunResult: () => Effect.succeed(null),
+    findSilentRuns: () => Effect.succeed([]),
+    interruptRun: () => Effect.void,
     readThreadMessages: () => Effect.succeed(null),
+    readDeliveryMemoryContext: () => Effect.succeed(null),
     subscribeThreadEvents: () => Stream.empty,
   };
   return { orchestration, projectsByRoot, synced };
@@ -86,7 +90,7 @@ describe("bot working folders", () => {
   });
 
   it.effect(
-    "updates main bot and sub-bot working folders, syncs T3 trackedFolders, and regenerates AGENTS.md",
+    "syncs working folders to the project while AGENTS.md points to the runtime folder list",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -102,7 +106,7 @@ describe("bot working folders", () => {
         yield* fs.makeDirectory(reportsDir, { recursive: true });
         yield* fs.makeDirectory(repoDir, { recursive: true });
 
-        yield* ensureMainBotInStateDir(stateDir);
+        yield* ensureMainBotInStateDir(stateDir, store);
         const mainAgentsPath = path.join(stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md");
         expect(yield* fs.readFileString(mainAgentsPath)).toContain("<workspace_folders>");
 
@@ -147,30 +151,6 @@ describe("bot working folders", () => {
         );
         expect(cleared.workingFolders).toEqual([]);
         expect(yield* fs.readFileString(mainAgentsPath)).toContain("<workspace_folders>");
-
-        // Sub-bot keeps its code projects table while keeping local working folder paths out of AGENTS.md.
-        const sub = yield* createBotInStateDir(stateDir, {
-          name: "Editor",
-          summary: "Edits drafts and docs.",
-          projects: [repoDir],
-        });
-        const updatedSub = yield* updateBotWorkingFolders(
-          { stateDir, store, orchestration: host.orchestration },
-          sub.id,
-          [reportsDir],
-        );
-        expect(updatedSub.workingFolders).toEqual([reportsDir]);
-        const subAgents = yield* fs.readFileString(path.join(sub.path, "workspace", "AGENTS.md"));
-        expect(subAgents).toContain("<workspace_folders>");
-        expect(subAgents).not.toContain(reportsDir);
-        expect(subAgents).toContain(`| ${repoDir} |`);
-        expect(subAgents).not.toContain("Settings → Bots");
-        const rosterAgents = yield* fs.readFileString(mainAgentsPath);
-        expect(rosterAgents).not.toContain(reportsDir);
-        expect(rosterAgents).not.toContain("Settings → Bots");
-        expect(subAgents).toContain(path.join(stateDir, "bots", "_shared", "skills"));
-        expect(subAgents).toContain(path.join(sub.path, "skills"));
-        expect(subAgents).toContain(`your bot id is \`${sub.id}\``);
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
@@ -188,25 +168,19 @@ describe("bot working folders", () => {
       yield* fs.makeDirectory(grammarDir, { recursive: true });
       yield* fs.makeDirectory(listeningDir, { recursive: true });
 
-      yield* ensureMainBotInStateDir(stateDir);
-      const tutor = yield* createBotInStateDir(stateDir, {
-        name: "英语教练",
-        summary: "Helps practice English.",
-        workingFolders: [grammarDir],
-      });
-      yield* store.upsertHome(tutor.id, { homeThreadId: null, projectId: "proj-tutor" });
+      yield* ensureMainBotInStateDir(stateDir, store);
+      yield* store.upsertHome(MAIN_BOT_ID, { homeThreadId: null, projectId: "proj-main" });
 
-      // Adding a new folder by botId keeps existing working folders intact.
+      // Adding a new folder keeps existing working folders intact.
+      yield* applyBotWorkingFoldersUpdate(deps, { add: [grammarDir], remove: [] });
       const added = yield* applyBotWorkingFoldersUpdate(deps, {
-        botId: tutor.id,
         add: [listeningDir],
         remove: [],
       });
       expect(added.workingFolders).toEqual([grammarDir, listeningDir]);
 
-      // Removing a folder by display name removes only that entry.
+      // Removing a folder removes only that entry.
       const removed = yield* applyBotWorkingFoldersUpdate(deps, {
-        botId: "英语教练",
         add: [],
         remove: [grammarDir],
       });
@@ -214,13 +188,12 @@ describe("bot working folders", () => {
 
       // Empty delta and missing folder fail validation without mutating stored folders.
       const emptyDeltaErr = yield* Effect.flip(
-        applyBotWorkingFoldersUpdate(deps, { botId: tutor.id, add: [], remove: [] }),
+        applyBotWorkingFoldersUpdate(deps, { add: [], remove: [] }),
       );
       expect(emptyDeltaErr._tag).toBe("BotWorkingFoldersValidationError");
 
       const missingDirErr = yield* Effect.flip(
         applyBotWorkingFoldersUpdate(deps, {
-          botId: tutor.id,
           add: [path.join(stateDir, "missing-folder")],
           remove: [],
         }),
@@ -228,7 +201,7 @@ describe("bot working folders", () => {
       expect(missingDirErr._tag).toBe("BotWorkingFoldersValidationError");
 
       const listed = yield* listStateDirBots(stateDir, yield* store.getHomesByBot());
-      expect(listed.bots.find((bot) => bot.id === tutor.id)?.workingFolders).toEqual([
+      expect(listed.bots.find((bot) => bot.id === MAIN_BOT_ID)?.workingFolders).toEqual([
         listeningDir,
       ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
@@ -244,7 +217,7 @@ describe("bot working folders", () => {
         const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
         const host = makeHost();
 
-        const main = yield* ensureMainBotInStateDir(stateDir);
+        const main = yield* ensureMainBotInStateDir(stateDir, store);
         const workspaceRoot = path.join(main.path, "workspace");
         const filePath = path.join(stateDir, "plain.txt");
         yield* fs.writeFileString(filePath, "hello");

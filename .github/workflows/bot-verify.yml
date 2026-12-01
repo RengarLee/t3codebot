@@ -33,6 +33,165 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # PRs targeting `dev` use `.github/actions/ci-changes` and always skip
+  # `@t3tools/mobile`. Pure bot-scoped PRs run targeted bot unit/web/adapter
+  # suites plus full-stack E2E instead of all 1,200+ upstream server/web tests.
+  # PRs to `main`, nightly upstream syncs, and releases run all non-mobile suites.
+  changes:
+    name: Detect Affected Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      bot_only: ${{ steps.resolve.outputs.bot_only }}
+      run_typecheck: ${{ steps.resolve.outputs.run_typecheck }}
+      run_bot_web: ${{ steps.resolve.outputs.run_bot_web }}
+      run_e2e: ${{ steps.resolve.outputs.run_e2e }}
+      run_web: ${{ steps.resolve.outputs.run_web }}
+      run_server: ${{ steps.resolve.outputs.run_server }}
+      run_packages: ${{ steps.resolve.outputs.run_packages }}
+      test_packages: ${{ steps.resolve.outputs.test_packages }}
+      needs_desktop_env: ${{ steps.resolve.outputs.needs_desktop_env }}
+    steps:
+      - name: Checkout workspace manifests
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /pnpm-workspace.yaml
+            /.github/scripts/ci-changes.cjs
+            /.github/actions/ci-changes/
+            /*/package.json
+            /*/*/package.json
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Detect affected jobs
+        id: detect
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+        uses: ./.github/actions/ci-changes
+
+      - name: Resolve verification matrix
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          RUN_FULL_INPUT: ${{ inputs.run_full_upstream_tests }}
+          DETECT_TYPECHECK: ${{ steps.detect.outputs.typecheck }}
+          DETECT_BUILD: ${{ steps.detect.outputs.build }}
+          DETECT_TEST: ${{ steps.detect.outputs.test }}
+          DETECT_TEST_PACKAGES: ${{ steps.detect.outputs.test_packages }}
+          DETECT_TEST_WEB: ${{ steps.detect.outputs.test_web }}
+          DETECT_TEST_SERVER: ${{ steps.detect.outputs.test_server }}
+        run: |
+          set -euo pipefail
+
+          is_bot_scoped_path() {
+            local file="$1"
+            [[ "${file##*/}" != "package.json" ]] || return 1
+            [[ "$file" =~ ^(packages/bot/|apps/web/src/components/bots/|docs/bot/|\.agents/skills/verify-t3code/) ]] && return 0
+            [[ "$file" =~ ^(apps/web/src/components/settings/BotsSettingsPanel\.tsx|apps/web/src/components/sidebar/SidebarBotsBar\.tsx|apps/web/src/routes/_chat\.settings\.bots\.tsx|apps/server/src/botHostAdapter(\.test)?\.ts|scripts/bot-[^/]+\.ts|scripts/scenarios/bot-[^/]+\.e2e\.ts|\.(agents|claude)/rules/bot-[^/]+\.md|evals/mcp-tool-use/botSessionCases\.ts)$ ]] && return 0
+            return 1
+          }
+
+          bot_only="false"
+          run_bot_web="false"
+
+          if [[ "$EVENT_NAME" == "pull_request" && "$BASE_REF" == "dev" ]]; then
+            run_typecheck="${DETECT_TYPECHECK:-true}"
+
+            run_e2e="false"
+            if [[ "${DETECT_BUILD:-true}" != "false" ]] \
+              || [[ ! -f "$RUNNER_TEMP/changed-paths" ]] \
+              || grep -qE '^(scripts/scenarios/|apps/web/scripts/verify-built-boot\.ts$)' "$RUNNER_TEMP/changed-paths"; then
+              run_e2e="true"
+            fi
+
+            has_eval_change="false"
+            if [[ -s "$RUNNER_TEMP/changed-paths" ]]; then
+              bot_only="true"
+              while IFS= read -r changed_file; do
+                [[ -z "$changed_file" ]] && continue
+                if [[ "$changed_file" == evals/* ]]; then
+                  has_eval_change="true"
+                fi
+                if ! is_bot_scoped_path "$changed_file"; then
+                  bot_only="false"
+                  break
+                fi
+              done < "$RUNNER_TEMP/changed-paths"
+            fi
+
+            if [[ "$bot_only" == "true" ]]; then
+              run_web="false"
+              run_server="false"
+              if [[ "${DETECT_TEST_WEB:-false}" != "false" ]]; then
+                run_bot_web="true"
+              fi
+              run_packages="false"
+              test_packages=""
+              needs_desktop_env="false"
+              if [[ "$has_eval_change" == "true" ]]; then
+                run_packages="true"
+                test_packages="@t3tools/evals"
+              fi
+            else
+              run_web="${DETECT_TEST_WEB:-true}"
+              run_server="${DETECT_TEST_SERVER:-true}"
+
+              run_packages="false"
+              test_packages=""
+              needs_desktop_env="false"
+              if [[ "${DETECT_TEST:-true}" != "false" ]]; then
+                if [[ -z "${DETECT_TEST_PACKAGES:-}" ]]; then
+                  run_packages="true"
+                  needs_desktop_env="true"
+                else
+                  filtered=()
+                  for pkg in $DETECT_TEST_PACKAGES; do
+                    # Mobile is not maintained in this fork; @t3tools/bot runs in typecheck_and_bot_tests.
+                    if [[ "$pkg" == "@t3tools/mobile" || "$pkg" == "@t3tools/bot" ]]; then
+                      continue
+                    fi
+                    filtered+=("$pkg")
+                    if [[ "$pkg" == "@t3tools/desktop" ]]; then
+                      needs_desktop_env="true"
+                    fi
+                  done
+                  if [[ ${#filtered[@]} -gt 0 ]]; then
+                    run_packages="true"
+                    test_packages="${filtered[*]}"
+                  fi
+                fi
+              fi
+            fi
+          else
+            full_upstream="true"
+            if [[ "$EVENT_NAME" != "pull_request" && "$RUN_FULL_INPUT" == "false" ]]; then
+              full_upstream="false"
+            fi
+            run_typecheck="true"
+            run_e2e="true"
+            run_web="$full_upstream"
+            run_server="$full_upstream"
+            run_packages="$full_upstream"
+            test_packages=""
+            needs_desktop_env="$full_upstream"
+          fi
+
+          {
+            echo "bot_only=$bot_only"
+            echo "run_typecheck=$run_typecheck"
+            echo "run_bot_web=$run_bot_web"
+            echo "run_e2e=$run_e2e"
+            echo "run_web=$run_web"
+            echo "run_server=$run_server"
+            echo "run_packages=$run_packages"
+            echo "test_packages=$test_packages"
+            echo "needs_desktop_env=$needs_desktop_env"
+          } | tee -a "$GITHUB_OUTPUT"
+
   footprint_and_quality:
     name: Footprint, Lint, i18n & Knip
     runs-on: ubuntu-24.04
@@ -75,6 +234,8 @@ jobs:
 
   typecheck_and_bot_tests:
     name: Typecheck & Bot Unit Tests
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_typecheck != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -90,9 +251,11 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
 
-      - name: Typecheck workspace
-        run: vp run typecheck
+      - name: Typecheck workspace (excluding mobile)
+        run: vp run --cache --parallel --concurrency-limit 4 --filter '!@t3tools/monorepo' --filter '!@t3tools/mobile' typecheck
 
       - name: Run @t3tools/bot unit tests
         run: vp run --filter @t3tools/bot test
@@ -100,6 +263,7 @@ jobs:
       - name: Run bot automation & glue unit tests
         run: |
           vp test run \
+            apps/server/src/botHostAdapter.test.ts \
             scripts/bot-check-footprint.test.ts \
             scripts/bot-rebrand.test.ts \
             scripts/bot-release-version.test.ts \
@@ -107,8 +271,58 @@ jobs:
             packages/shared/src/cliRelease.test.ts \
             apps/web/src/components/settings/settingsSearch.test.ts
 
+  bot_web_tests:
+    name: Bot Web Tests
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_bot_web == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref || '' }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium for bot web browser tests
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
+
+      - name: Run bot web unit & browser tests
+        run: vp run --filter @t3tools/web test src/components/bots
+
   e2e_scenarios:
     name: Full-Stack E2E Scenarios
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_e2e != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -124,6 +338,8 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
 
       - name: Resolve Playwright version
         id: playwright_version
@@ -140,8 +356,13 @@ jobs:
         if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node scripts/node_modules/playwright-core/cli.js install chromium ffmpeg
 
-      - name: Install Chromium system dependencies
-        run: node scripts/node_modules/playwright-core/cli.js install-deps chromium
+      - name: Install missing Chromium system dependencies
+        run: |
+          browsers=$(find "$HOME/.cache/ms-playwright" \( -name chrome -o -name chrome-headless-shell \) -type f)
+          test -n "$browsers"
+          if printf '%s\n' "$browsers" | xargs -d '\n' ldd | grep '=> not found'; then
+            node scripts/node_modules/playwright-core/cli.js install-deps chromium
+          fi
 
       - name: Build production web bundle & verify boot
         run: |
@@ -164,14 +385,15 @@ jobs:
           retention-days: 7
 
   web_tests:
-    name: Web Tests (${{ matrix.shard }}/2)
-    if: ${{ github.event_name == 'pull_request' || inputs.run_full_upstream_tests != false }}
+    name: Web Tests (${{ matrix.shard }}/3)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_web != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -185,6 +407,8 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
 
       - name: Resolve Playwright version
         id: playwright_version
@@ -213,14 +437,15 @@ jobs:
         run: vp run --filter @t3tools/web test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
   server_tests:
-    name: Server Tests (${{ matrix.shard }}/4)
-    if: ${{ github.event_name == 'pull_request' || inputs.run_full_upstream_tests != false }}
+    name: Server Tests (${{ matrix.shard }}/8)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_server != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -234,16 +459,53 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium for server browser integration tests
-        run: node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/server/node_modules/playwright-core/cli.js install-deps chromium
+          fi
+
+      - name: Restore Vitest module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       - name: Run server tests
-        run: vp run --filter t3 test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 3 apps/server
+
+      - name: Save Vitest module cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
   desktop_and_packages_tests:
     name: Desktop & Shared Packages Tests
-    if: ${{ github.event_name == 'pull_request' || inputs.run_full_upstream_tests != false }}
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.run_packages != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -257,30 +519,70 @@ jobs:
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
+      - name: Start installing native build libraries
+        if: needs.changes.outputs.needs_desktop_env == 'true'
+        run: |
+          (
+            set +e
+            sudo apt-get update -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
+              sudo apt-get install -y libsecret-1-dev pkg-config
+            echo "$?" > "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
+
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: false
 
       - name: Cache Electron download
+        if: needs.changes.outputs.needs_desktop_env == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
 
       - name: Ensure Electron runtime is installed
+        if: needs.changes.outputs.needs_desktop_env == 'true'
         run: vp run --filter @t3tools/desktop ensure:electron
 
-      - name: Install native build libraries
-        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config build-essential
+      - name: Finish installing native build libraries
+        if: needs.changes.outputs.needs_desktop_env == 'true'
+        timeout-minutes: 5
+        run: |
+          until test -s "$RUNNER_TEMP/apt-status"; do sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       - name: Run desktop & packages tests
-        run: vp run --parallel --concurrency-limit 4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' test
+        env:
+          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+        run: |
+          set -o pipefail
+          filters=(
+            --filter '!t3'
+            --filter '!@t3tools/monorepo'
+            --filter '!@t3tools/web'
+            --filter '!@t3tools/mobile'
+            --filter '!@t3tools/bot'
+          )
+          if [[ -n "$TEST_PACKAGES" ]]; then
+            filters=()
+            for package in $TEST_PACKAGES; do
+              filters+=(--filter "$package")
+            done
+          fi
+          vp run --parallel --concurrency-limit 4 "${filters[@]}" test
 
   verify_gate:
     name: All Verifications Passed
     needs:
       [
+        changes,
         footprint_and_quality,
         typecheck_and_bot_tests,
+        bot_web_tests,
         e2e_scenarios,
         web_tests,
         server_tests,
@@ -292,26 +594,30 @@ jobs:
     steps:
       - name: Assert all required verification jobs succeeded
         shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          results=(
-            "footprint_and_quality:${{ needs.footprint_and_quality.result }}"
-            "typecheck_and_bot_tests:${{ needs.typecheck_and_bot_tests.result }}"
-            "e2e_scenarios:${{ needs.e2e_scenarios.result }}"
-            "web_tests:${{ needs.web_tests.result }}"
-            "server_tests:${{ needs.server_tests.result }}"
-            "desktop_and_packages_tests:${{ needs.desktop_and_packages_tests.result }}"
-          )
-          failed=0
-          for entry in "${results[@]}"; do
-            name="${entry%%:*}"
-            status="${entry##*:}"
-            echo "$name: $status"
-            if [[ "$status" != "success" && "$status" != "skipped" ]]; then
-              failed=1
-            fi
-          done
-          if [[ "$failed" -ne 0 ]]; then
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if ! echo "$RESULTS" | jq -e '
+            .changes.result == "success"
+            and .footprint_and_quality.result == "success"
+            and (.changes.outputs as $g |
+              {
+                typecheck_and_bot_tests: $g.run_typecheck,
+                bot_web_tests: $g.run_bot_web,
+                e2e_scenarios: $g.run_e2e,
+                web_tests: $g.run_web,
+                server_tests: $g.run_server,
+                desktop_and_packages_tests: $g.run_packages
+              } as $gates |
+              all(
+                to_entries[] | select(.key != "changes" and .key != "footprint_and_quality");
+                .value.result == "success"
+                or (.value.result == "skipped" and $gates[.key] == "false")
+              )
+            )
+          ' > /dev/null; then
             echo "::error::Verification gate failed; blocking merge and release."
             exit 1
           fi

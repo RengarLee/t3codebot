@@ -1,15 +1,10 @@
 import { BotOverviewPanel, type BotOverviewDropdownRow } from "@t3tools/bot/web/BotOverviewPanel";
-import { useBotList } from "@t3tools/bot/web/botList";
-import { MAIN_BOT_ID, type BotSummary } from "@t3tools/bot/contracts";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
+import { MAIN_BOT_ID, type BotSessionReceiptView, type BotSummary } from "@t3tools/bot/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  resolveSettledThreadTimestamp,
-  resolveThreadActivityTimestamp,
-  sortSettledThreads,
-} from "@t3tools/client-runtime/state/thread-sort";
-import { resolveThreadCurrentPullRequestLink } from "@t3tools/client-runtime/thread-pull-requests";
+import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   ProjectId,
   type EnvironmentId,
@@ -17,20 +12,14 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { T, msg, useGT, useMessages } from "gt-react";
+import { useGT } from "gt-react";
 import {
   HomeIcon,
   PanelRightOpenIcon,
-  CheckIcon,
   ChevronDownIcon,
-  CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
-  CircleDotDashedIcon,
   MessageCircleQuestionIcon,
-  ShieldQuestionIcon,
-  Undo2Icon,
-  UserRoundIcon,
 } from "lucide-react";
 import {
   useLayoutEffect,
@@ -40,20 +29,19 @@ import {
   type ReactNode,
 } from "react";
 
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
-import { useSupportsMultiplePullRequests } from "../../hooks/useSupportsMultiplePullRequests";
-import { useThreadActions } from "../../hooks/useThreadActions";
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
-import { useOpenPrLink } from "../../lib/openPullRequestLink";
 import { openSideThread } from "../../lib/sideChatPane";
 import { cn } from "../../lib/utils";
 import { requestWorkspaceFocus, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
-import { useThreadShellsForProjectRefs } from "../../state/entities";
-import { useEnvironmentHttpBaseUrl } from "../../state/environments";
-import { formatRelativeTime } from "../../timestampFormat";
-import { useUiStateStore } from "../../uiStateStore";
+import { useProject, useThreadShellsForProjectRefs } from "../../state/entities";
+import {
+  useEnvironmentHttpBaseUrl,
+  useEnvironmentIdentities,
+  useEnvironmentMachines,
+} from "../../state/environments";
 import { useChatCanvas } from "../chat/ChatCanvasContext";
 import type { ThreadDetailsCard } from "../chat/ThreadDetailsCard";
 import { THREAD_DETAILS_CARD_GAP } from "../chat/threadDetailsCardLayout";
@@ -61,24 +49,21 @@ import {
   THREAD_DETAILS_PANEL_CHEVRON_CLASS,
   THREAD_DETAILS_PANEL_ROW_CLASS,
 } from "../chat/threadDetailsPanelStyles";
-import {
-  hasUnseenCompletion,
-  resolveSidebarRowStatus,
-  resolveThreadLastVisitedAt,
-  shouldRecedeSidebarThread,
-  sortThreadsForSidebar,
-} from "../Sidebar.logic";
-import {
-  ThreadPullRequestBadgeControl,
-  prStatusIndicator,
-  resolveThreadPullRequestBadge,
-  useLinkedThreadPullRequest,
-} from "../ThreadStatusIndicators";
-import { InlineButton } from "../ui/button";
+import { sortThreadsForSidebar, useSnoozeWakeClock } from "../Sidebar.logic";
+import { SidebarThreadRow } from "../sidebar/SidebarThreadRow";
 import { Popover, PopoverPopup } from "../ui/popover";
 import { ScrollArea } from "../ui/scroll-area";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { TooltipPopup } from "../ui/tooltip";
 
+import {
+  BOT_TICKET_PRIORITY,
+  isBotTicketThread,
+  isBotTicketSnoozed,
+  resolveBotTicket,
+  type BotTicketStatus,
+} from "./botTicketStatus";
+import { useThreadSettleAction } from "./BotSessionSettleControl";
+import { botTicketActions } from "./botTicketActions";
 import { botDetailsPanelTitle } from "./botDetailsSurface";
 
 type HostDetailsProps = Pick<ComponentProps<typeof ThreadDetailsCard>, "anchor" | "handle"> & {
@@ -106,25 +91,20 @@ export function withBotThreadDetails<P extends HostDetailsProps>(Host: Component
 
 export function countBotActiveSessionStatuses(
   activeSessions: ReadonlyArray<EnvironmentThreadShell>,
-  threadLastVisitedAtById: Readonly<Record<string, string | undefined>>,
+  receipts: ReadonlyMap<string, BotSessionReceiptView>,
+  now: number,
 ): { readonly attentionCount: number; readonly runningCount: number; readonly doneCount: number } {
   let attentionCount = 0;
   let runningCount = 0;
   let doneCount = 0;
   for (const thread of activeSessions) {
-    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
-    const lastVisitedAt = resolveThreadLastVisitedAt(
-      thread.lastVisitedAt,
-      threadLastVisitedAtById[scopedThreadKey(threadRef)],
-    );
-    const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
-    if (status === "approval" || status === "input" || status === "request") {
-      attentionCount += 1;
-    } else if (status === "preparing" || status === "working" || status === "waiting") {
-      runningCount += 1;
-    } else if (status === "ready" && hasUnseenCompletion({ ...thread, lastVisitedAt })) {
-      doneCount += 1;
-    }
+    if (!isBotTicketThread(thread) || isBotTicketSnoozed(thread, now)) continue;
+    const { status } = resolveBotTicket(thread, receipts.get(thread.id));
+    if (status === null) continue;
+    const priority = BOT_TICKET_PRIORITY[status];
+    if (priority === 0) attentionCount += 1;
+    else if (priority === 1) doneCount += 1;
+    else if (priority === 2) runningCount += 1;
   }
   return { attentionCount, runningCount, doneCount };
 }
@@ -183,19 +163,6 @@ export function BotSessionStatusPills({
   );
 }
 
-function isWorkingBotSession(
-  thread: EnvironmentThreadShell,
-  threadLastVisitedAtById: Readonly<Record<string, string | undefined>>,
-): boolean {
-  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
-  const lastVisitedAt = resolveThreadLastVisitedAt(
-    thread.lastVisitedAt,
-    threadLastVisitedAtById[scopedThreadKey(threadRef)],
-  );
-  const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
-  return status === "preparing" || status === "working" || status === "waiting";
-}
-
 function BotThreadDetails({
   anchor,
   handle,
@@ -209,32 +176,45 @@ function BotThreadDetails({
 }) {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const navigate = useNavigate();
-  const { settleThread, unsettleThread } = useThreadActions();
-  const threadLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const receipts = useBotReceipts(useEnvironmentHttpBaseUrl(environmentId), true);
   const projectRefs = bots.flatMap((candidate) =>
     candidate.projectId === null
       ? []
       : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
   );
   const sessions = useThreadShellsForProjectRefs(projectRefs).filter(
-    (thread) => thread.archivedAt === null && thread.id !== bot.homeThreadId,
+    (thread) => isBotTicketThread(thread) && thread.id !== bot.homeThreadId,
   );
-  const sessionsById = new Map(sessions.map((thread) => [thread.id as string, thread]));
-  const isSettled = (thread: EnvironmentThreadShell) => thread.settledOverride === "settled";
-  const unsettled = sessions.filter((thread) => !isSettled(thread));
-  const working = sortThreadsForSidebar(
-    unsettled.filter((thread) => isWorkingBotSession(thread, threadLastVisitedAtById)),
+  const now = useSnoozeWakeClock(sessions);
+  const sessionsById = new Map<string, EnvironmentThreadShell>(
+    sessions.map((thread) => [thread.id, thread]),
   );
-  const active = sortThreadsForSidebar(
-    unsettled.filter((thread) => !isWorkingBotSession(thread, threadLastVisitedAtById)),
+  const tickets = new Map(
+    sessions.map((thread) => [thread.id, resolveBotTicket(thread, receipts.get(thread.id))]),
   );
+  const isSettled = (thread: EnvironmentThreadShell) =>
+    tickets.get(thread.id)?.status === "settled";
+  const priority = (thread: EnvironmentThreadShell) => {
+    if (isBotTicketSnoozed(thread, now)) return 2;
+    const status = tickets.get(thread.id)?.status;
+    return status == null ? 2 : BOT_TICKET_PRIORITY[status];
+  };
+  const isWorking = (thread: EnvironmentThreadShell) => {
+    const status = tickets.get(thread.id)?.status;
+    return status != null && BOT_TICKET_PRIORITY[status] === 2;
+  };
+  const working = sortThreadsForSidebar(sessions.filter(isWorking));
+  const active = [
+    ...sortThreadsForSidebar(sessions.filter((thread) => !isSettled(thread) && !isWorking(thread))),
+  ].sort((a, b) => priority(a) - priority(b));
   const settled = sortSettledThreads(sessions.filter(isSettled));
   const panelRef = scopeThreadRef(environmentId, threadId);
+  const actions = botTicketActions(panelRef);
   const openSession = (id: ThreadId, intent: SideThreadOpenIntent) => {
     openSideThread({
       threadRef: scopeThreadRef(environmentId, id),
       panelRef,
-      intent,
+      intent: intent === "alternate" ? "main" : intent,
       navigate: (ref) =>
         void navigate({
           to: "/$environmentId/$threadId",
@@ -274,14 +254,15 @@ function BotThreadDetails({
             <BotSessionRow
               key={id}
               thread={thread}
-              settled={isSettled(thread)}
+              status={tickets.get(thread.id)?.status ?? null}
+              outcome={tickets.get(thread.id)?.outcome}
+              snoozed={isBotTicketSnoozed(thread, now)}
               current={thread.id === threadId}
               onOpen={(targetId, intent) => {
                 onSelect();
-                openSession(targetId, intent);
-              }}
-              onToggleSettle={(targetRef, currentlySettled) => {
-                void (currentlySettled ? unsettleThread(targetRef) : settleThread(targetRef));
+                if (intent === "primary")
+                  actions.select(thread, tickets.get(thread.id)?.status ?? null);
+                else openSession(targetId, intent);
               }}
             />
           );
@@ -293,6 +274,7 @@ function BotThreadDetails({
 }
 
 function BotSessionDropdownRow({ row }: { readonly row: BotOverviewDropdownRow }) {
+  const gt = useGT();
   return (
     <div className="flex flex-col">
       <button
@@ -306,7 +288,11 @@ function BotSessionDropdownRow({ row }: { readonly row: BotOverviewDropdownRow }
           row.open && "bg-black/[0.035] dark:bg-white/[0.08]",
         )}
       >
-        <span className="min-w-0 flex-1 truncate">{row.label}</span>
+        <span className="min-w-0 flex-1 truncate">
+          {row.kind === "working"
+            ? gt("Working", { $context: "sidebar section" })
+            : gt("Settled", { $context: "sidebar section" })}
+        </span>
         <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
           <BotSessionStatusPills
             attentionCount={0}
@@ -465,247 +451,121 @@ function BotDetailsCard({
   );
 }
 
-const STATUS_ICONS = {
-  working: CircleDashedIcon,
-  waiting: CircleDotDashedIcon,
-  input: MessageCircleQuestionIcon,
-  request: UserRoundIcon,
-  approval: ShieldQuestionIcon,
-  failed: CircleAlertIcon,
-  done: CircleCheckIcon,
-} as const;
+const ignoreSidebarAction = () => {};
+const sessionRowDefaults = {
+  snoozeSupported: false,
+  pinningSupported: false,
+  dropVerb: null,
+  dragOverPinned: false,
+  sweepAction: null,
+  snoozeWakeLabelText: null,
+  wokeAt: null,
+  readOpensPullRequestsInRightPanel: () => false,
+  jumpLabel: null,
+  providerEntryByInstanceId: new Map(),
+  onStartRename: ignoreSidebarAction,
+  onRenameTitleChange: ignoreSidebarAction,
+  onCommitRename: ignoreSidebarAction,
+  onCancelRename: ignoreSidebarAction,
+  isRenaming: false,
+  renamingTitle: "",
+  onContextMenu: ignoreSidebarAction,
+  onActionSweepStart: ignoreSidebarAction,
+  onSnooze: ignoreSidebarAction,
+  onUnsnooze: ignoreSidebarAction,
+  onUnpin: ignoreSidebarAction,
+  onAcknowledgeWoke: ignoreSidebarAction,
+} satisfies Partial<ComponentProps<typeof SidebarThreadRow>>;
 
-// Status, PR badge and time mirror SidebarThreadRow's folder rows; copied so the upstream row stays untouched.
+const SIDEBAR_TICKET_STATUS: Partial<
+  Record<
+    BotTicketStatus,
+    NonNullable<ComponentProps<typeof SidebarThreadRow>["embedded"]>["status"]
+  >
+> = {
+  blocked: "waiting",
+  needs_decision: "input",
+  done: "done",
+  failed: "failed",
+  settled: "ready",
+};
+
 function BotSessionRow({
   thread,
-  settled,
+  status,
+  outcome,
+  snoozed,
   current,
   onOpen,
-  onToggleSettle,
 }: {
   readonly thread: EnvironmentThreadShell;
-  readonly settled: boolean;
+  readonly status: BotTicketStatus | null;
   readonly current: boolean;
   readonly onOpen: (threadId: ThreadId, intent: SideThreadOpenIntent) => void;
-  readonly onToggleSettle: (threadRef: ScopedThreadRef, settled: boolean) => void;
+  readonly outcome: string | undefined;
+  readonly snoozed: boolean;
 }) {
-  const gt = useGT();
-  const messages = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const folderRows = useClientSettings((settings) => settings.boringSidebarEnabled);
+  const multiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
+  const project = useProject({ environmentId: thread.environmentId, projectId: thread.projectId });
+  const environmentLabel =
+    useEnvironmentIdentities().find(
+      (environment) => environment.environmentId === thread.environmentId,
+    )?.label ?? null;
+  const environmentMachine = useEnvironmentMachines().get(thread.environmentId) ?? "server";
   const trigger = useSideThreadTrigger();
-  const triggerProps = trigger((intent) => onOpen(thread.id, intent), { panel: true });
-  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
-  const localLastVisitedAt = useUiStateStore(
-    (state) => state.threadLastVisitedAtById[scopedThreadKey(threadRef)],
-  );
-  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
-  const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
-  const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const recede = shouldRecedeSidebarThread({
-    status,
-    isUnread,
-    isWoke: false,
-    isActive: current,
-    isSelected: false,
+  const { onClick, onKeyDown, ...events } = trigger((intent) => onOpen(thread.id, intent), {
+    panel: true,
   });
-  const topStatus =
-    status === "preparing" || status === "working"
-      ? {
-          label:
-            status === "preparing"
-              ? gt("Setting up")
-              : thread.goal?.status === "active"
-                ? gt("Goal", { $context: "thread status: working on a goal" })
-                : gt("Working", { $context: "thread status" }),
-          icon: "working" as const,
-          className: "text-info-foreground",
-        }
-      : status === "waiting"
-        ? {
-            label: gt("Waiting", { $context: "thread status" }),
-            icon: "waiting" as const,
-            className: "text-muted-foreground",
-          }
-        : status === "approval"
-          ? {
-              label: gt("Approval", { $context: "thread status: needs approval" }),
-              icon: "approval" as const,
-              className: "text-warning-foreground",
-            }
-          : status === "input"
-            ? {
-                label: gt("Input", { $context: "thread status: needs user input" }),
-                icon: "input" as const,
-                className: "text-indigo-600 dark:text-indigo-300",
-              }
-            : status === "request"
-              ? {
-                  label: gt("Request", { $context: "thread status: guest request" }),
-                  icon: "request" as const,
-                  className: "text-guest-foreground",
-                }
-              : status === "limited"
-                ? {
-                    label: gt("Limited", { $context: "thread status: usage limited" }),
-                    icon: "failed" as const,
-                    className: "text-warning-foreground",
-                  }
-                : status === "failed"
-                  ? {
-                      label: gt("Failed", { $context: "thread status" }),
-                      icon: "failed" as const,
-                      className: "text-error-foreground",
-                    }
-                  : isUnread
-                    ? {
-                        label: gt("Done", { $context: "thread status" }),
-                        icon: "done" as const,
-                        className: "text-success-foreground",
-                      }
-                    : null;
-  const StatusIcon = topStatus === null ? null : STATUS_ICONS[topStatus.icon];
-
-  const openPrLink = useOpenPrLink();
-  const linkedPullRequest = useLinkedThreadPullRequest(
-    thread.environmentId,
-    thread.linkedPullRequest,
-    true,
-    thread.pullRequests,
-    thread.branchPullRequest,
-  );
-  const pr = linkedPullRequest?.pr ?? null;
-  const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
-  const currentLinkedPr = supportsMultiplePullRequests
-    ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
-    : null;
-  const prBadgeShape = supportsMultiplePullRequests
-    ? resolveThreadPullRequestBadge(thread.pullRequests)
-    : null;
-  const prBadge =
-    prBadgeShape?.kind === "stack" || pr || currentLinkedPr ? (
-      <ThreadPullRequestBadgeControl
-        render={<InlineButton />}
-        badge={prBadgeShape}
-        pullRequests={thread.pullRequests}
-        number={pr?.number ?? currentLinkedPr?.number}
-        url={pr?.url ?? currentLinkedPr?.url}
-        status={prStatusIndicator(pr, linkedPullRequest?.sourceControlProvider, messages)}
-        onOpenList={() => {
-          useRightPanelStore.getState().open(threadRef, "pull-requests");
-          if (!current) onOpen(thread.id, "main");
-        }}
-        onOpenPullRequest={(event, targetUrl) => {
-          const url = targetUrl ?? pr?.url ?? currentLinkedPr?.url;
-          if (url) openPrLink(event, url);
-        }}
-      />
-    ) : null;
+  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+  const settled = status === "settled";
+  const { canOperate, pending, toggle } = useThreadSettleAction(threadRef, settled);
+  const statusOverride = snoozed || status === null ? undefined : SIDEBAR_TICKET_STATUS[status];
 
   return (
-    <li className="list-none">
-      <div
-        role="button"
-        tabIndex={0}
-        aria-current={current ? "page" : undefined}
-        {...triggerProps}
-        onKeyDown={(event) => {
-          triggerProps.onKeyDown?.(event);
-          if (event.defaultPrevented) return;
-          if (event.key !== "Enter" && event.key !== " ") return;
-          event.preventDefault();
-          onOpen(thread.id, "primary");
-        }}
-        className={cn(
-          "group/sidebar-row relative flex h-9 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-md px-2.5 text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-          current
-            ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
-            : recede || settled
-              ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-              : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
-        )}
-      >
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate text-start text-sm",
-            recede || settled ? "font-normal" : "font-medium",
-            recede || settled
-              ? "text-foreground/75 group-hover/sidebar-row:text-foreground"
-              : "text-foreground",
-          )}
-        >
-          {thread.title}
-        </span>
-        {prBadge}
-        <span className="relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end tabular-nums text-secondary-label">
-          <span
-            className={cn(
-              "inline-flex items-center",
-              (settled ||
-                (status !== "preparing" && status !== "working" && status !== "waiting")) &&
-                "transition-opacity group-any-hover/sidebar-row:opacity-0 group-focus-within/sidebar-row:opacity-0",
-            )}
-          >
-            {topStatus !== null && StatusIcon !== null ? (
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 text-xs font-medium",
-                  topStatus.className,
-                )}
-              >
-                <StatusIcon aria-hidden className="size-3 shrink-0" />
-                {topStatus.label}
-              </span>
-            ) : (
-              <span className="text-xs">
-                <RelativeTimeLabel
-                  timestamp={
-                    settled
-                      ? resolveSettledThreadTimestamp(thread)
-                      : resolveThreadActivityTimestamp(thread)
-                  }
-                />
-              </span>
-            )}
-          </span>
-          {settled || (status !== "preparing" && status !== "working" && status !== "waiting") ? (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={settled ? gt("Un-settle thread") : gt("Settle thread")}
-                    data-testid={settled ? "bot-session-unsettle" : "bot-session-settle"}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onToggleSettle(threadRef, settled);
-                    }}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onKeyDown={(event) => event.stopPropagation()}
-                    className="pointer-events-none absolute inset-y-0 right-0 -mr-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100"
-                  />
-                }
-              >
-                {settled ? (
-                  <Undo2Icon className="mb-px size-3.5" />
-                ) : (
-                  <CheckIcon className="size-3" />
-                )}
-              </TooltipTrigger>
-              <TooltipPopup side="top">
-                {settled ? <T>Un-settle thread</T> : <T>Settle thread</T>}
-              </TooltipPopup>
-            </Tooltip>
-          ) : null}
-        </span>
-      </div>
-    </li>
+    <SidebarThreadRow
+      {...sessionRowDefaults}
+      thread={thread}
+      variant={
+        folderRows
+          ? multiline
+            ? "folder-multiline"
+            : "folder"
+          : settled || snoozed
+            ? "slim"
+            : "card"
+      }
+      project={project}
+      projectDisplayName={project?.title ?? null}
+      environmentLabel={environmentLabel}
+      environmentMachine={environmentMachine}
+      isPinned={thread.pinnedAt != null}
+      timestampFormat={timestampFormat}
+      variantAction={settled ? "unsettle" : "settle"}
+      settlementSupported={canOperate && !pending && (status === "done" || settled)}
+      onSettle={toggle}
+      onUnsettle={toggle}
+      isActive={current}
+      isRouteThread={current}
+      onThreadClick={(event) => onClick?.(event)}
+      onThreadActivate={() => onOpen(thread.id, "main")}
+      embedded={{
+        status: statusOverride,
+        tooltip: outcome ? (
+          <TooltipPopup className="max-w-80 whitespace-pre-line">{outcome}</TooltipPopup>
+        ) : null,
+        events: {
+          ...events,
+          onKeyDown: (event) => {
+            if (event.target !== event.currentTarget) return;
+            onKeyDown?.(event);
+            if (event.defaultPrevented || (event.key !== "Enter" && event.key !== " ")) return;
+            event.preventDefault();
+            onOpen(thread.id, "primary");
+          },
+        },
+      }}
+    />
   );
-}
-
-function RelativeTimeLabel({ timestamp }: { readonly timestamp: string | null }) {
-  const nowMinute = useNowMinute();
-  const resolve = useMessages();
-  if (timestamp === null) return null;
-  const parts = formatRelativeTime(timestamp, Date.parse(`${nowMinute}:00.000Z`), resolve);
-  if (parts === null) return null;
-  return parts.suffix === null ? resolve(msg("now", { $context: "relative time" })) : parts.value;
 }

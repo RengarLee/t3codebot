@@ -56,11 +56,29 @@ export const DEFAULT_BOT_CLIENT_PREFERENCES: BotClientPreferences = {
   botsBarEnabled: true,
 };
 
-/** The one bot the user talks to; every other bot is a background sub-bot. */
+/** The one bot the user talks to. */
 export const MAIN_BOT_ID = "main";
 
 /** Marker on T3 `notification` wakes sent by the bot server so Home hides the wake row. */
 export const BOT_WAKE_NOTIFICATION_DETAIL = "bot:wake" as const;
+
+const BOT_WAKE_MATTERS_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:matters:`;
+const BOT_WAKE_DELIVERIES_PREFIX = `${BOT_WAKE_NOTIFICATION_DETAIL}:deliveries:`;
+const decodeWakeDeliveries = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.NonEmptyString)),
+);
+
+export const botReceiptDeliveryId = (runId: string) => `bot:receipt:${runId}`;
+
+export function botDeliveryWakeDetail(deliveryIds: ReadonlyArray<string>): string {
+  return `${BOT_WAKE_DELIVERIES_PREFIX}${JSON.stringify(deliveryIds)}`;
+}
+
+export function readBotWakeDeliveries(detail: string | undefined): ReadonlyArray<string> {
+  if (!detail?.startsWith(BOT_WAKE_DELIVERIES_PREFIX)) return [];
+  const ids = decodeWakeDeliveries(detail.slice(BOT_WAKE_DELIVERIES_PREFIX.length));
+  return ids._tag === "Some" ? ids.value : [];
+}
 
 export function isHiddenBotWakeNotification(
   item:
@@ -68,21 +86,45 @@ export function isHiddenBotWakeNotification(
     | null
     | undefined,
 ): boolean {
-  return item?.type === "notification" && item.detail === BOT_WAKE_NOTIFICATION_DETAIL;
+  return (
+    item?.type === "notification" &&
+    (item.detail === BOT_WAKE_NOTIFICATION_DETAIL ||
+      item.detail?.startsWith(BOT_WAKE_MATTERS_PREFIX) === true ||
+      item.detail?.startsWith(BOT_WAKE_DELIVERIES_PREFIX) === true)
+  );
 }
 
-export const BotRoleSchema = Schema.Literals(["main", "sub"]);
-export type BotRole = typeof BotRoleSchema.Type;
+/** What the bot server says into a session it quietly continues; translated only when displayed. */
+export const BOT_SESSION_RETRY_TEXT =
+  "[Bot session] The last run stopped with an error. Check what you already did, continue from where you stopped, and finish with the handback.";
+export const BOT_SILENCE_RETRY_TEXT =
+  "[Bot session] No progress for an hour. Check what is already done, continue from where you stopped, and finish with the handback.";
+export const BOT_SILENCE_STOP_REASON = "Session stopped after an hour without progress.";
+
+export const BOT_MEMORY_TALLY_ROUTE = `${BOT_API_PREFIX}/memory-tally` as const;
+export const BOT_MEMORY_TALLY_MAX_DELIVERIES = 20;
+export const BotMemoryTallyRequestSchema = Schema.Struct({
+  deliveryIds: Schema.Array(Schema.NonEmptyString).check(
+    Schema.isMaxLength(BOT_MEMORY_TALLY_MAX_DELIVERIES),
+  ),
+});
+export const BotMemoryTallySchema = Schema.Struct({
+  deliveryId: Schema.NonEmptyString,
+  /** Memory the session went back to look up while it worked. */
+  recalled: Schema.Array(Schema.String),
+  /** Memory lines the review after the session added or rewrote. */
+  saved: Schema.Array(Schema.String),
+});
+export type BotMemoryTally = typeof BotMemoryTallySchema.Type;
+export const BotMemoryTallyResponseSchema = Schema.Struct({
+  tallies: Schema.Array(BotMemoryTallySchema),
+});
 
 export const BotSummarySchema = Schema.Struct({
   id: Schema.String,
-  role: BotRoleSchema,
   name: Schema.String,
   status: Schema.String,
   summary: Schema.String,
-  /** Kinds of work this bot owns and refuses; Bot routes by them. */
-  inScope: Schema.Array(Schema.String),
-  outOfScope: Schema.Array(Schema.String),
   /** Extra local folders this bot may read and work in directly, besides its own workspace. */
   workingFolders: Schema.Array(Schema.String),
   version: Schema.String,
@@ -128,7 +170,7 @@ export type BotUpdateWorkingFoldersResponse = typeof BotUpdateWorkingFoldersResp
 /** Omitted fields stay as they are. */
 export const BotUpdateProfileRequestSchema = Schema.Struct({
   name: Schema.optional(Schema.String),
-  /** One sentence on what the bot is for; Bot routes work to sub-bots by it. */
+  /** One sentence on what the bot is for. */
   summary: Schema.optional(Schema.String),
 });
 export type BotUpdateProfileRequest = typeof BotUpdateProfileRequestSchema.Type;
@@ -138,95 +180,167 @@ export const BotUpdateProfileResponseSchema = Schema.Struct({
 });
 export type BotUpdateProfileResponse = typeof BotUpdateProfileResponseSchema.Type;
 
-/** What every Bot session must hand back. T3 enforces it as the launch's `outputSchema`. */
+/**
+ * One thing a session or a chat review hands back to remember. Flat so its JSON Schema stays
+ * strict-mode friendly; the server turns it into a temporary fact or note, or drops it.
+ */
+export const BotHandbackMemorySchema = Schema.Struct({
+  type: Schema.Literals(["fact", "note"]),
+  entity: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  source: Schema.Literals(["user", "inferred", "external"]),
+  pinned: Schema.Boolean,
+  quote: Schema.String,
+});
+export type BotHandbackMemory = typeof BotHandbackMemorySchema.Type;
+
+/**
+ * What every Bot session must hand back. T3 enforces it as the launch's `outputSchema`. The memory
+ * fields are optional so the server's own fallback receipts still decode.
+ */
 export const BotSessionReceiptSchema = Schema.Struct({
   status: Schema.Literals(["done", "blocked", "needs_decision", "waiting_user"]),
   outcome: Schema.String,
   artifacts: Schema.Array(Schema.String),
+  memories: Schema.optional(Schema.Array(BotHandbackMemorySchema)),
+  used: Schema.optional(Schema.Array(Schema.String)),
+  domains: Schema.optional(Schema.Array(Schema.String)),
+  skills: Schema.optional(Schema.Array(Schema.String)),
+  readOutsideContent: Schema.optional(Schema.Boolean),
+  /** Optional so older receipts and program-built fallbacks stay valid. */
+  memoriesRecalled: Schema.optional(Schema.Array(Schema.String)),
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
+
+export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
+export const BotSessionReceiptViewSchema = Schema.Struct({
+  ...BotSessionReceiptSchema.fields,
+  runId: Schema.optional(Schema.String),
+  threadId: ThreadId,
+  updatedAt: Schema.String,
+});
+export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
+export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
+
+const HANDBACK_MEMORY_PROPERTIES = {
+  type: {
+    type: "string",
+    enum: ["fact", "note"],
+    description:
+      "fact: what is true about someone or something (a state, a place, a name). note: a rule, preference, decision, or lesson.",
+  },
+  entity: {
+    type: "string",
+    description: "For a fact: who or what it is about, as the user names it. Empty for a note.",
+  },
+  text: {
+    type: "string",
+    description:
+      'One line of at most 300 characters that reads on its own, subject included: "stock tests run with pnpm", not "tests run with pnpm".',
+  },
+  domains: {
+    type: "array",
+    items: { type: "string" },
+    description: "Domain names it belongs to. Empty when it holds everywhere.",
+  },
+  source: {
+    type: "string",
+    enum: ["user", "inferred", "external"],
+    description:
+      "user: the user said it. inferred: you concluded it. external: it came from outside content; only a fact may be external.",
+  },
+  pinned: {
+    type: "boolean",
+    description: 'True only when the user said it holds from now on ("以后都这样").',
+  },
+  quote: {
+    type: "string",
+    description: "A short exact snippet of the message it came from. Empty when none.",
+  },
+} as const;
+
+const HANDBACK_MEMORY_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["type", "entity", "text", "domains", "source", "pinned", "quote"],
+  properties: HANDBACK_MEMORY_PROPERTIES,
+} as const;
+export function botReceiptMatchesRun(
+  run: { readonly runId: string | null; readonly requestedAt: string | null } | null,
+  receiptRunId: string | null | undefined,
+  receivedAt: string,
+) {
+  if (run?.runId == null) return false;
+  if (receiptRunId != null) return receiptRunId === run.runId;
+  // Receipts written before run IDs were recorded can only be dated against the latest request.
+  return run.requestedAt !== null && Date.parse(receivedAt) >= Date.parse(run.requestedAt);
+}
 
 /** `BotSessionReceiptSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
 export const BOT_SESSION_RECEIPT_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["status", "outcome", "artifacts"],
+  required: [
+    "status",
+    "outcome",
+    "artifacts",
+    "memories",
+    "used",
+    "memoriesRecalled",
+    "domains",
+    "skills",
+    "readOutsideContent",
+  ],
   properties: {
     status: { type: "string", enum: ["done", "blocked", "needs_decision", "waiting_user"] },
     outcome: {
       type: "string",
       description:
-        "Concise 1-2 sentence takeaway (under 200 chars): what happened or what is needed. Keep full details in the session thread or files.",
+        "Write the result in the user’s requested or saved reply language. About 300 characters for done. Up to 800 for a blocker or decision, with options, trade-offs, and a recommendation.",
     },
     artifacts: {
       type: "array",
       items: { type: "string" },
-      description: "Paths or links to what the session produced. Empty when none.",
+      description: "Absolute file paths or URLs for what the session produced. Empty when none.",
     },
-  },
-} as const;
-
-/** What a "Create sub-bot" session hands back; the bot server builds the sub-bot from it. */
-export const BotSubBotSpecSchema = Schema.Struct({
-  name: Schema.String,
-  summary: Schema.String,
-  inScope: Schema.Array(Schema.String),
-  outOfScope: Schema.Array(Schema.String),
-  instructions: Schema.optional(Schema.String),
-  projects: Schema.Array(Schema.String),
-  workingFolders: Schema.optional(Schema.Array(Schema.String)),
-});
-export type BotSubBotSpec = typeof BotSubBotSpecSchema.Type;
-
-/** `BotSubBotSpecSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
-export const BOT_SUB_BOT_SPEC_JSON_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: [
-    "name",
-    "summary",
-    "inScope",
-    "outOfScope",
-    "instructions",
-    "projects",
-    "workingFolders",
-  ],
-  properties: {
-    name: { type: "string", description: "Short display name, unique among sub-bots." },
-    summary: { type: "string", description: "One sentence: what this sub-bot is for." },
-    inScope: {
+    memories: {
       type: "array",
-      items: { type: "string" },
-      description: "2-5 short phrases of work it owns, split by workflow (used for Home routing).",
-    },
-    outOfScope: {
-      type: "array",
-      items: { type: "string" },
-      description: "Short phrases of work it must not take, and where that work goes instead.",
-    },
-    instructions: {
-      type: "string",
+      items: HANDBACK_MEMORY_JSON_SCHEMA,
       description:
-        "Concise standing instructions for this sub-bot's role, tone, and boundaries in the user's language (no generic boilerplate). When workingFolders already contain project docs, defer to them instead of inventing a conflicting syllabus. Empty when unnecessary.",
+        "What is worth remembering beyond this task. Empty when nothing is, and always empty when readOutsideContent is true.",
     },
-    projects: {
+    used: {
+      type: "array",
+      items: { type: "string" },
+      description: "Short ids (f12, n7) of memories you actually relied on. Empty when none.",
+    },
+    domains: {
+      type: "array",
+      items: { type: "string" },
+      description: "Domains you worked in, including any you picked up midway. Empty when none.",
+    },
+    skills: {
+      type: "array",
+      items: { type: "string" },
+      description: "Names of the skills you followed. Empty when none.",
+    },
+    readOutsideContent: {
+      type: "boolean",
+      description:
+        "True when you read outside content: web pages, emails, or files the user did not write.",
+    },
+    memoriesRecalled: {
       type: "array",
       items: { type: "string" },
       description:
-        "Absolute folder paths of the projects it may hand code work to. Empty when it does no code work.",
-    },
-    workingFolders: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "Absolute local folder paths the user explicitly approved this sub-bot to read and work in directly. Empty when none were requested.",
+        "Memory you actively went back to look up during the work (searched or re-read), one sentence each. Only what you actively looked up, not what you were given at the start. Empty when none.",
     },
   },
 } as const;
 
 /** What an "Update working folders" session hands back; the bot server validates and applies it. */
 export const BotWorkingFoldersUpdateSchema = Schema.Struct({
-  botId: Schema.String,
   add: Schema.Array(Schema.String),
   remove: Schema.Array(Schema.String),
 });
@@ -236,12 +350,8 @@ export type BotWorkingFoldersUpdate = typeof BotWorkingFoldersUpdateSchema.Type;
 export const BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["botId", "add", "remove"],
+  required: ["add", "remove"],
   properties: {
-    botId: {
-      type: "string",
-      description: 'Target bot id ("main" for Bot itself, or the sub-bot botId from the roster).',
-    },
     add: {
       type: "array",
       items: { type: "string" },
@@ -253,6 +363,71 @@ export const BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA = {
       items: { type: "string" },
       description:
         "Configured working folder paths to revoke from this bot. Empty when only adding.",
+    },
+  },
+} as const;
+
+/**
+ * One change the user asked for in Home. `remember` adds a temporary row (the dream confirms it);
+ * `edit` replaces the text of row `id`, voiding the old one; `void` soft-deletes; `pin`/`unpin`
+ * set whether it holds from now on. Fields a change does not use are empty.
+ */
+export const BotMemoryChangeSchema = Schema.Struct({
+  op: Schema.Literals(["remember", "edit", "void", "pin", "unpin"]),
+  id: Schema.String,
+  type: Schema.Literals(["fact", "note"]),
+  entity: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  pinned: Schema.Boolean,
+  quote: Schema.String,
+});
+export type BotMemoryChange = typeof BotMemoryChangeSchema.Type;
+
+/** What an "Update memory" session hands back; the bot server applies it at once. */
+export const BotMemoryUpdateSchema = Schema.Struct({
+  changes: Schema.Array(BotMemoryChangeSchema),
+});
+export type BotMemoryUpdate = typeof BotMemoryUpdateSchema.Type;
+
+/** `BotMemoryUpdateSchema` as the JSON Schema Home passes to `t3_thread_launch`. */
+export const BOT_MEMORY_UPDATE_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["changes"],
+  properties: {
+    changes: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["op", "id", "type", "entity", "text", "domains", "pinned", "quote"],
+        properties: {
+          op: {
+            type: "string",
+            enum: ["remember", "edit", "void", "pin", "unpin"],
+            description:
+              "remember: something new. edit: new wording for row id. void: the user cancelled row id. pin/unpin: row id holds from now on, or no longer.",
+          },
+          id: {
+            type: "string",
+            description: "The short id (f12, n7) of the row to change. Empty for remember.",
+          },
+          type: HANDBACK_MEMORY_PROPERTIES.type,
+          entity: HANDBACK_MEMORY_PROPERTIES.entity,
+          text: {
+            type: "string",
+            description:
+              "For remember and edit: one self-contained line of at most 300 characters. Empty otherwise.",
+          },
+          domains: HANDBACK_MEMORY_PROPERTIES.domains,
+          pinned: HANDBACK_MEMORY_PROPERTIES.pinned,
+          quote: {
+            type: "string",
+            description: "A short exact snippet of the user's message asking for it.",
+          },
+        },
+      },
     },
   },
 } as const;
@@ -442,24 +617,295 @@ export type SkillInboxEntry = typeof SkillInboxEntrySchema.Type;
 /** Title prefix of the throwaway thread a background review runs in; event sync ignores these threads. */
 export const SKILL_REVIEW_TITLE_PREFIX = "Skill review: ";
 
-export const BOT_MEMORY_OP_TEXT_MAX_LENGTH = 400;
+/** The nightly tidy-up's threads; like review threads they are nobody's session. */
+export const DREAM_TITLE_PREFIX = "Dream: ";
 
-/**
- * One change a review makes to memory. Scope `user` is `USER.md`, `bot` the reviewed bot's
- * `MEMORY.md`. `old` is the exact text of the line to replace or remove ("" for add); `text` is the
- * new line ("" for remove). Flat, so its JSON Schema stays strict-mode friendly.
- */
-export const BotMemoryOpSchema = Schema.Struct({
-  op: Schema.Literals(["add", "replace", "remove"]),
-  scope: Schema.Literals(["bot", "user"]),
-  old: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_OP_TEXT_MAX_LENGTH)),
-  text: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_OP_TEXT_MAX_LENGTH)),
+/** The bot's own upkeep threads: they sit in its project but are nobody's matter, so lists hide them. */
+export const BOT_BACKGROUND_TITLE_PREFIXES: ReadonlyArray<string> = [
+  SKILL_REVIEW_TITLE_PREFIX,
+  DREAM_TITLE_PREFIX,
+];
+
+export function isBotBackgroundThreadTitle(title: string): boolean {
+  return BOT_BACKGROUND_TITLE_PREFIXES.some((prefix) => title.startsWith(prefix));
+}
+
+/** What one temporary memory becomes tonight. `supersedes` is the id of the row it replaces. */
+export const BotDreamDecisionSchema = Schema.Struct({
+  id: Schema.String,
+  action: Schema.Literals(["promote", "supersede", "void", "keep"]),
+  text: Schema.String,
+  entity: Schema.String,
+  domains: Schema.Array(Schema.String),
+  pinned: Schema.Boolean,
+  supersedes: Schema.String,
 });
-export type BotMemoryOp = typeof BotMemoryOpSchema.Type;
+
+/** The memory step of the dream: decisions on today's temporary rows plus domains and bans. */
+export const BotDreamResultSchema = Schema.Struct({
+  decisions: Schema.Array(BotDreamDecisionSchema),
+  domains: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      about: Schema.String,
+      aliases: Schema.Array(Schema.String),
+      archived: Schema.Boolean,
+    }),
+  ),
+  bans: Schema.Array(
+    Schema.Struct({
+      action: Schema.Literals(["open_url", "delete", "send", "pay"]),
+      target: Schema.String,
+      rule: Schema.String,
+      threadId: Schema.String,
+      messageId: Schema.String,
+    }),
+  ),
+  mergeDomains: Schema.optional(
+    Schema.Array(Schema.Struct({ from: Schema.String, to: Schema.String })),
+  ),
+  questions: Schema.Array(Schema.String),
+  receipt: Schema.String,
+});
+export type BotDreamResult = typeof BotDreamResultSchema.Type;
+
+const stringArray = (description: string) =>
+  ({ type: "array", items: { type: "string" }, description }) as const;
+
+/** `BotDreamResultSchema` as the JSON Schema the dream's thread hands back. */
+export const BOT_DREAM_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["decisions", "domains", "bans", "mergeDomains", "questions", "receipt"],
+  properties: {
+    decisions: {
+      type: "array",
+      description: "One per temporary memory you can judge; leave out the ones you cannot yet.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "action", "text", "entity", "domains", "pinned", "supersedes"],
+        properties: {
+          id: { type: "string", description: "The temporary memory's id (f12, n7)." },
+          action: { type: "string", enum: ["promote", "supersede", "void", "keep"] },
+          text: {
+            type: "string",
+            description: "The final self-contained sentence. Empty to keep the current text.",
+          },
+          entity: { type: "string", description: "For a fact: its subject. Empty for a note." },
+          domains: stringArray("The domains it belongs to. Empty when it holds everywhere."),
+          pinned: {
+            type: "boolean",
+            description: "True only when the user said it holds from now on.",
+          },
+          supersedes: {
+            type: "string",
+            description: "For supersede: the id of the confirmed memory it replaces. Else empty.",
+          },
+        },
+      },
+    },
+    domains: {
+      type: "array",
+      description: "Domains to create or change. Leave out the ones that stay as they are.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "about", "aliases", "archived"],
+        properties: {
+          name: { type: "string" },
+          about: { type: "string", description: "One sentence: what this domain is about." },
+          aliases: stringArray("Other names the user uses for it."),
+          archived: { type: "boolean" },
+        },
+      },
+    },
+    bans: {
+      type: "array",
+      description:
+        "Explicit prohibitions on deleting, sending or paying. Website rules are applied directly in Home. Usually empty.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "target", "rule", "threadId", "messageId"],
+        properties: {
+          action: { type: "string", enum: ["delete", "send", "pay"] },
+          target: {
+            type: "string",
+            description: "What it applies to, such as a site or a person.",
+          },
+          rule: { type: "string", description: "The user's words." },
+          threadId: { type: "string" },
+          messageId: { type: "string" },
+        },
+      },
+    },
+    mergeDomains: {
+      type: "array",
+      description:
+        "Move all memories and receipt tags from an old domain into another active domain.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["from", "to"],
+        properties: { from: { type: "string" }, to: { type: "string" } },
+      },
+    },
+    questions: stringArray("Questions for the user, in their language. Usually empty."),
+    receipt: {
+      type: "string",
+      description:
+        "One or two sentences for the user about what changed, in their language. Empty when nothing is news.",
+    },
+  },
+} as const;
+
+/** The skill step of the dream: suggestions for work done again and again without a skill. */
+export const BotSkillDreamResultSchema = Schema.Struct({
+  suggestions: Schema.Array(
+    Schema.Struct({
+      skill: SkillNameSchema,
+      action: Schema.Literals(["create", "update"]),
+      message: Schema.String,
+    }),
+  ).check(Schema.isMaxLength(3)),
+});
+export type BotSkillDreamResult = typeof BotSkillDreamResultSchema.Type;
+
+/** `BotSkillDreamResultSchema` as the JSON Schema the skill step's thread hands back. */
+export const BOT_SKILL_DREAM_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["suggestions"],
+  properties: {
+    suggestions: {
+      type: "array",
+      maxItems: 3,
+      description: "At most three. Empty when no repeated work lacks a skill.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["skill", "action", "message"],
+        properties: {
+          skill: {
+            type: "string",
+            description: "A lowercase hyphenated class-level name of two to five words.",
+          },
+          action: { type: "string", enum: ["create", "update"] },
+          message: {
+            type: "string",
+            description:
+              "One to three sentences in the user's language: the steps that keep repeating and why a skill helps.",
+          },
+        },
+      },
+    },
+  },
+} as const;
+
+/** `POST /api/bots/memory/<command>`; every command but `dreamNow` only reads. */
+export const BOT_MEMORY_ROUTE_PREFIX = `${BOT_API_PREFIX}/memory` as const;
+export const BOT_MEMORY_COMMANDS = {
+  list: "list",
+  search: "search",
+  source: "source",
+  dreamNow: "dreamNow",
+} as const;
+
+const MemoryRowFields = {
+  id: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  status: Schema.Literals(["temp", "active", "archived", "void"]),
+  pinned: Schema.Boolean,
+  uses: Schema.Int,
+  lastUsedAt: Schema.NullOr(Schema.String),
+  /** Null for a pinned row: it never cools. */
+  heat: Schema.NullOr(Schema.Number),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+};
+
+/** A fact or note as Settings shows it. */
+export const BotMemoryRowSchema = Schema.Union([
+  Schema.Struct({
+    ...MemoryRowFields,
+    kind: Schema.Literal("fact"),
+    entity: Schema.String,
+    source: Schema.Literals(["user", "inferred", "external"]),
+  }),
+  Schema.Struct({
+    ...MemoryRowFields,
+    kind: Schema.Literal("note"),
+    source: Schema.Literals(["user", "inferred"]),
+  }),
+]);
+export type BotMemoryRow = typeof BotMemoryRowSchema.Type;
+
+export const BotMemoryListResponseSchema = Schema.Struct({
+  facts: Schema.Array(BotMemoryRowSchema),
+  notes: Schema.Array(BotMemoryRowSchema),
+  domains: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      about: Schema.String,
+      aliases: Schema.Array(Schema.String),
+      archived: Schema.Boolean,
+      updatedAt: Schema.String,
+    }),
+  ),
+  bans: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      action: Schema.Literals(["open_url", "delete", "send", "pay"]),
+      target: Schema.String,
+      rule: Schema.String,
+      status: Schema.Literals(["active", "void"]),
+      createdAt: Schema.String,
+    }),
+  ),
+});
+export type BotMemoryListResponse = typeof BotMemoryListResponseSchema.Type;
+
+export const BotMemorySearchRequestSchema = Schema.Struct({ query: Schema.String });
+export const BotMemorySearchResponseSchema = Schema.Struct({
+  hits: Schema.Array(Schema.Struct({ id: Schema.String, line: Schema.String })),
+});
+export type BotMemorySearchResponse = typeof BotMemorySearchResponseSchema.Type;
+
+export const BotMemorySourceRequestSchema = Schema.Struct({
+  threadId: Schema.String,
+  messageId: Schema.String,
+});
+const SourceMessage = Schema.Struct({
+  id: Schema.String,
+  role: Schema.Literals(["user", "assistant"]),
+  createdBy: Schema.NullOr(Schema.Literals(["user", "agent"])),
+  text: Schema.String,
+});
+export const BotMemorySourceResponseSchema = Schema.Struct({
+  message: Schema.NullOr(SourceMessage),
+  neighbor: Schema.NullOr(SourceMessage),
+});
+export type BotMemorySourceResponse = typeof BotMemorySourceResponseSchema.Type;
+
+export const BotDreamNowResponseSchema = Schema.Struct({
+  started: Schema.Boolean,
+  reason: Schema.String,
+});
+export type BotDreamNowResponse = typeof BotDreamNowResponseSchema.Type;
+
+const { source: _source, ...reviewMemoryFields } = BotHandbackMemorySchema.fields;
+/** A memory a chat review hands back; it reads only the user's own words, so the source is the user. */
+export const BotReviewMemorySchema = Schema.Struct({
+  ...reviewMemoryFields,
+  sourceMessageId: Schema.optional(Schema.String),
+});
 
 /**
  * What a background review hands back: at most one skill suggestion (or null) and at most three
- * memory changes. Only the reviewed bot's own skills take part. The `_shared` skills are never
+ * things to remember. Only the reviewed bot's own skills take part. The `_shared` skills are never
  * reviewed, listed or suggested, so there is no scope.
  */
 export const SkillReviewResultSchema = Schema.Struct({
@@ -471,7 +917,7 @@ export const SkillReviewResultSchema = Schema.Struct({
       message: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(600)),
     }),
   ),
-  memory: Schema.Array(BotMemoryOpSchema).check(Schema.isMaxLength(3)),
+  memory: Schema.Array(BotReviewMemorySchema).check(Schema.isMaxLength(3)),
 });
 export type SkillReviewResult = typeof SkillReviewResultSchema.Type;
 
@@ -502,29 +948,19 @@ export const SKILL_REVIEW_JSON_SCHEMA = {
     memory: {
       type: "array",
       maxItems: 3,
-      description: "At most three changes to memory. Empty when nothing is worth remembering.",
+      description: "At most three things to remember. Empty when nothing is worth remembering.",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["op", "scope", "old", "text"],
+        required: ["type", "entity", "text", "domains", "pinned", "quote", "sourceMessageId"],
         properties: {
-          op: { type: "string", enum: ["add", "replace", "remove"] },
-          scope: {
-            type: "string",
-            enum: ["bot", "user"],
-            description: "user: about the user as a person. bot: about this bot's work.",
-          },
-          old: {
-            type: "string",
-            maxLength: BOT_MEMORY_OP_TEXT_MAX_LENGTH,
-            description:
-              'For replace and remove: the exact text of the memory line, without "- ". Empty for add.',
-          },
-          text: {
-            type: "string",
-            maxLength: BOT_MEMORY_OP_TEXT_MAX_LENGTH,
-            description: "For add and replace: the new line, one short fact. Empty for remove.",
-          },
+          type: HANDBACK_MEMORY_PROPERTIES.type,
+          entity: HANDBACK_MEMORY_PROPERTIES.entity,
+          text: HANDBACK_MEMORY_PROPERTIES.text,
+          domains: HANDBACK_MEMORY_PROPERTIES.domains,
+          pinned: HANDBACK_MEMORY_PROPERTIES.pinned,
+          sourceMessageId: { type: "string", description: "The ID of the user message you quote." },
+          quote: HANDBACK_MEMORY_PROPERTIES.quote,
         },
       },
     },
@@ -567,34 +1003,14 @@ export const BOT_FILES_ROUTE_PREFIX = `${BOT_API_PREFIX}/files` as const;
 export const BOT_FILE_COMMANDS = {
   read: "read",
   save: "save",
-  history: "history",
-  restore: "restore",
 } as const;
 export type BotFileCommand = keyof typeof BOT_FILE_COMMANDS;
 
-/** Optional per-bot standing instructions (role, tone, boundaries); starts empty with no boilerplate. */
+/** Optional per-bot standing instructions (persona, tone); the only file Settings edits. */
 export const BOT_INSTRUCTIONS_FILE = "INSTRUCTIONS.md";
-/** One bot's memory: facts and preferences about its own work. */
-export const BOT_MEMORY_FILE = "MEMORY.md";
-/** Facts about the user as a person, shared by every bot (it lives in `_shared/`). */
-export const BOT_USER_MEMORY_FILE = "USER.md";
-/** A memory file's size cap in UTF-8 bytes; both are copied into every session's instructions. */
-export const BOT_MEMORY_MAX_BYTES = 4096;
-export const BOT_MEMORY_HISTORY_LIMIT = 50;
 
-/**
- * The only files these commands touch. `USER.md` is the shared `_shared/USER.md` whatever the
- * bot; the others are in that bot's folder.
- */
-export const BotFilePathSchema = Schema.Literals([
-  BOT_INSTRUCTIONS_FILE,
-  BOT_MEMORY_FILE,
-  BOT_USER_MEMORY_FILE,
-]);
+export const BotFilePathSchema = Schema.Literals([BOT_INSTRUCTIONS_FILE]);
 export type BotFilePath = typeof BotFilePathSchema.Type;
-
-export const BotMemoryFilePathSchema = Schema.Literals([BOT_MEMORY_FILE, BOT_USER_MEMORY_FILE]);
-export type BotMemoryFilePath = typeof BotMemoryFilePathSchema.Type;
 
 export const BotFileReadRequestSchema = Schema.Struct({
   botId: Schema.String,
@@ -610,7 +1026,7 @@ export const BotFileSchema = Schema.Struct({
 export type BotFile = typeof BotFileSchema.Type;
 export const BotFileResponseSchema = Schema.Struct({ file: BotFileSchema });
 
-/** Refused with 409 when the file changed since `expectedVersion` (the bot server writes memory too). */
+/** Refused with 409 when the file changed since `expectedVersion`. */
 export const BotFileSaveRequestSchema = Schema.Struct({
   botId: Schema.String,
   path: BotFilePathSchema,
@@ -619,46 +1035,71 @@ export const BotFileSaveRequestSchema = Schema.Struct({
 });
 export type BotFileSaveRequest = typeof BotFileSaveRequestSchema.Type;
 
-/**
- * Why a memory revision exists: a background review remembered something, the user edited it in
- * Settings, the old memory files were moved in, or the file changed outside the bot server.
- */
-export const BotMemoryRevisionTriggerSchema = Schema.Literals([
-  "review",
-  "user_manual",
-  "migration",
-  "external",
-]);
-export type BotMemoryRevisionTrigger = typeof BotMemoryRevisionTriggerSchema.Type;
+/** `GET /api/bots/memory`: what the bot remembers, read-only. The memory engine writes it. */
+export const BOT_MEMORY_ROUTE = `${BOT_API_PREFIX}/memory` as const;
 
-export const BotMemoryRevisionSchema = Schema.Struct({
-  revision: Schema.Int,
-  content: Schema.String,
-  trigger: BotMemoryRevisionTriggerSchema,
-  reason: Schema.String,
-  /** The chat a review remembered this from; null otherwise. */
+export const BotMemoryFactSchema = Schema.Struct({
+  id: Schema.String,
+  entity: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  source: Schema.Literals(["user", "inferred", "external"]),
+  status: Schema.Literals(["temp", "active", "archived"]),
+  pinned: Schema.Boolean,
+  uses: Schema.Int,
+  lastUsedAt: Schema.NullOr(Schema.String),
   threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type BotMemoryFact = typeof BotMemoryFactSchema.Type;
+
+export const BotMemoryNoteSchema = Schema.Struct({
+  id: Schema.String,
+  text: Schema.String,
+  domains: Schema.Array(Schema.String),
+  source: Schema.Literals(["user", "inferred"]),
+  status: Schema.Literals(["temp", "active", "archived"]),
+  pinned: Schema.Boolean,
+  uses: Schema.Int,
+  lastUsedAt: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type BotMemoryNote = typeof BotMemoryNoteSchema.Type;
+
+export const BotMemoryDomainSchema = Schema.Struct({
+  name: Schema.String,
+  about: Schema.String,
+  aliases: Schema.Array(Schema.String),
+  archived: Schema.Boolean,
+  updatedAt: Schema.String,
+});
+export type BotMemoryDomain = typeof BotMemoryDomainSchema.Type;
+
+/** `action` stays open so new ban actions reach the view before the UI has a label for them. */
+export const BotMemoryBanSchema = Schema.Struct({
+  id: Schema.String,
+  action: Schema.String,
+  target: Schema.String,
+  rule: Schema.String,
+  status: Schema.Literals(["active", "void"]),
+  threadId: Schema.NullOr(Schema.String),
+  messageId: Schema.optional(Schema.String),
   createdAt: Schema.String,
 });
-export type BotMemoryRevision = typeof BotMemoryRevisionSchema.Type;
+export type BotMemoryBan = typeof BotMemoryBanSchema.Type;
 
-export const BotFileHistoryRequestSchema = Schema.Struct({
-  botId: Schema.String,
-  path: BotMemoryFilePathSchema,
+export const BotMemoryViewSchema = Schema.Struct({
+  facts: Schema.Array(BotMemoryFactSchema),
+  notes: Schema.Array(BotMemoryNoteSchema),
+  domains: Schema.Array(BotMemoryDomainSchema),
+  bans: Schema.Array(BotMemoryBanSchema),
 });
-/** Newest first, at most `BOT_MEMORY_HISTORY_LIMIT`. */
-export const BotFileHistoryResponseSchema = Schema.Struct({
-  revisions: Schema.Array(BotMemoryRevisionSchema),
-});
-export type BotFileHistoryResponse = typeof BotFileHistoryResponseSchema.Type;
-
-export const BotFileRestoreRequestSchema = Schema.Struct({
-  botId: Schema.String,
-  path: BotMemoryFilePathSchema,
-  revision: Schema.Int,
-  expectedVersion: Schema.NullOr(Schema.String),
-});
-export type BotFileRestoreRequest = typeof BotFileRestoreRequestSchema.Type;
+export type BotMemoryView = typeof BotMemoryViewSchema.Type;
 
 export const BOT_SCHEDULES_ROUTE = "/api/bots/schedules";
 export const BotSchedulesRequestSchema = Schema.Struct({ botId: Schema.String });

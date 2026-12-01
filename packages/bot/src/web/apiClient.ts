@@ -12,7 +12,16 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE_PREFIX,
+  BotMemorySearchResponseSchema,
+  BotMemorySourceResponseSchema,
+  BotDreamNowResponseSchema,
+  BOT_MEMORY_TALLY_ROUTE,
+  BotMemoryTallyResponseSchema,
+  BOT_MEMORY_ROUTE,
   BOT_SESSIONS_ROUTE,
+  BOT_SESSION_RECEIPTS_ROUTE,
+  BotSessionReceiptsResponseSchema,
   BotSessionsResponseSchema,
   type BotSessionsRequest,
   BOT_HOME_ROUTE_PREFIX,
@@ -22,9 +31,8 @@ import {
   BOT_WORKING_FOLDERS_ROUTE_PREFIX,
   BotEnsureHomeResponseSchema,
   BotFileResponseSchema,
-  BotFileHistoryResponseSchema,
-  type BotFileRestoreRequest,
   BotListResponseSchema,
+  BotMemoryViewSchema,
   BotUpdateProfileResponseSchema,
   BotUpdateWorkingFoldersResponseSchema,
   SkillDeleteRequestSchema,
@@ -44,6 +52,7 @@ import {
   type BotSkillCommand,
   type BotEnsureHomeResponse,
   type BotListResponse,
+  type BotMemoryView,
   type BotUpdateProfileRequest,
   type BotUpdateProfileResponse,
   type BotUpdateWorkingFoldersResponse,
@@ -53,6 +62,7 @@ import {
 
 export interface BotApiClientOptions {
   readonly httpBaseUrl?: string | null | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 const BOT_STATE_CHANGED_EVENT = "t3codebot:server_state_changed";
@@ -85,40 +95,27 @@ export function subscribeBotsServerStateChanged(listener: () => void): () => voi
   };
 }
 
-/** How a server accepts this client: the browser's session cookie, or a bearer token. */
-export type BotHttpAuthorization =
-  | { readonly _tag: "Cookie" }
-  | { readonly _tag: "Bearer"; readonly token: string };
+type BotHttpFetch = (
+  baseUrl: string | null,
+  input: RequestInfo | URL,
+  init?: RequestInit,
+) => Promise<Response>;
 
-let resolveBotHttpAuthorization = (_httpBaseUrl: string | null): BotHttpAuthorization => ({
-  _tag: "Cookie",
-});
+let fetchFromServer: BotHttpFetch | undefined;
 
-/** The host names each server's credential; bot views pass only that server's base URL. */
-export function configureBotHttpAuthorization(
-  resolve: (httpBaseUrl: string | null) => BotHttpAuthorization,
-): void {
-  resolveBotHttpAuthorization = resolve;
+export function configureBotHttpFetch(fetch: BotHttpFetch): void {
+  fetchFromServer = fetch;
 }
 
-/** Resolved per request so a rotated token is never stale. */
 function botHttpLayer(httpBaseUrl: string | null | undefined) {
-  const authorization = resolveBotHttpAuthorization(httpBaseUrl?.trim() || null);
-  if (authorization._tag === "Cookie") {
-    return Layer.merge(
-      FetchHttpClient.layer,
-      Layer.succeed(FetchHttpClient.RequestInit, { credentials: "include" }),
-    );
-  }
+  const fetch = fetchFromServer;
   return Layer.merge(
-    Layer.effect(
-      HttpClient.HttpClient,
-      Effect.map(
-        HttpClient.HttpClient,
-        HttpClient.mapRequest(HttpClientRequest.bearerToken(authorization.token)),
-      ),
-    ).pipe(Layer.provide(FetchHttpClient.layer)),
-    Layer.succeed(FetchHttpClient.RequestInit, { credentials: "omit" }),
+    FetchHttpClient.layer,
+    fetch
+      ? Layer.succeed(FetchHttpClient.Fetch, (input, init) =>
+          fetch(httpBaseUrl ?? null, input, init),
+        )
+      : Layer.succeed(FetchHttpClient.RequestInit, { credentials: "include" }),
   );
 }
 
@@ -151,10 +148,32 @@ export function fetchBotList(options?: BotApiClientOptions): Promise<BotListResp
   );
 }
 
+export function fetchBotMemory(options?: BotApiClientOptions): Promise<BotMemoryView> {
+  return Effect.runPromise(
+    HttpClient.get(buildBotUrl(BOT_MEMORY_ROUTE, options?.httpBaseUrl)).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(BotMemoryViewSchema)),
+      Effect.provide(botHttpLayer(options?.httpBaseUrl)),
+    ),
+  );
+}
+
+export function fetchBotReceipts(httpBaseUrl: string | null | undefined, signal: AbortSignal) {
+  return Effect.runPromise(
+    HttpClient.get(buildBotUrl(BOT_SESSION_RECEIPTS_ROUTE, httpBaseUrl)).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(BotSessionReceiptsResponseSchema)),
+      Effect.provide(botHttpLayer(httpBaseUrl)),
+    ),
+    { signal },
+  );
+}
+
 /** Binds the bot's Home thread, launching one in the bot's project when none is live. */
 export function ensureBotHome(
   botId: string,
   options?: BotApiClientOptions,
+  signal?: AbortSignal,
 ): Promise<BotEnsureHomeResponse> {
   const route = `${BOT_HOME_ROUTE_PREFIX}/${encodeURIComponent(botId)}`;
   return Effect.runPromise(
@@ -163,6 +182,7 @@ export function ensureBotHome(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(BotEnsureHomeResponseSchema)),
       Effect.provide(botHttpLayer(options?.httpBaseUrl)),
     ),
+    { signal },
   );
 }
 
@@ -271,6 +291,7 @@ async function postCommand<A>(
           : `Request failed with status ${response.status}.`;
       return { ok: false as const, status: response.status, detail };
     }).pipe(Effect.provide(botHttpLayer(options?.httpBaseUrl))),
+    { signal: options?.signal },
   );
   if (!outcome.ok) throw new BotApiRequestError({ status: outcome.status, detail: outcome.detail });
   return outcome.value;
@@ -288,6 +309,32 @@ function postSkillCommand<A>(
     schema,
     options,
   );
+}
+
+export function searchBotMemory(query: string, options?: BotApiClientOptions) {
+  return postCommand(
+    `${BOT_MEMORY_ROUTE_PREFIX}/search`,
+    { query },
+    BotMemorySearchResponseSchema,
+    options,
+  );
+}
+
+export function readBotMemorySource(
+  threadId: string,
+  messageId: string,
+  options?: BotApiClientOptions,
+) {
+  return postCommand(
+    `${BOT_MEMORY_ROUTE_PREFIX}/source`,
+    { threadId, messageId },
+    BotMemorySourceResponseSchema,
+    options,
+  );
+}
+
+export function startBotDream(options?: BotApiClientOptions) {
+  return postCommand(`${BOT_MEMORY_ROUTE_PREFIX}/dreamNow`, {}, BotDreamNowResponseSchema, options);
 }
 
 function postFileCommand<A>(
@@ -384,14 +431,17 @@ export function startSkillReview(botId: string, options?: BotApiClientOptions) {
   return postSkillCommand("reviewNow", { botId }, SkillReviewNowResponseSchema, options);
 }
 
-export function readBotFileHistory(
-  input: Pick<BotFileRestoreRequest, "botId" | "path">,
+/** What each delivery recalled and saved; read-only and never shown to the model. */
+export function fetchBotMemoryTallies(
+  deliveryIds: ReadonlyArray<string>,
   options?: BotApiClientOptions,
 ) {
-  return postFileCommand("history", input, BotFileHistoryResponseSchema, options);
-}
-export function restoreBotFile(input: BotFileRestoreRequest, options?: BotApiClientOptions) {
-  return postFileCommand("restore", input, BotFileResponseSchema, options);
+  return postCommand(
+    BOT_MEMORY_TALLY_ROUTE,
+    { deliveryIds },
+    BotMemoryTallyResponseSchema,
+    options,
+  );
 }
 
 export function listBotSchedules(botId: string, options?: BotApiClientOptions) {

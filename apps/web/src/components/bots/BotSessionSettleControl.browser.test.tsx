@@ -36,7 +36,7 @@ it("settles the referenced session and removes settlement without opening the li
     </span>
   );
   await using screen = await render(content(false));
-  await screen.getByRole("button", { name: "Settle thread" }).click();
+  await screen.getByRole("button", { name: "Confirm completion" }).click();
   expect(state.settle).toHaveBeenCalledWith({
     environmentId: threadRef.environmentId,
     input: { threadId: threadRef.threadId },
@@ -44,9 +44,9 @@ it("settles the referenced session and removes settlement without opening the li
   expect(open).not.toHaveBeenCalled();
   await screen.rerender(content(true));
   await expect
-    .element(screen.getByRole("button", { name: "Un-settle thread" }))
+    .element(screen.getByRole("button", { name: "Reopen ticket" }))
     .toHaveAttribute("aria-pressed", "true");
-  await screen.getByRole("button", { name: "Un-settle thread" }).click();
+  await screen.getByRole("button", { name: "Reopen ticket" }).click();
   expect(state.unsettle).toHaveBeenCalledWith({
     environmentId: threadRef.environmentId,
     input: { threadId: threadRef.threadId, reason: "user" },
@@ -66,6 +66,6 @@ it("hides the mutation from read-only viewers", async () => {
     />,
   );
   await expect
-    .element(screen.getByRole("button", { name: "Settle thread" }))
+    .element(screen.getByRole("button", { name: "Confirm completion" }))
     .not.toBeInTheDocument();
 });

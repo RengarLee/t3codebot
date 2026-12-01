@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -6,66 +7,37 @@ import * as Stream from "effect/Stream";
 import {
   BOT_WAKE_NOTIFICATION_DETAIL,
   BotSessionReceiptSchema,
-  BotSubBotSpecSchema,
+  BotMemoryUpdateSchema,
   BotWorkingFoldersUpdateSchema,
   MAIN_BOT_ID,
-  SKILL_REVIEW_TITLE_PREFIX,
+  DREAM_TITLE_PREFIX,
+  isBotBackgroundThreadTitle,
   type BotSessionReceipt,
 } from "../contracts.ts";
+import type { DreamService } from "./dream.ts";
+import { ingestHandback } from "./handback.ts";
+import { applyMemoryUpdate } from "./memoryUpdate.ts";
+import type { BanPolicy } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
+import { deliverReceipt, type HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
+import { resolveBotSession, writeOpenSessionLedger } from "./openSessions.ts";
 import { writeFileIfChanged } from "./registry.ts";
+import {
+  SILENCE_CHECK_INTERVAL_MS,
+  checkSilentSessions,
+  handleStoppedRun,
+  resetSessionRecovery,
+} from "./sessionRecovery.ts";
 import { reconcileScopes } from "./skillReconciler.ts";
-import type { SkillReviewService } from "./skillReview.ts";
+import { settleSkillReviewThread, type SkillReviewService } from "./skillReview.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
-import { createSubBot } from "./subBots.ts";
 import { renderSessionLog } from "./template.ts";
 import { applyBotWorkingFoldersUpdate } from "./workingFolders.ts";
 
 const decodeReceipt = Schema.decodeUnknownOption(BotSessionReceiptSchema);
-const decodeSubBotSpec = Schema.decodeUnknownOption(BotSubBotSpecSchema);
 const decodeWorkingFoldersUpdate = Schema.decodeUnknownOption(BotWorkingFoldersUpdateSchema);
-
-const MAX_HOME_RECEIPT_OUTCOME_CHARS = 240;
-const MAX_HOME_RECEIPT_ARTIFACTS = 3;
-
-function formatSessionLink(threadId: string, title: string): string {
-  const safeTitle = title.replaceAll(/\r?\n/g, " ").replaceAll("[", "(").replaceAll("]", ")");
-  return `[${safeTitle}](t3-thread://v1/${threadId})`;
-}
-
-function compactTextForHome(raw: string): { readonly text: string; readonly truncated: boolean } {
-  const normalized = raw.replaceAll(/\s+/g, " ").trim();
-  if (normalized.length <= MAX_HOME_RECEIPT_OUTCOME_CHARS) {
-    return { text: normalized, truncated: false };
-  }
-  const clipped = normalized.slice(0, MAX_HOME_RECEIPT_OUTCOME_CHARS - 1).trimEnd();
-  return { text: `${clipped}…`, truncated: true };
-}
-
-function formatArtifactLabel(rawArtifact: string): string {
-  const artifact = rawArtifact.trim();
-  if (/^https?:\/\//i.test(artifact)) return artifact;
-  const isAbsolutePath = /^(?:[A-Za-z]:[\\/]|\/)/.test(artifact);
-  if (!isAbsolutePath && artifact.length <= 48) return artifact;
-  const segments = artifact.split(/[\\/]+/).filter(Boolean);
-  return segments.at(-1) ?? artifact;
-}
-
-function formatReceiptForHome(threadId: string, title: string, receipt: BotSessionReceipt): string {
-  const link = formatSessionLink(threadId, title);
-  const { text: summary, truncated } = compactTextForHome(receipt.outcome);
-  const lines = [`Session finished (${receipt.status}): ${link}`];
-  if (summary.length > 0) {
-    lines.push(truncated ? `${summary} (full details in session)` : summary);
-  }
-  if (receipt.artifacts.length > 0) {
-    const shown = receipt.artifacts.slice(0, MAX_HOME_RECEIPT_ARTIFACTS).map(formatArtifactLabel);
-    const extra = receipt.artifacts.length - shown.length;
-    lines.push(`Artifacts: ${shown.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`);
-  }
-  return lines.join("\n");
-}
+const decodeMemoryUpdate = Schema.decodeUnknownOption(BotMemoryUpdateSchema);
 
 const SESSION_LOG_LIMIT = 30;
 
@@ -95,25 +67,6 @@ const resolveThreadOwner = Effect.fn("bot.eventSync.resolveThreadOwner")(functio
   const homes = yield* deps.store.getHomesByBot();
   const owner = [...homes].find(([, home]) => home.projectId === thread.projectId);
   return owner === undefined ? null : owner[0];
-});
-
-const resolveBotSession = Effect.fn("bot.eventSync.resolveBotSession")(function* (
-  deps: BotHomeDeps,
-  threadId: string,
-) {
-  const thread = yield* deps.orchestration.getThread(threadId);
-  if (thread === null) return null;
-  const homes = yield* deps.store.getHomesByBot();
-  const owner = [...homes].find(([, home]) => home.projectId === thread.projectId);
-  const homeThreadId = homes.get(MAIN_BOT_ID)?.homeThreadId ?? null;
-  if (owner === undefined || homeThreadId === null || threadId === homeThreadId) {
-    return null;
-  }
-  return {
-    ownerId: owner[0],
-    homeThreadId,
-    thread,
-  };
 });
 
 const trySettleThread = Effect.fn("bot.eventSync.trySettleThread")(function* (
@@ -168,81 +121,134 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   deps: BotHomeDeps,
   event: BotHostThreadLifecycleEvent,
   review?: SkillReviewService,
+  delivery?: HomeNoticeDelivery,
+  dream?: DreamService,
+  bans?: BanPolicy,
 ) {
-  // A background review's own thread sits in the bot's project but is nobody's session: it never
-  // reaches the receipt logic below, so it cannot wake Home or be settled as a finished task.
+  if (event.type === "user_message") {
+    if (bans !== undefined) yield* bans.syncHomeBans(event.threadId);
+    return false;
+  }
+  if (event.type === "thread_changed") {
+    const homes = yield* deps.store.getHomesByBot();
+    if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
+      if (delivery !== undefined) yield* delivery.threadChanged(event);
+      yield* writeOpenSessionLedger(deps);
+    }
+    return false;
+  }
+
+  // A background thread (a review, the dream) sits in the bot's project but is nobody's session:
+  // it never reaches the receipt logic below, so it cannot wake Home or be settled as a task.
   if (isReviewRelevant(event)) {
     const thread = yield* deps.orchestration.getThread(event.threadId);
-    if (thread?.title.startsWith(SKILL_REVIEW_TITLE_PREFIX) === true) {
-      if (review !== undefined) yield* review.handleThreadEvent(event);
+    if (thread !== null && isBotBackgroundThreadTitle(thread.title)) {
+      const isDream = thread.title.startsWith(DREAM_TITLE_PREFIX);
+      if (isDream) {
+        if (dream !== undefined) yield* dream.handleThreadEvent(event);
+      } else if (review !== undefined) {
+        yield* review.handleThreadEvent(event);
+      }
+      if (event.type === "run_status" && thread.createdByServer === true) {
+        const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
+        if (run?.isLatestRun && (!isDream || run.createdBy === "agent")) {
+          yield* settleSkillReviewThread(deps.orchestration, event.threadId);
+        }
+      }
       return false;
     }
   }
 
   if (event.type === "run_output") {
     const receipt = decodeReceipt(event.output);
-    const spec = receipt._tag === "None" ? decodeSubBotSpec(event.output) : undefined;
     const workingFoldersUpdate =
-      receipt._tag === "None" && spec?._tag !== "Some"
-        ? decodeWorkingFoldersUpdate(event.output)
-        : undefined;
-    if (receipt._tag === "None" && spec?._tag !== "Some" && workingFoldersUpdate?._tag !== "Some") {
+      receipt._tag === "None" ? decodeWorkingFoldersUpdate(event.output) : undefined;
+    const memoryUpdate = receipt._tag === "None" ? decodeMemoryUpdate(event.output) : undefined;
+    if (
+      receipt._tag === "None" &&
+      workingFoldersUpdate?._tag !== "Some" &&
+      memoryUpdate?._tag !== "Some"
+    )
       return false;
-    }
 
     const session = yield* resolveBotSession(deps, event.threadId);
     if (session === null) return false;
     const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
-    if (run?.createdBy !== "agent") return false;
+    if (run === null || (run.createdBy !== "agent" && run.scheduledTaskId === undefined))
+      return false;
 
     if (receipt._tag === "Some") {
-      yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, receipt.value);
-      if (session.ownerId === MAIN_BOT_ID) yield* writeSessionLog(deps);
-      if (receipt.value.status === "waiting_user") return true;
-      yield* deps.orchestration.sendMessage({
-        threadId: session.homeThreadId,
-        text: formatReceiptForHome(event.threadId, session.thread.title, receipt.value),
-        notification: {
-          summary: session.thread.title,
-          outcome: "completed",
-          detail: BOT_WAKE_NOTIFICATION_DETAIL,
-        },
-        // One delivery per session run, even if the event is replayed.
-        clientRequestId: `bot:receipt:${event.runId}`,
+      if (run.isLatestRun) {
+        yield* deps.store.upsertSessionReceipt(
+          session.ownerId,
+          event.threadId,
+          receipt.value,
+          event.runId,
+        );
+        yield* resetSessionRecovery(deps, event.threadId);
+      } else if (receipt.value.readOutsideContent) {
+        yield* deps.store.memory.markReadOutsideContent(event.threadId);
+      }
+      if (session.ownerId === MAIN_BOT_ID) {
+        yield* ingestHandback(
+          deps,
+          event.threadId,
+          receipt.value,
+          DateTime.formatIso(yield* DateTime.now),
+          session.homeThreadId,
+          event.runId,
+          run.isLatestRun,
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("bot session memories skipped", { threadId: event.threadId, cause }),
+          ),
+        );
+        if (run.isLatestRun) yield* writeSessionLog(deps);
+      }
+      if (run.isLatestRun) yield* writeOpenSessionLedger(deps);
+      yield* deliverReceipt(deps, delivery, {
+        threadId: event.threadId,
+        homeThreadId: session.homeThreadId,
+        runId: event.runId,
+        title: session.thread.title,
+        receipt: receipt.value,
+        outcome: "completed",
       });
       return true;
     }
 
-    if (session.ownerId !== MAIN_BOT_ID) return false;
+    if (session.ownerId !== MAIN_BOT_ID || !run.isLatestRun) return false;
 
-    if (spec?._tag === "Some") {
-      const created = yield* createSubBot(deps, spec.value).pipe(
-        Effect.map(({ bot, projectId }) => {
-          const foldersNote =
-            bot.workingFolders.length > 0
-              ? ` Working folders: ${bot.workingFolders.join(", ")}.`
-              : "";
-          return {
-            ok: true as const,
-            text: `Sub-bot created: "${bot.name}" (projectId ${projectId}). ${bot.summary}${foldersNote}`,
-          };
-        }),
-        Effect.catch((error) =>
-          Effect.succeed({
-            ok: false as const,
-            text: `Sub-bot "${spec.value.name}" was not created: ${error.message}`,
-          }),
+    if (memoryUpdate?._tag === "Some") {
+      if (bans !== undefined) yield* bans.syncHomeBans(session.homeThreadId);
+      const applied = yield* applyMemoryUpdate(
+        deps,
+        session.homeThreadId,
+        memoryUpdate.value,
+        event.runId,
+      ).pipe(
+        Effect.map((report) => ({
+          ok: true,
+          text: ["Memory updated:", ...report.map((line) => `- ${line}`)].join("\n"),
+        })),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("bot memory update failed", { threadId: event.threadId, cause }).pipe(
+            Effect.as({
+              ok: false,
+              text: "Memory was not updated: the bot server could not apply it.",
+            }),
+          ),
         ),
       );
       yield* deps.orchestration.sendMessage({
         threadId: session.homeThreadId,
-        text: created.text,
+        text: applied.text,
         notification: {
           summary: session.thread.title,
-          outcome: created.ok ? "completed" : "failed",
+          outcome: applied.ok ? "completed" : "failed",
           detail: BOT_WAKE_NOTIFICATION_DETAIL,
         },
-        clientRequestId: `bot:sub-bot:${event.runId}`,
+        clientRequestId: `bot:memory-update:${event.runId}`,
       });
       return true;
     }
@@ -254,16 +260,16 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
           bot.workingFolders.length === 0
             ? "Working folders: none (workspace only)."
             : `Working folders: ${bot.workingFolders.join(", ")}.`;
-        const projectNote = bot.projectId ? `, projectId ${bot.projectId}` : "";
+        const projectNote = bot.projectId ? ` (projectId ${bot.projectId})` : "";
         return {
           ok: true as const,
-          text: `Working folders updated for "${bot.name}" (botId ${bot.id}${projectNote}). ${folderSummary}`,
+          text: `Working folders updated${projectNote}. ${folderSummary}`,
         };
       }),
       Effect.catch((error) =>
         Effect.succeed({
           ok: false as const,
-          text: `Working folders were not updated for "${workingFoldersUpdate.value.botId}": ${error.message}`,
+          text: `Working folders were not updated: ${error.message}`,
         }),
       ),
     );
@@ -311,29 +317,22 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   if (session === null) return false;
 
   const latest = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
-  if (latest === null) return false;
+  if (latest === null || latest.status !== event.status) return false;
+  if (event.status === "completed" && latest.isLatestRun) {
+    yield* resetSessionRecovery(deps, event.threadId);
+  }
   if (latest.createdBy !== "agent" && latest.scheduledTaskId === undefined) return false;
 
   const receipt = decodeReceipt(latest.output);
   if (receipt._tag === "Some") {
-    if (latest.isLatestRun && event.status === "completed" && receipt.value.status === "done") {
-      yield* trySettleThread(deps, event.threadId, event.runId);
-      return true;
-    }
+    yield* writeOpenSessionLedger(deps);
     return false;
   }
 
-  const spec = decodeSubBotSpec(latest.output);
-  if (spec._tag === "Some" && session.ownerId === MAIN_BOT_ID) {
-    if (latest.isLatestRun && event.status === "completed") {
-      yield* trySettleThread(deps, event.threadId, event.runId);
-      return true;
-    }
-    return false;
-  }
-
-  const workingFoldersUpdate = decodeWorkingFoldersUpdate(latest.output);
-  if (workingFoldersUpdate._tag === "Some" && session.ownerId === MAIN_BOT_ID) {
+  const appliedByServer =
+    decodeWorkingFoldersUpdate(latest.output)._tag === "Some" ||
+    decodeMemoryUpdate(latest.output)._tag === "Some";
+  if (appliedByServer && session.ownerId === MAIN_BOT_ID) {
     if (latest.isLatestRun && event.status === "completed") {
       yield* trySettleThread(deps, event.threadId, event.runId);
       return true;
@@ -343,52 +342,82 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
 
   const assistantDetail = latest.assistantText?.trim() ?? "";
   if (event.status === "completed") {
-    if (latest.scheduledTaskId !== undefined && assistantDetail === "NO_ACTION") return false;
-    yield* deps.orchestration.sendMessage({
-      threadId: session.homeThreadId,
-      text: formatReceiptForHome(event.threadId, session.thread.title, {
-        status: "done",
-        outcome: assistantDetail || "Completed without a structured summary.",
-        artifacts: [],
-      }),
-      notification: {
-        summary: session.thread.title,
-        outcome: "completed",
-        detail: BOT_WAKE_NOTIFICATION_DETAIL,
-      },
-      clientRequestId: `bot:receipt:${event.runId}`,
+    if (latest.scheduledTaskId !== undefined && assistantDetail === "NO_ACTION") {
+      if (latest.isLatestRun) yield* trySettleThread(deps, event.threadId, event.runId);
+      return true;
+    }
+    const fallback = {
+      status: "done",
+      outcome: assistantDetail || "Completed without a structured summary.",
+      artifacts: [],
+    } satisfies BotSessionReceipt;
+    if (latest.isLatestRun) {
+      yield* deps.store.upsertSessionReceipt(
+        session.ownerId,
+        event.threadId,
+        fallback,
+        event.runId,
+      );
+      yield* writeOpenSessionLedger(deps);
+    }
+    yield* deliverReceipt(deps, delivery, {
+      threadId: event.threadId,
+      homeThreadId: session.homeThreadId,
+      runId: event.runId,
+      title: session.thread.title,
+      receipt: fallback,
+      outcome: "completed",
     });
     return true;
   }
 
-  yield* deps.orchestration.sendMessage({
-    threadId: session.homeThreadId,
-    text: formatReceiptForHome(event.threadId, session.thread.title, {
-      status: "blocked",
-      outcome: assistantDetail
-        ? `Session ${event.status}: ${assistantDetail}`
-        : `Session ended (${event.status}).`,
-      artifacts: [],
-    }),
-    notification: {
-      summary: session.thread.title,
-      outcome: "failed",
-      detail: BOT_WAKE_NOTIFICATION_DETAIL,
-    },
-    clientRequestId: `bot:receipt:${event.runId}`,
+  if (!latest.isLatestRun) return false;
+  const recovered = yield* handleStoppedRun(deps, delivery, session, latest, event.status);
+  if (recovered !== null) return recovered;
+
+  const fallback = {
+    status: "blocked",
+    outcome: assistantDetail
+      ? `Session ${event.status}: ${assistantDetail}`
+      : `Session ended (${event.status}).`,
+    artifacts: [],
+  } satisfies BotSessionReceipt;
+  yield* deps.store.upsertSessionReceipt(session.ownerId, event.threadId, fallback, event.runId);
+  yield* writeOpenSessionLedger(deps);
+  yield* deliverReceipt(deps, delivery, {
+    threadId: event.threadId,
+    homeThreadId: session.homeThreadId,
+    runId: event.runId,
+    title: session.thread.title,
+    receipt: fallback,
+    outcome: "failed",
   });
   return true;
 });
 
 /** A scoped fiber, so disabling or reloading the bot module stops it. */
-export function startBotEventSyncWorker(deps: BotHomeDeps, review?: SkillReviewService) {
+export function startBotEventSyncWorker(
+  deps: BotHomeDeps,
+  review?: SkillReviewService,
+  delivery?: HomeNoticeDelivery,
+  dream?: DreamService,
+  bans?: BanPolicy,
+) {
+  const silenceCheck = Stream.tick(SILENCE_CHECK_INTERVAL_MS).pipe(
+    Stream.map(() => "check-silence" as const),
+  );
   return deps.orchestration.subscribeThreadEvents().pipe(
+    Stream.merge(silenceCheck, { haltStrategy: "left" }),
     Stream.runForEach((event) =>
-      applyThreadLifecycleEvent(deps, event, review).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
-        ),
-      ),
+      event === "check-silence"
+        ? checkSilentSessions(deps, delivery).pipe(
+            Effect.catchCause((cause) => Effect.logWarning("bot silence check failed", { cause })),
+          )
+        : applyThreadLifecycleEvent(deps, event, review, delivery, dream, bans).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
+            ),
+          ),
     ),
     Effect.ignore,
     Effect.forkScoped,

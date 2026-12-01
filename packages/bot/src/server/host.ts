@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 import type { HttpServerRequest } from "effect/http";
 import type {
@@ -9,6 +10,7 @@ import type {
   BotSessionsRequest,
   BotSessionsResponse,
 } from "../contracts.ts";
+import type { BotToolGuard } from "./banGuard.ts";
 
 export class BotHostError extends Schema.TaggedError<
   BotHostError,
@@ -50,6 +52,7 @@ export interface BotHostThreadInfo {
   readonly threadId: string;
   readonly projectId: string;
   readonly title: string;
+  readonly createdByServer?: boolean;
 }
 
 export interface BotHostLaunchThreadInput {
@@ -63,6 +66,7 @@ export interface BotHostLaunchThreadInput {
 }
 
 export interface BotHostLaunchThreadResult {
+  readonly initialRunId?: string | undefined;
   readonly threadId: string;
   readonly projectId: string;
   readonly resumed: boolean;
@@ -103,9 +107,12 @@ export interface BotHostThreadRunResult {
   readonly runId: string;
   readonly isLatestRun: boolean;
   readonly status: string | null;
+  /** An external stop takes precedence if it races the silence detector's stop. */
+  readonly stopSource?: "external" | "silence" | undefined;
   readonly createdBy?: "user" | "agent" | null | undefined;
   readonly scheduledTaskId?: string | undefined;
-  readonly hasOutputSchema?: boolean | undefined;
+  /** The structured output the run must hand back, so a continuation can ask for the same. */
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
   readonly assistantText: string | null;
   readonly output: unknown | null;
 }
@@ -113,13 +120,37 @@ export interface BotHostThreadRunResult {
 /** One message of a thread's conversation, in the order the thread shows them. */
 export interface BotHostThreadMessage {
   readonly id: string;
+  readonly createdAt?: string;
   readonly role: "user" | "assistant";
   readonly text: string;
   /** Who wrote it: the person, an agent (a dispatched task, say), or unknown. */
   readonly createdBy: "user" | "agent" | null;
 }
 
+export interface BotDeliveryMemoryContext {
+  readonly ordinal: number;
+  readonly sources: ReadonlyArray<{
+    readonly ordinal: number;
+    readonly messageId: string;
+    readonly dispatchMessageId?: string | null;
+  }>;
+}
+
 export type BotHostThreadLifecycleEvent =
+  | {
+      readonly type: "user_message";
+      readonly threadId: string;
+      readonly messageId: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: "thread_changed";
+      readonly threadId: string;
+      readonly projectId: string;
+      readonly change: "created" | "metadata" | "snoozed" | "unsnoozed" | "disposition";
+      readonly snoozedUntil: string | null;
+      readonly occurredAt: string;
+    }
   | {
       readonly type: "run_status";
       readonly threadId: string;
@@ -145,9 +176,22 @@ export type BotHostThreadLifecycleEvent =
  * T3's native plugin host only swaps `apps/server/src/botHostAdapter.ts`.
  */
 export interface BotHostOrchestrationShape {
+  readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readSessions: (
     input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
   ) => Effect.Effect<BotSessionsResponse, BotHostError>;
+  readonly readOpenSessions: (projectIds: ReadonlyArray<string>) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly title: string;
+      readonly updatedAt: string;
+      readonly snoozedUntil: string | null;
+      readonly runId: string | null;
+      readonly requestedAt: string | null;
+      readonly runStatus: string | null;
+    }>,
+    BotHostError
+  >;
   /** Returns the live project rooted at `workspaceRoot`, creating it (and the folder) when missing. */
   readonly ensureProject: (
     input: BotHostEnsureProjectInput,
@@ -169,6 +213,28 @@ export interface BotHostOrchestrationShape {
     input: BotHostSendMessageInput,
   ) => Effect.Effect<BotHostSendMessageResult, BotHostError>;
   readonly settleThread: (input: BotHostSettleThreadInput) => Effect.Effect<void, BotHostError>;
+  /**
+   * Runs still active and latest in these projects whose thread recorded no progress since
+   * `inactiveBefore` (ISO), not waiting on an approval, a runtime request or another thread.
+   */
+  readonly findSilentRuns: (input: {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly inactiveBefore: string;
+  }) => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly runId: string;
+      /** The title of the run's last tool step, when it had one. */
+      readonly lastStep: string | null;
+    }>,
+    BotHostError
+  >;
+  readonly interruptRun: (input: {
+    readonly threadId: string;
+    readonly runId: string;
+    readonly clientRequestId: string;
+    readonly reason: string;
+  }) => Effect.Effect<void, BotHostError>;
   readonly readRunResult: (
     threadId: string,
     runId: string,
@@ -177,10 +243,16 @@ export interface BotHostOrchestrationShape {
   readonly readThreadMessages: (
     threadId: string,
   ) => Effect.Effect<ReadonlyArray<BotHostThreadMessage> | null, BotHostError>;
+  readonly readDeliveryMemoryContext: (
+    threadId: string,
+    runId: string,
+    homeThreadId: string,
+    afterOrdinal: number,
+  ) => Effect.Effect<BotDeliveryMemoryContext | null, BotHostError>;
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 
-/** `read` lists bots and sessions; `operate` changes bot state or reads private bot files. */
+/** `read` lists bots, sessions and memory, including their referenced messages; `operate` changes bot state or reads private bot files. */
 export type BotRequestAccess = "read" | "operate";
 
 export class BotHostAuthError extends Schema.TaggedError<
@@ -193,6 +265,11 @@ export class BotHostAuthError extends Schema.TaggedError<
   override get message(): string {
     return this.detail;
   }
+}
+
+export interface HomeBanEvidence {
+  readonly cursor: number;
+  readonly messages: ReadonlyArray<{ readonly id: string; readonly text: string }>;
 }
 
 export interface BotServerHostShape {
@@ -210,6 +287,22 @@ export interface BotServerHostShape {
     request: HttpServerRequest.HttpServerRequest,
     access: BotRequestAccess,
   ) => Effect.Effect<void, BotHostAuthError>;
+  /** Reads verified Home input after a committed host cursor, or the visible history on first use. */
+  readonly readHomeBanEvidence: (
+    threadId: string,
+    after: number | null,
+  ) => Effect.Effect<HomeBanEvidence, BotHostError>;
+  /**
+   * Consults the guard before every tool call the host can intercept, in every permission mode,
+   * and before each turn on a provider it cannot, until the scope closes.
+   */
+  readonly registerToolGuard: (guard: BotToolGuard) => Effect.Effect<void, never, Scope.Scope>;
+  /** Writes a timeline notice without starting a provider turn. */
+  readonly postNotice: (input: {
+    readonly threadId: string;
+    readonly text: string;
+    readonly clientRequestId?: string | undefined;
+  }) => Effect.Effect<void, BotHostError>;
 }
 
 /**

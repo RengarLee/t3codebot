@@ -1,4 +1,5 @@
 import { isHiddenBotWakeNotification } from "@t3tools/bot/contracts";
+import { collectBotWakeDeliveries } from "../bots/botWakeDeliveries";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
@@ -628,6 +629,7 @@ type MessagesTimelineRowContent =
       message: ChatMessage;
       projectedItem?: OrchestrationV2ProjectedTurnItem;
       showAssistantMeta: boolean;
+      botDeliveryIds?: ReadonlyArray<string> | undefined;
       suppressEmptyResponse?: boolean;
       showAssistantCopyButton: boolean;
       assistantCopyStreaming: boolean;
@@ -1635,7 +1637,9 @@ export function deriveMessagesTimelineRows(
 ): MessagesTimelineRow[] {
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
+  const botDeliveriesByRun = new Map<RunId, ReadonlyArray<string>>();
   for (const entry of timelineEntries) {
+    if (entry.kind === "work") collectBotWakeDeliveries(botDeliveriesByRun, entry.entry);
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
       embeddedResultRunIds.add(entry.runId);
     }
@@ -2324,6 +2328,10 @@ export function deriveMessagesTimelineRows(
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
       showAssistantMeta,
+      botDeliveryIds:
+        showAssistantMeta && timelineEntry.message.runId
+          ? botDeliveriesByRun.get(timelineEntry.message.runId)
+          : undefined,
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
         timelineEntry.message.runId != null &&
@@ -2916,6 +2924,9 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.message === bm.message &&
         a.projectedItem === bm.projectedItem &&
         a.showAssistantMeta === bm.showAssistantMeta &&
+        (a.botDeliveryIds === bm.botDeliveryIds ||
+          (a.botDeliveryIds?.length === bm.botDeliveryIds?.length &&
+            a.botDeliveryIds?.every((id, index) => id === bm.botDeliveryIds?.[index]) === true)) &&
         a.suppressEmptyResponse === bm.suppressEmptyResponse &&
         a.showAssistantCopyButton === bm.showAssistantCopyButton &&
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&

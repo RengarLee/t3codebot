@@ -40,6 +40,9 @@ const BOT_OWNED_PATTERNS: ReadonlyArray<RegExp> = [
 const BOT_OWNED_EXACT = new Set<string>([
   // GitHub shows it in place of upstream's root README, which stays untouched.
   ".github/README.md",
+  "scripts/local-desktop.ts",
+  "scripts/local-desktop.test.ts",
+  "docs/operations/local-desktop.md",
   "apps/server/src/botHostAdapter.ts",
   "apps/server/src/botHostAdapter.test.ts",
   "apps/web/src/components/bots/BotThreadDetails.tsx",
@@ -74,25 +77,45 @@ const BANNED_UPSTREAM_PATTERNS: ReadonlyArray<{ readonly pattern: RegExp; readon
  * `null` means auto-generated file (regenerated automatically on upstream sync).
  */
 export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | null>> = {
+  // Three command aliases expose the fork's local desktop workflow without upstream runtime changes.
+  "package.json": 3,
+  // Desktop dev shares its initial build with the server bundle watcher.
+  "vite.config.ts": 11,
+  "scripts/dev-runner.ts": 2,
+  "scripts/dev-runner.test.ts": 10,
+  // Local Windows packaging includes the prepared server bytecode in its file budget.
+  "scripts/build-desktop-artifact.ts": 3,
   // Fork branch policy must be visible to agents starting at the repository root.
   "AGENTS.md": 4,
   // The fork's update-and-start action must be registered in the root project config.
-  "t3.json": 6,
+  "t3.json": 11,
   // The shared eval runner registers Bot cases; the shared sender helper labels user turns in Bot sessions.
   "evals/mcp-tool-use/README.md": 4,
   "evals/mcp-tool-use/run.ts": 2,
   "packages/contracts/src/orchestrationV2.ts": 9,
-  // The turn start passes the thread's creator so only agent-created threads label a person's message.
-  "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 1,
+  // The turn start passes the thread's creator so only agent-created threads label a person's message,
+  // and refuses a turn the bot ban guard denies on a provider whose tool calls it cannot see.
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 18,
+  // Real-filesystem fixtures use the host path implementation on Windows.
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": 42,
+  // A PreToolUse hook asks the bot ban guard before every Claude tool call, in every permission mode.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 18,
+  // Native-fork paths and CLI-update fixtures also support Windows.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 78,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
   "apps/server/package.json": 6,
   "apps/server/src/server.ts": 10,
   "apps/mobile/src/features/settings/environment-maintenance.test.ts": 10,
   "apps/server/src/cli/update.test.ts": 4,
   "apps/web/package.json": 6,
-  "apps/web/src/components/chat/MessagesTimeline.logic.ts": 10,
+  "apps/web/src/components/chat/MessagesTimeline.logic.ts": 24,
+  "apps/web/src/components/chat/TimelineAssistantRows.tsx": 7,
+  "apps/web/src/components/chat/TimelineUserMessageRow.tsx": 7,
+  "apps/web/src/components/chat/V2LifecycleRow.tsx": 6,
   "apps/web/src/components/chat/ThreadDetailsPanel.tsx": 6,
   "apps/web/src/components/Sidebar.tsx": 10,
+  // Hosts native sidebar rows in the Bot overview with receipt status and actions.
+  "apps/web/src/components/sidebar/SidebarThreadRow.tsx": 45,
   // Tailwind must scan packages/bot/src/web; a second utilities sheet would override app variants.
   "apps/web/src/index.css": 2,
   // Native panel registration, tab chrome, and reopening; Bot content stays in its adapter.
@@ -104,11 +127,16 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/web/src/components/ThreadContextChip.tsx": 20,
   // Header and side-pane slots render the shared bot identity; lookup stays in components/bots.
   "apps/web/src/components/chat/ChatHeader.tsx": 8,
+  // The Home ticket list must sit inside the measured composer, outside the scrollable timeline.
+  "apps/web/src/components/ChatView.tsx": 4,
   "apps/web/src/components/chat/SideThreadPane.tsx": 10,
   // The existing lifecycle footer supplies a settle action alongside its unsettle state.
   "apps/web/src/components/chat/useThreadLifecycle.tsx": 13,
   "apps/web/src/components/settings/SettingsSidebarNav.tsx": 10,
   "apps/web/src/components/settings/settingsSearch.ts": 16,
+  "apps/web/src/routes/_chat.settings.tsx": 5,
+  "apps/web/src/components/settings/SettingsScopeSentence.tsx": 2,
+  "packages/client-runtime/src/authorization/index.ts": 1,
   "packages/shared/src/cliRelease.ts": 4,
   "packages/ssh/src/tunnel.test.ts": 4,
   "apps/web/src/routeTree.gen.ts": null,

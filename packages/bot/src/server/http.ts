@@ -1,5 +1,3 @@
-import { migrateLegacyMemory } from "./legacyMemory.ts";
-
 import { runBotScheduleCommand } from "./schedules.ts";
 import {
   BOT_SCHEDULES_ROUTE,
@@ -8,20 +6,31 @@ import {
   BotSchedulesResponseSchema,
 } from "../contracts.ts";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Path from "effect/Path";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
+  BOT_MEMORY_COMMANDS,
+  BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
+  BOT_MEMORY_TALLY_ROUTE,
+  BotMemoryTallyRequestSchema,
+  BotMemoryTallyResponseSchema,
+  BOT_SESSION_RECEIPTS_ROUTE,
+  BotSessionReceiptsResponseSchema,
   BOT_SESSIONS_ROUTE,
   BotSessionsRequestSchema,
   BotSessionsResponseSchema,
   BOT_HOME_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_ROUTE,
+  BotMemoryViewSchema,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SKILL_COMMANDS,
   BOT_SKILLS_ROUTE_PREFIX,
@@ -31,14 +40,24 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
+import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
+import { makeHomeNoticeDelivery } from "./homeNotices.ts";
+import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
+import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
+import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
+import { writeMemoryCli } from "./memoryCli.ts";
+import { exportMemory } from "./memoryExport.ts";
+import { importLegacyMemory } from "./memoryImport.ts";
+import { makeDream } from "./dream.ts";
+import { runMemoryCommand } from "./memoryCommands.ts";
 import { makeSkillReview } from "./skillReview.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -94,7 +113,17 @@ const decodeUpdateWorkingFoldersRequest = Schema.decodeUnknownEffect(
 const decodeUpdateProfileRequest = Schema.decodeUnknownEffect(BotUpdateProfileRequestSchema);
 const decodeSessionsRequest = Schema.decodeUnknownEffect(BotSessionsRequestSchema);
 const encodeSessionsResponse = Schema.encodeEffect(BotSessionsResponseSchema);
+const encodeReceiptsResponse = Schema.encodeEffect(BotSessionReceiptsResponseSchema);
 const encodeSchedulesResponse = Schema.encodeEffect(BotSchedulesResponseSchema);
+const decodeMemoryTallyRequest = Schema.decodeUnknownEffect(BotMemoryTallyRequestSchema);
+const isLegacyMemoryTallyRequest = Schema.is(
+  Schema.Struct({
+    threadIds: BotMemoryTallyRequestSchema.fields.deliveryIds,
+    deliveryIds: Schema.optional(Schema.Never),
+  }),
+);
+const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
+const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -116,26 +145,45 @@ export const botHttpRoutesLayer = Layer.unwrap(
 
     // Concurrent first requests must not write the main bot's directory twice.
     const mainBotLock = yield* Semaphore.make(1);
-    const ensureMainBot = mainBotLock
-      .withPermits(1)(
-        store
-          .getHomesByBot()
-          .pipe(Effect.flatMap((homes) => ensureMainBotInStateDir(stateDir, homes))),
-      )
-      .pipe(
-        Effect.asVoid,
-        Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
-      );
-    yield* ensureMainBot;
-
-    for (const bot of (yield* listStateDirBots(stateDir)).bots) {
-      yield* migrateLegacyMemory(bot.path, bot.id, store);
+    const refreshInstructions = mainBotLock
+      .withPermit(ensureMainBotInStateDir(stateDir, store))
+      .pipe(Effect.asVoid);
+    const ensureMainBot = refreshInstructions.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot main bot creation failed", { cause })),
+    );
+    const bans =
+      homeDeps === null
+        ? null
+        : makeBanPolicy({
+            store,
+            lock: yield* Semaphore.make(1),
+            readEvidence: host.readHomeBanEvidence,
+            postNotice: host.postNotice,
+            refreshInstructions: refreshInstructions.pipe(
+              Effect.orDie,
+              Effect.provide(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),
+            ),
+          });
+    if (bans !== null) {
+      yield* host.registerToolGuard((input) => bans.checkBotPermission(input).pipe(Effect.orDie));
     }
     yield* ensureMainBot;
 
+    yield* importLegacyMemory(paths.directory, store).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("bot legacy memory migration will retry on startup", { cause }),
+      ),
+    );
+    yield* exportMemory({ stateDir, store }, "all").pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot memory export failed", { cause })),
+    );
+    const path = yield* Path.Path;
+    yield* writeMemoryCli(path.join(paths.directory, MAIN_BOT_ID, "workspace")).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("bot memory CLI write failed", { cause })),
+    );
+
     const botFiles = yield* makeBotFileService(
       stateDir,
-      store,
       ensureMainBot.pipe(
         Effect.andThen(
           refreshBotsForSkills({ stateDir, store, orchestration: host.orchestration }),
@@ -144,8 +192,8 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     // Background review of chats; its timers and loop live as long as this layer.
-    const skillReview =
-      homeDeps === null ? undefined : yield* makeSkillReview(homeDeps, { botFiles });
+    const skillReview = homeDeps === null ? undefined : yield* makeSkillReview(homeDeps);
+    const dream = homeDeps === null ? undefined : yield* makeDream(homeDeps);
 
     const skillDeps: SkillCommandDeps = {
       stateDir,
@@ -171,7 +219,12 @@ export const botHttpRoutesLayer = Layer.unwrap(
     );
 
     if (homeDeps !== null) {
-      yield* startBotEventSyncWorker(homeDeps, skillReview);
+      yield* writeOpenSessionLedger(homeDeps).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("bot ledger startup failed", { cause })),
+      );
+      const notices = yield* makeHomeNoticeDelivery(homeDeps);
+      yield* notices.start;
+      yield* startBotEventSyncWorker(homeDeps, skillReview, notices, dream, bans ?? undefined);
       // Best effort so the first click opens instantly; the sidebar retries on demand.
       yield* homeLock
         .withPermits(1)(ensureBotHome(homeDeps, MAIN_BOT_ID))
@@ -235,6 +288,52 @@ export const botHttpRoutesLayer = Layer.unwrap(
       ),
     );
 
+    const receiptsRoute = addAuthorizedRoute(
+      "read",
+      "GET",
+      BOT_SESSION_RECEIPTS_ROUTE,
+      Effect.gen(function* () {
+        if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
+        const receipts = yield* readOpenBotReceipts(homeDeps);
+        return jsonOk(
+          yield* encodeReceiptsResponse(
+            receipts.map(({ receivedAt, ...receipt }) => ({
+              ...receipt,
+              threadId: ThreadId.make(receipt.threadId),
+              updatedAt: receivedAt,
+            })),
+          ),
+        );
+      }).pipe(
+        Effect.catchTags({
+          BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const memoryTallyRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_MEMORY_TALLY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const body = yield* request.json.pipe(Effect.option);
+        if (body._tag === "None") return jsonError("Invalid memory tally query.");
+        const input = yield* decodeMemoryTallyRequest(body.value).pipe(Effect.option);
+        if (input._tag === "None" && isLegacyMemoryTallyRequest(body.value)) {
+          return jsonOk({ tallies: [] });
+        }
+        if (input._tag === "None") return jsonError("Invalid memory tally query.");
+        const tallies = yield* store.readDeliveryTallies(input.value.deliveryIds);
+        return jsonOk(yield* encodeMemoryTallyResponse({ tallies }));
+      }).pipe(
+        Effect.catchTags({
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
     const listBotsRoute = addAuthorizedRoute(
       "read",
       "GET",
@@ -255,6 +354,19 @@ export const botHttpRoutesLayer = Layer.unwrap(
         const result = yield* listStateDirBots(stateDir, homes);
         return jsonOk(result);
       }),
+    );
+
+    const memoryViewRoute = addAuthorizedRoute(
+      "read",
+      "GET",
+      BOT_MEMORY_ROUTE,
+      readBotMemoryView(paths.sqlitePath).pipe(
+        Effect.flatMap(encodeMemoryView),
+        Effect.map((view) => jsonOk(view)),
+        Effect.catchTags({
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
     );
 
     // POST /api/bots/home/:botId
@@ -311,7 +423,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
           BotNotFoundError: (error) => Effect.succeed(jsonError(error.message, 404)),
           BotWorkingFoldersValidationError: (error) =>
             Effect.succeed(jsonError(error.message, 400)),
-          BotCreateValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotCreateIoError: (error) => Effect.succeed(jsonError(error.message, 500)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
@@ -351,7 +462,6 @@ export const botHttpRoutesLayer = Layer.unwrap(
         Effect.catchTags({
           BotNotFoundError: (error) => Effect.succeed(jsonError(error.message, 404)),
           BotProfileValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
-          BotCreateValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotCreateIoError: (error) => Effect.succeed(jsonError(error.message, 500)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
@@ -414,6 +524,39 @@ export const botHttpRoutesLayer = Layer.unwrap(
       ),
     );
 
+    // POST /api/bots/memory/<command>: Settings reads memory; dreamNow starts the tidy-up.
+    const memoryRoute = HttpRouter.add(
+      "POST",
+      `${BOT_MEMORY_ROUTE_PREFIX}/*`,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const command = parseCommandParam(request.originalUrl, BOT_MEMORY_ROUTE_PREFIX);
+        yield* host.authorize(
+          request,
+          command === BOT_MEMORY_COMMANDS.dreamNow ? "operate" : "read",
+        );
+        if (command === null || !Object.values<string>(BOT_MEMORY_COMMANDS).includes(command)) {
+          return jsonError("Unknown memory command.", 404);
+        }
+        const rawBody = yield* request.json.pipe(Effect.option);
+        if (rawBody._tag === "None") return jsonError("Invalid JSON request body.", 400);
+        return jsonOk(
+          yield* runMemoryCommand(
+            { store, orchestration: host.orchestration, dream },
+            command,
+            rawBody.value,
+          ),
+        );
+      }).pipe(
+        Effect.catchTags({
+          BotFileValidationError: (error) => Effect.succeed(jsonError(error.message, 400)),
+          BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotHostAuthError: (error) => Effect.succeed(jsonError(error.detail, error.status)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
     const scheduleRoute = (update: boolean) =>
       addAuthorizedRoute(
         "operate",
@@ -445,12 +588,16 @@ export const botHttpRoutesLayer = Layer.unwrap(
       scheduleRoute(true),
       healthRoute,
       sessionsRoute,
+      receiptsRoute,
+      memoryTallyRoute,
       listBotsRoute,
+      memoryViewRoute,
       homeRoute,
       workingFoldersRoute,
       profileRoute,
       skillsRoute,
       filesRoute,
+      memoryRoute,
     );
   }),
 );

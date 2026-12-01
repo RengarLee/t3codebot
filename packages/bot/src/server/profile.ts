@@ -3,12 +3,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { MAIN_BOT_ID } from "../contracts.ts";
 import { BotNotFoundError } from "./home.ts";
-import { refreshSubBotInstructions } from "./instructions.ts";
 import {
   BotCreateIoError,
-  ensureMainBotInStateDir,
   listStateDirBots,
   upsertYamlStringField,
   writeFileIfChanged,
@@ -35,8 +32,7 @@ export interface BotProfileUpdateInput {
 }
 
 /**
- * Renames a bot or changes its summary in `bot.yaml`, updates its backing T3 project title when
- * present, and refreshes bot instructions so the main bot roster stays in sync.
+ * Renames a bot or changes its summary in `bot.yaml`, updating its backing T3 project title.
  */
 export const updateBotProfile = Effect.fn("bot.profile.update")(function* (
   deps: BotWorkingFoldersDeps,
@@ -66,19 +62,6 @@ export const updateBotProfile = Effect.fn("bot.profile.update")(function* (
       detail: `Bot summary must be at most ${BOT_SUMMARY_MAX_LENGTH} characters.`,
     });
   }
-  if (
-    bot.role === "sub" &&
-    bots.some(
-      (candidate) =>
-        candidate.id !== bot.id &&
-        candidate.role === "sub" &&
-        candidate.name.toLowerCase() === name.toLowerCase(),
-    )
-  ) {
-    return yield* new BotProfileValidationError({
-      detail: `A sub-bot named "${name}" already exists.`,
-    });
-  }
 
   if (bot.name === name && bot.summary === summary) {
     return bot;
@@ -103,10 +86,6 @@ export const updateBotProfile = Effect.fn("bot.profile.update")(function* (
   yield* writeFileIfChanged(yamlPath, nextYaml);
 
   const refreshedHomes = yield* deps.store.getHomesByBot();
-  if (bot.id !== MAIN_BOT_ID) {
-    yield* refreshSubBotInstructions(deps, { ...bot, name, summary });
-  }
-  yield* ensureMainBotInStateDir(deps.stateDir, refreshedHomes);
 
   const updated = (yield* listStateDirBots(deps.stateDir, refreshedHomes)).bots.find(
     (candidate) => candidate.id === botId,

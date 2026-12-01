@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./web/BotMemoryTallyLine": {
+      "types": "./src/web/BotMemoryTallyLine.tsx",
+      "import": "./src/web/BotMemoryTallyLine.tsx"
+    },
     "./web/BotSessionsPanel": {
       "types": "./src/web/BotSessionsPanel.tsx",
       "import": "./src/web/BotSessionsPanel.tsx"
@@ -11,6 +15,10 @@
     "./contracts": {
       "types": "./src/contracts.ts",
       "import": "./src/contracts.ts"
+    },
+    "./server/banGuard": {
+      "types": "./src/server/banGuard.ts",
+      "import": "./src/server/banGuard.ts"
     },
     "./server/db": {
       "types": "./src/server/db.ts",
@@ -74,7 +82,9 @@
     "@t3tools/contracts": "workspace:*",
     "diff": "8.0.3",
     "effect": "catalog:",
-    "react": "catalog:"
+    "mdast-util-from-markdown": "2.0.3",
+    "react": "catalog:",
+    "tldts": "catalog:"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",

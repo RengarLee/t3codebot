@@ -8,7 +8,11 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
-import { BOT_WAKE_NOTIFICATION_DETAIL } from "../contracts.ts";
+import {
+  BOT_SESSION_RETRY_TEXT,
+  BOT_WAKE_NOTIFICATION_DETAIL,
+  botDeliveryWakeDetail,
+} from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent, startBotEventSyncWorker } from "./eventSync.ts";
 import { createBotInStateDir, ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
@@ -42,6 +46,8 @@ describe("bot session receipts", () => {
       const settled: Array<BotHostSettleThreadInput> = [];
       let receipt = { status: "waiting_user", outcome: "Ready for practice.", artifacts: [] };
       const orchestration: BotHostOrchestrationShape = {
+        isThreadBusy: () => Effect.succeed(false),
+        readOpenSessions: () => Effect.succeed([]),
         readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
         ensureProject: () => Effect.die("unused"),
         syncProjectFolders: () => Effect.void,
@@ -64,11 +70,14 @@ describe("bot session receipts", () => {
             isLatestRun: true,
             status: "completed",
             createdBy: "agent",
-            hasOutputSchema: true,
+            outputSchema: { type: "object" },
             assistantText: receipt.outcome,
             output: receipt,
           }),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
+        readDeliveryMemoryContext: () => Effect.succeed(null),
         subscribeThreadEvents: () => Stream.empty,
       };
       const deps = { stateDir, store, orchestration };
@@ -106,6 +115,8 @@ describe("bot session receipts", () => {
         for (const owner of ["main", "tutor"]) {
           const threadId = `${owner}-session`;
           const orchestration: BotHostOrchestrationShape = {
+            isThreadBusy: () => Effect.succeed(false),
+            readOpenSessions: () => Effect.succeed([]),
             readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
             ensureProject: () => Effect.die("unused"),
             syncProjectFolders: () => Effect.void,
@@ -129,14 +140,23 @@ describe("bot session receipts", () => {
                 isLatestRun: runId === "user-new",
                 status: "completed",
                 createdBy: runId === "bot-old" ? "agent" : "user",
-                hasOutputSchema: true,
+                outputSchema: { type: "object" },
                 assistantText: "Answer",
                 output: receipt,
               }),
+            findSilentRuns: () => Effect.succeed([]),
+            interruptRun: () => Effect.void,
             readThreadMessages: () => Effect.succeed(null),
+            readDeliveryMemoryContext: () => Effect.succeed(null),
             subscribeThreadEvents: () => Stream.empty,
           };
           const deps = { stateDir, store, orchestration };
+          yield* store.upsertSessionReceipt(
+            owner,
+            threadId,
+            { status: "needs_decision", outcome: "Newer decision", artifacts: [] },
+            "user-new",
+          );
           for (const runId of ["user-old", "bot-old", "user-new"]) {
             yield* applyThreadLifecycleEvent(deps, output(threadId, runId, receipt));
             yield* applyThreadLifecycleEvent(deps, {
@@ -146,8 +166,8 @@ describe("bot session receipts", () => {
               status: "completed",
             });
           }
-          expect((yield* store.listSessionReceipts(owner)).map((entry) => entry.threadId)).toEqual([
-            threadId,
+          expect(yield* store.listSessionReceipts(owner)).toMatchObject([
+            { threadId, status: "needs_decision", outcome: "Newer decision" },
           ]);
         }
         expect(sent.map((entry) => entry.clientRequestId)).toEqual([
@@ -187,7 +207,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Fixed the parser.",
               output: receipt,
             },
@@ -200,7 +220,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Choose between option A and B.",
               output: needsDecision,
             },
@@ -223,7 +243,21 @@ describe("bot session receipts", () => {
             output: null,
           });
         }
+        let surveyOpen = true;
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () =>
+            Effect.succeed(
+              ["fix", ...(surveyOpen ? ["survey"] : [])].map((threadId) => ({
+                threadId,
+                title: `Title of ${threadId}`,
+                updatedAt: "2026-11-30T12:00:00.000Z",
+                snoozedUntil: threadId === "survey" ? "2026-12-01T12:00:00.000Z" : null,
+                runId: resultsByThread.get(threadId)?.runId ?? null,
+                requestedAt: "2026-11-30T11:00:00.000Z",
+                runStatus: "completed",
+              })),
+            ),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: () => Effect.die("unused"),
           syncProjectFolders: () => Effect.void,
@@ -245,7 +279,10 @@ describe("bot session receipts", () => {
               settled.push(input);
             }),
           readRunResult: (threadId) => Effect.succeed(resultsByThread.get(threadId) ?? null),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("fix", "r1", receipt),
@@ -281,10 +318,15 @@ describe("bot session receipts", () => {
         sent.splice(2);
 
         const receipts = yield* store.listSessionReceipts("main");
-        expect(receipts.map(({ threadId, status }) => [threadId, status])).toEqual([
-          ["fix", "done"],
-        ]);
-        expect(settled).toEqual([{ threadId: "fix", clientRequestId: "bot:settle:r1" }]);
+        expect(new Map(receipts.map(({ threadId, status }) => [threadId, status]))).toEqual(
+          new Map([
+            ["fix", "done"],
+            ["ordinary", "done"],
+            ["alert", "done"],
+            ["failed-check", "blocked"],
+          ]),
+        );
+        expect(settled).toEqual([{ threadId: "quiet", clientRequestId: "bot:settle:quiet" }]);
         expect(sent).toEqual([
           {
             threadId: "home",
@@ -292,7 +334,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of fix",
               outcome: "completed",
-              detail: BOT_WAKE_NOTIFICATION_DETAIL,
+              detail: botDeliveryWakeDetail(["bot:receipt:r1"]),
             },
             clientRequestId: "bot:receipt:r1",
           },
@@ -302,7 +344,7 @@ describe("bot session receipts", () => {
             notification: {
               summary: "Title of survey",
               outcome: "completed",
-              detail: BOT_WAKE_NOTIFICATION_DETAIL,
+              detail: botDeliveryWakeDetail(["bot:receipt:r5"]),
             },
             clientRequestId: "bot:receipt:r5",
           },
@@ -316,225 +358,37 @@ describe("bot session receipts", () => {
         );
         expect(log).toContain("| Title of fix | done | Fixed the parser. |");
         expect(log).not.toContain("survey");
-      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
-  );
-
-  it.effect("builds a sub-bot only from a valid spec handed back in the main bot's project", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped();
-      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-      yield* ensureMainBotInStateDir(stateDir);
-      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
-      yield* store.upsertHome("other-sub", { homeThreadId: null, projectId: "p2" });
-
-      const repo = path.join(stateDir, "repo");
-      const spec = {
-        name: "Coder",
-        summary: "Ships small fixes.",
-        inScope: ["bug fixes"],
-        outOfScope: ["research -> Researcher"],
-        instructions: "Keep diffs minimal and always run targeted tests.",
-        projects: [repo, "relative/ignored"],
-      };
-      const projectsByRoot = new Map<string, string>();
-      const sent: Array<BotHostSendMessageInput> = [];
-      const orchestration: BotHostOrchestrationShape = {
-        readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
-        ensureProject: ({ workspaceRoot }) =>
-          Effect.sync(() => {
-            const projectId = projectsByRoot.get(workspaceRoot) ?? `project:${workspaceRoot}`;
-            projectsByRoot.set(workspaceRoot, projectId);
-            return { projectId };
-          }),
-        syncProjectFolders: () => Effect.void,
-        updateProjectTitle: () => Effect.void,
-        getThread: (threadId) =>
-          Effect.succeed({ threadId, projectId: threadId === "in-sub" ? "p2" : "p1", title: "t" }),
-        launchThread: () => Effect.die("unused"),
-        sendMessage: (input) =>
-          Effect.sync(() => {
-            sent.push(input);
-            return { threadId: input.threadId, messageId: "m", sequence: sent.length };
-          }),
-        settleThread: () => Effect.void,
-        readRunResult: (threadId, runId) =>
-          Effect.succeed({
-            threadId,
-            runId,
-            isLatestRun: true,
-            status: "completed",
-            createdBy: "agent",
-            assistantText: null,
-            output: spec,
-          }),
-        readThreadMessages: () => Effect.succeed(null),
-        subscribeThreadEvents: () =>
-          Stream.fromIterable([
-            output("hire", "r1", spec),
-            output("in-sub", "r2", { ...spec, name: "Rogue" }),
-            output("hire-again", "r3", spec),
-            output("bad", "r4", { ...spec, projects: "not a list" }),
-          ]),
-      };
-
-      yield* Fiber.join(yield* startBotEventSyncWorker({ stateDir, store, orchestration }));
-
-      const homes = yield* store.getHomesByBot();
-      const coder = (yield* listStateDirBots(stateDir, homes)).bots.find(
-        (bot) => bot.name === "Coder",
-      );
-      expect(coder).toMatchObject({
-        role: "sub",
-        status: "active",
-        inScope: ["bug fixes"],
-        projectId: `project:${path.join(coder?.path ?? "", "workspace")}`,
-        homeThreadId: null,
-      });
-      expect([...projectsByRoot.keys()]).toEqual([repo, path.join(coder?.path ?? "", "workspace")]);
-      const instructions = yield* fs.readFileString(
-        path.join(coder?.path ?? "", "workspace", "AGENTS.md"),
-      );
-      expect(instructions).toContain(`| ${repo} | project:${repo} |`);
-      expect(instructions).toContain(
-        "<instructions>\nKeep diffs minimal and always run targeted tests.\n</instructions>",
-      );
-      const mainInstructions = yield* fs.readFileString(
-        path.join(stateDir, "bots", "main", "workspace", "AGENTS.md"),
-      );
-      expect(mainInstructions).toContain(`| Coder: Ships small fixes. | ${coder?.projectId} |`);
-
-      expect(sent.map(({ text, clientRequestId }) => [clientRequestId, text])).toEqual([
-        [
-          "bot:sub-bot:r1",
-          `Sub-bot created: "Coder" (projectId ${coder?.projectId}). Ships small fixes.`,
-        ],
-        ["bot:sub-bot:r3", 'Sub-bot "Coder" was not created: A bot named "Coder" already exists.'],
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
-  );
-
-  it.effect(
-    "validates workingFolders when creating a sub-bot and avoids half-created bots on invalid paths",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const stateDir = yield* fs.makeTempDirectoryScoped();
-        const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-        yield* ensureMainBotInStateDir(stateDir);
-        yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
-
-        const studyDir = path.join(stateDir, "study");
-        const missingDir = path.join(stateDir, "typo-folder");
-        yield* fs.makeDirectory(studyDir, { recursive: true });
-
-        const invalidSpec = {
-          name: "Tutor",
-          summary: "Helps practice English.",
-          inScope: ["English practice"],
-          outOfScope: ["code changes"],
-          projects: [],
-          workingFolders: [missingDir],
-        };
-        const validSpec = { ...invalidSpec, workingFolders: [studyDir] };
-
-        const syncedFolders: Array<{ readonly projectId: string; readonly paths: string[] }> = [];
-        const sent: Array<BotHostSendMessageInput> = [];
-        const orchestration: BotHostOrchestrationShape = {
-          readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
-          ensureProject: ({ workspaceRoot }) =>
-            Effect.succeed({ projectId: `proj:${workspaceRoot}` }),
-          syncProjectFolders: ({ projectId, folders }) =>
-            Effect.sync(() => {
-              syncedFolders.push({ projectId, paths: folders.map((folder) => folder.path) });
-            }),
-          updateProjectTitle: () => Effect.void,
-          readThreadMessages: () => Effect.succeed(null),
-          getThread: (threadId) => Effect.succeed({ threadId, projectId: "p1", title: "Create" }),
-          launchThread: () => Effect.die("unused"),
-          sendMessage: (input) =>
-            Effect.sync(() => {
-              sent.push(input);
-              return { threadId: input.threadId, messageId: "m", sequence: sent.length };
-            }),
-          settleThread: () => Effect.void,
-          readRunResult: (threadId, runId) =>
-            Effect.succeed({
-              threadId,
-              runId,
-              isLatestRun: true,
-              status: "completed",
-              createdBy: "agent",
-              assistantText: null,
-              output: runId === "r-invalid" ? invalidSpec : validSpec,
-            }),
-          subscribeThreadEvents: () =>
-            Stream.fromIterable([
-              output("hire-bad", "r-invalid", invalidSpec),
-              output("hire-good", "r-valid", validSpec),
-            ]),
-        };
-
-        yield* Fiber.join(yield* startBotEventSyncWorker({ stateDir, store, orchestration }));
-
-        const homes = yield* store.getHomesByBot();
-        const tutor = (yield* listStateDirBots(stateDir, homes)).bots.find(
-          (bot) => bot.name === "Tutor",
-        );
-        expect(tutor?.workingFolders).toEqual([studyDir]);
-        expect(syncedFolders).toEqual([
+        const ledger = path.join(stateDir, "bots", "main", "workspace", "OPEN_SESSIONS.md");
+        const open = yield* fs.readFileString(ledger);
+        expect(open).toContain("[Title of fix](t3-thread://v1/fix) · done");
+        expect(open).toContain("[Title of survey](t3-thread://v1/survey) · needs_decision");
+        expect(open).toContain("snoozed until 2026-12-01T12:00:00.000Z");
+        surveyOpen = false;
+        yield* applyThreadLifecycleEvent(
+          { stateDir, store, orchestration },
           {
-            projectId: tutor?.projectId ?? "",
-            paths: [
-              path.join(stateDir, "bots", "_shared", "skills"),
-              path.join(tutor?.path ?? "", "skills"),
-              studyDir,
-            ],
+            type: "thread_changed",
+            projectId: "p2",
+            threadId: "survey",
+            change: "disposition",
+            snoozedUntil: null,
+            occurredAt: "2026-11-30T12:00:00.000Z",
           },
-        ]);
-        const tutorAgents = yield* fs.readFileString(
-          path.join(tutor?.path ?? "", "workspace", "AGENTS.md"),
         );
-        expect(tutorAgents).toContain("<workspace_folders>");
-        expect(tutorAgents).not.toContain(studyDir);
-        const mainAgents = yield* fs.readFileString(
-          path.join(stateDir, "bots", "main", "workspace", "AGENTS.md"),
-        );
-        expect(mainAgents).toContain(`| ${tutor?.id} |`);
-        expect(mainAgents).not.toContain(studyDir);
-
-        expect(sent[0]).toMatchObject({
-          clientRequestId: "bot:sub-bot:r-invalid",
-          notification: { outcome: "failed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
-        });
-        expect(sent[0]?.text).toContain("is not an existing folder on this machine");
-        expect(sent[1]).toMatchObject({
-          clientRequestId: "bot:sub-bot:r-valid",
-          text: `Sub-bot created: "Tutor" (projectId ${tutor?.projectId}). Helps practice English. Working folders: ${studyDir}.`,
-          notification: { outcome: "completed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
-        });
+        expect(yield* fs.readFileString(ledger)).not.toContain("survey");
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
   it.effect(
-    "applies working folder updates only from MainBot agent runs, reports validation errors, and blocks sub-bot self-escalation",
+    "applies working folder updates only from agent runs and reports validation errors",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const stateDir = yield* fs.makeTempDirectoryScoped();
         const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
-        yield* ensureMainBotInStateDir(stateDir);
+        yield* ensureMainBotInStateDir(stateDir, store);
         yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
-
-        const tutor = yield* createBotInStateDir(stateDir, {
-          name: "英语教练",
-          summary: "Helps practice English.",
-          inScope: ["English practice"],
-        });
-        yield* store.upsertHome(tutor.id, { homeThreadId: null, projectId: "p2" });
 
         const studyDir = path.join(stateDir, "study");
         const rogueDir = path.join(stateDir, "rogue");
@@ -543,45 +397,29 @@ describe("bot session receipts", () => {
         yield* fs.makeDirectory(rogueDir, { recursive: true });
 
         const updatesByRun = new Map<string, { createdBy: "agent" | "user"; output: unknown }>([
-          [
-            "r-add",
-            { createdBy: "agent", output: { botId: tutor.id, add: [studyDir], remove: [] } },
-          ],
-          [
-            "r-sub-escalate",
-            { createdBy: "agent", output: { botId: tutor.id, add: [rogueDir], remove: [] } },
-          ],
-          [
-            "r-user-turn",
-            { createdBy: "user", output: { botId: tutor.id, add: [rogueDir], remove: [] } },
-          ],
-          [
-            "r-missing",
-            { createdBy: "agent", output: { botId: tutor.id, add: [missingDir], remove: [] } },
-          ],
+          ["r-add", { createdBy: "agent", output: { add: [studyDir], remove: [] } }],
+          ["r-user-turn", { createdBy: "user", output: { add: [rogueDir], remove: [] } }],
+          ["r-missing", { createdBy: "agent", output: { add: [missingDir], remove: [] } }],
         ]);
 
         const syncedFolders: Array<{ readonly projectId: string; readonly paths: string[] }> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const settled: Array<BotHostSettleThreadInput> = [];
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () => Effect.succeed([]),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
-          ensureProject: ({ workspaceRoot }) =>
-            Effect.succeed({
-              projectId: workspaceRoot.includes(tutor.id) ? "p2" : "p1",
-            }),
+          ensureProject: () => Effect.succeed({ projectId: "p1" }),
           syncProjectFolders: ({ projectId, folders }) =>
             Effect.sync(() => {
               syncedFolders.push({ projectId, paths: folders.map((folder) => folder.path) });
             }),
           updateProjectTitle: () => Effect.void,
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
           getThread: (threadId) =>
-            Effect.succeed({
-              threadId,
-              projectId: threadId === "sub-thread" ? "p2" : "p1",
-              title: `Update ${threadId}`,
-            }),
+            Effect.succeed({ threadId, projectId: "p1", title: `Update ${threadId}` }),
           launchThread: () => Effect.die("unused"),
           sendMessage: (input) =>
             Effect.sync(() => {
@@ -603,17 +441,17 @@ describe("bot session receipts", () => {
                     isLatestRun: true,
                     status: "completed",
                     createdBy: entry.createdBy,
-                    hasOutputSchema: true,
+                    outputSchema: { type: "object" },
                     assistantText: null,
                     output: entry.output,
                   },
             );
           },
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("update-ok", "r-add", updatesByRun.get("r-add")?.output),
               { type: "run_status", threadId: "update-ok", runId: "r-add", status: "completed" },
-              output("sub-thread", "r-sub-escalate", updatesByRun.get("r-sub-escalate")?.output),
               output("user-thread", "r-user-turn", updatesByRun.get("r-user-turn")?.output),
               output("update-bad", "r-missing", updatesByRun.get("r-missing")?.output),
               {
@@ -629,15 +467,15 @@ describe("bot session receipts", () => {
 
         const homes = yield* store.getHomesByBot();
         const reloaded = (yield* listStateDirBots(stateDir, homes)).bots.find(
-          (bot) => bot.id === tutor.id,
+          (bot) => bot.id === "main",
         );
         expect(reloaded?.workingFolders).toEqual([studyDir]);
         expect(syncedFolders).toEqual([
           {
-            projectId: "p2",
+            projectId: "p1",
             paths: [
               path.join(stateDir, "bots", "_shared", "skills"),
-              path.join(tutor.path, "skills"),
+              path.join(stateDir, "bots", "main", "skills"),
               studyDir,
             ],
           },
@@ -647,21 +485,15 @@ describe("bot session receipts", () => {
           { threadId: "update-bad", clientRequestId: "bot:settle:r-missing" },
         ]);
 
-        const tutorAgents = yield* fs.readFileString(
-          path.join(tutor.path, "workspace", "AGENTS.md"),
-        );
-        expect(tutorAgents).toContain("<workspace_folders>");
-        expect(tutorAgents).not.toContain(studyDir);
         const mainAgents = yield* fs.readFileString(
           path.join(stateDir, "bots", "main", "workspace", "AGENTS.md"),
         );
-        expect(mainAgents).toContain(`| ${tutor.id} |`);
         expect(mainAgents).not.toContain(studyDir);
 
         expect(sent).toHaveLength(2);
         expect(sent[0]).toMatchObject({
           clientRequestId: "bot:working-folders:r-add",
-          text: `Working folders updated for "英语教练" (botId ${tutor.id}, projectId p2). Working folders: ${studyDir}.`,
+          text: `Working folders updated (projectId p1). Working folders: ${studyDir}.`,
           notification: { outcome: "completed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
         });
         expect(sent[1]).toMatchObject({
@@ -673,7 +505,7 @@ describe("bot session receipts", () => {
   );
 
   it.effect(
-    "compresses long receipts, settles only after completion, falls back when a bot run omits output, and ignores direct user turns",
+    "delivers long and fallback receipts without settling user work and ignores direct user turns",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -702,7 +534,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Full weekly report...",
               output: longReceipt,
             },
@@ -715,7 +547,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "agent",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Finished checking upstream PRs without calling submit output.",
               output: null,
             },
@@ -728,7 +560,6 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "failed",
               createdBy: "agent",
-              hasOutputSchema: false,
               assistantText: "Rate limit exceeded.",
               output: null,
             },
@@ -741,7 +572,7 @@ describe("bot session receipts", () => {
               isLatestRun: true,
               status: "completed",
               createdBy: "user",
-              hasOutputSchema: true,
+              outputSchema: { type: "object" },
               assistantText: "Great pronunciation! Try the next sentence.",
               output: { status: "done", outcome: "Direct answer", artifacts: [] },
             },
@@ -751,6 +582,8 @@ describe("bot session receipts", () => {
         const eventsOrder: Array<string> = [];
         const sent: Array<BotHostSendMessageInput> = [];
         const orchestration: BotHostOrchestrationShape = {
+          isThreadBusy: () => Effect.succeed(false),
+          readOpenSessions: () => Effect.succeed([]),
           readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
           ensureProject: () => Effect.die("unused"),
           syncProjectFolders: () => Effect.void,
@@ -772,7 +605,10 @@ describe("bot session receipts", () => {
               });
             }),
           readRunResult: (threadId) => Effect.succeed(resultsByThread.get(threadId) ?? null),
+          findSilentRuns: () => Effect.succeed([]),
+          interruptRun: () => Effect.void,
           readThreadMessages: () => Effect.succeed(null),
+          readDeliveryMemoryContext: () => Effect.succeed(null),
           subscribeThreadEvents: () =>
             Stream.fromIterable([
               output("report", "r-report", longReceipt),
@@ -800,53 +636,73 @@ describe("bot session receipts", () => {
 
         yield* Fiber.join(yield* startBotEventSyncWorker({ stateDir, store, orchestration }));
 
-        // Home is notified on run_output BEFORE settle runs on run_status: completed.
         expect(eventsOrder).toEqual([
           "send:bot:receipt:r-report",
-          "settle:report",
           "send:bot:receipt:r-forgot",
-          "send:bot:receipt:r-crashed",
+          "send:bot:retry:r-crashed",
         ]);
 
         expect(sent).toHaveLength(3);
-        // Long receipt is compactly truncated and absolute artifact paths are shortened to basenames.
-        expect(sent[0]?.text).toContain("… (full details in session)");
+        expect(sent[0]?.text).toContain("…");
         expect(sent[0]?.text).toContain(
-          "Artifacts: weekly-2026-11-23.md, second.md, src/a.ts (+1 more)",
+          "Artifacts: [weekly-2026-11-23.md](<file:///D:/repos/t3codebot/.t3/bots/sub/workspace/outputs/weekly-2026-11-23.md>), [second.md](<file:///tmp/notes/second.md>), src/a.ts (+1 more)",
         );
-        expect(sent[0]?.text).not.toContain("D:\\repos\\");
         // Fallback completed run wakes Home without auto-settling.
         expect(sent[1]?.text).toBe(
           "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
         );
-        // Failed bot run wakes Home with failed outcome.
-        expect(sent[2]).toMatchObject({
-          text: "Session finished (blocked): [crashed](t3-thread://v1/crashed)\nSession failed: Rate limit exceeded.",
-          notification: { outcome: "failed", detail: BOT_WAKE_NOTIFICATION_DETAIL },
-        });
+        expect(sent[2]).toMatchObject({ threadId: "crashed", text: BOT_SESSION_RETRY_TEXT });
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
 
 describe("skill review feed", () => {
-  it.effect("counts a completed run in Home as well as in a session", () =>
+  it.effect("counts foreground runs and settles only the bot’s own completed dream", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped();
       const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
       yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
+      const settled: string[] = [];
       const orchestration: BotHostOrchestrationShape = {
+        isThreadBusy: () => Effect.succeed(false),
+        readOpenSessions: () => Effect.succeed([]),
         readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
         ensureProject: () => Effect.die("unused"),
         syncProjectFolders: () => Effect.void,
         updateProjectTitle: () => Effect.void,
-        getThread: (threadId) => Effect.succeed({ threadId, projectId: "p1", title: "Chat" }),
+        getThread: (threadId) =>
+          Effect.succeed({
+            threadId,
+            projectId: "p1",
+            title: threadId.startsWith("dream") ? "Dream: memory" : "Chat",
+            createdByServer: threadId !== "dream-user-named",
+          }),
         launchThread: () => Effect.die("unused"),
         sendMessage: () => Effect.die("unused"),
-        settleThread: () => Effect.void,
-        readRunResult: () => Effect.succeed(null),
+        settleThread: ({ threadId }) =>
+          Effect.sync(() => {
+            settled.push(threadId);
+          }),
+        readRunResult: (threadId, runId) =>
+          Effect.succeed(
+            threadId.startsWith("dream")
+              ? {
+                  threadId,
+                  runId,
+                  status: "completed",
+                  isLatestRun: threadId !== "dream-old",
+                  createdBy: threadId === "dream-reopened" ? ("user" as const) : ("agent" as const),
+                  assistantText: null,
+                  output: null,
+                }
+              : null,
+          ),
+        findSilentRuns: () => Effect.succeed([]),
+        interruptRun: () => Effect.void,
         readThreadMessages: () => Effect.succeed(null),
+        readDeliveryMemoryContext: () => Effect.succeed(null),
         subscribeThreadEvents: () => Stream.empty,
       };
       const counted: Array<readonly [string, string]> = [];
@@ -868,6 +724,10 @@ describe("skill review feed", () => {
       const deps = { stateDir, store, orchestration };
       yield* applyThreadLifecycleEvent(deps, completed("home"), review);
       yield* applyThreadLifecycleEvent(deps, completed("session"), review);
+      for (const threadId of ["dream-user-named", "dream-old", "dream-reopened", "dream-current"]) {
+        yield* applyThreadLifecycleEvent(deps, completed(threadId), review);
+      }
+      expect(settled).toEqual(["dream-current"]);
       expect(counted).toEqual([
         ["main", "home"],
         ["main", "session"],

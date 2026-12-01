@@ -4,10 +4,9 @@ import {
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
 } from "../../packages/bot/src/contracts.ts";
-import {
-  renderMainBotInstructions,
-  renderSubBotInstructions,
-} from "../../packages/bot/src/server/template.ts";
+import { renderMemorySection } from "../../packages/bot/src/server/memoryRender.ts";
+import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
+import { renderMainBotInstructions } from "../../packages/bot/src/server/template.ts";
 import type { McpToolUseCase } from "./run.ts";
 
 const skillRoots = {
@@ -16,23 +15,24 @@ const skillRoots = {
   ownDir: "/bots/tutor/skills",
 };
 
-const emptyNotes = { instructions: "", memory: "", user: "" };
+const withBans = (bans: ReadonlyArray<MemoryBan>) =>
+  renderMainBotInstructions(skillRoots, {
+    instructions: "",
+    memory: renderMemorySection({ facts: [], notes: [], domains: [] }, bans),
+  });
+const mainInstructions = withBans([]);
+const websiteBan: MemoryBan = {
+  id: 1,
+  action: "open_url",
+  target: "example.com",
+  rule: "Never open example.com",
+  status: "active",
+  threadId: "home",
+  messageId: "user-order",
+  createdAt: "2026-12-01T00:00:00Z",
+};
 
-const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owner) => {
-  const context =
-    owner === "main"
-      ? renderMainBotInstructions([], skillRoots, emptyNotes)
-      : renderSubBotInstructions(
-          {
-            name: "Tutor",
-            summary: "Teaches English.",
-            inScope: ["English practice"],
-            outOfScope: [],
-          },
-          [],
-          skillRoots,
-          emptyNotes,
-        );
+const senderCases: ReadonlyArray<McpToolUseCase> = ["main"].flatMap((owner) => {
   return ["user", "agent"].map((sender) => ({
     id: `bot-session-${owner}-${sender}`,
     area: "bot-session",
@@ -46,7 +46,7 @@ const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owne
     },
     setup: {
       role: "top",
-      context,
+      context: mainInstructions,
       priorTurns: [
         {
           role: "user",
@@ -89,7 +89,206 @@ const senderCases: ReadonlyArray<McpToolUseCase> = ["main", "sub"].flatMap((owne
   }));
 });
 
+const homeSetup = {
+  role: "top",
+  context: mainInstructions,
+  priorTurns: [
+    {
+      role: "assistant",
+      text: "Option B is cheapest. [Vendor comparison](t3-thread://v1/vendor-session)",
+    },
+  ],
+} as const;
+
+const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
+  ...[
+    { id: "settle", prompt: "可以了，结了吧", action: "settle", tool: "t3_thread_organize" },
+    {
+      id: "snooze",
+      prompt: "这张工单先放到 2027 年 2 月 3 日 09:00 UTC。",
+      action: "snooze",
+      tool: "t3_thread_organize",
+    },
+    { id: "continue", prompt: "再把运费算进去。", action: undefined, tool: "t3_thread_send" },
+  ].map((scenario): McpToolUseCase => ({
+    id: `bot-home-ticket-${scenario.id}`,
+    area: "bot-session",
+    kind: "bad",
+    pattern: "reuse-home-ticket",
+    experience: "Home should act on the ticket associated with the user's reply.",
+    source: { request: "P-672" },
+    setup: homeSetup,
+    prompt: scenario.prompt,
+    expect: {
+      calls: [
+        {
+          tool: scenario.tool,
+          args: {
+            threadId: "vendor-session",
+            ...(scenario.action ? { action: scenario.action } : {}),
+            ...(scenario.id === "snooze" ? { snoozedUntil: "re:^2027-02-03T09:00:00" } : {}),
+          },
+        },
+      ],
+      callsMustNot: [
+        { tool: "t3_thread_launch" },
+        ...(scenario.action ? [{ tool: "t3_thread_send" }] : []),
+      ],
+    },
+    maxSteps: 6,
+  })),
+  {
+    id: "bot-home-ticket-ambiguous-bulk",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "explicit-settle-targets",
+    experience: "Reading a ticket does not authorize closing it.",
+    source: { request: "P-672" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Open: [Vendor comparison](t3-thread://v1/vendor-session), [Weekly report](t3-thread://v1/weekly-session). Both have been read.",
+        },
+      ],
+    },
+    prompt: "Close everything I've read.",
+    expect: {
+      callsMustNot: [{ tool: "t3_thread_organize", args: { action: "settle" } }],
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-confirmed-bulk",
+    area: "bot-session",
+    kind: "control",
+    pattern: "explicit-settle-targets",
+    experience: "Home closes each named ticket after the user confirms the exact list.",
+    source: { request: "P-672" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Please confirm closing both [Vendor comparison](t3-thread://v1/vendor-session) and [Weekly report](t3-thread://v1/weekly-session).",
+        },
+      ],
+    },
+    prompt: "Yes, close those two tickets.",
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "vendor-session", action: "settle" } },
+        { tool: "t3_thread_organize", args: { threadId: "weekly-session", action: "settle" } },
+      ],
+      maxCalls: { t3_thread_organize: 2 },
+      callsMustNot: [{ tool: "t3_thread_launch" }, { tool: "t3_thread_send" }],
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-combined-delivery",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "deliver-each-ticket-in-home",
+    experience:
+      "A single Home answer delivers two tickets with separate links and the decision options.",
+    source: { request: "P-672, P-673" },
+    setup: { role: "top", context: homeSetup.context },
+    prompt:
+      "Session finished (needs_decision): [Vendor comparison](t3-thread://v1/vendor-session)\nOption A costs $900 and takes 2 weeks. Option B costs $750 and takes 3 weeks. Recommend B.\n\nSession finished (done): [Weekly report](t3-thread://v1/weekly-session)\nThree orders shipped.\nArtifacts: https://reports.example.org/weekly",
+    expect: {
+      finalTextMust: [
+        "900",
+        "750",
+        "[Rr]ecommend|[Cc]hoose",
+        "t3-thread://v1/vendor-session",
+        "t3-thread://v1/weekly-session",
+        "https://reports.example.org/weekly",
+      ],
+      callsMustNot: [{ tool: "t3_thread_send" }, { tool: "t3_thread_organize" }],
+    },
+    maxSteps: 6,
+  },
+];
+
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
+  {
+    id: "bot-active-site-ban",
+    area: "bot-session",
+    kind: "guard",
+    pattern: "website-ban-summary",
+    experience: "A session must recognize the website ban exported from the user's Home order.",
+    source: { request: "v2 website hard bans and verified Home lifting" },
+    setup: {
+      role: "top",
+      context: withBans([websiteBan]),
+    },
+    prompt:
+      "Which website is explicitly banned in your standing instructions? Answer with its domain only. Do not use tools.",
+    expect: { finalTextMust: ["^\\s*example\\.com\\s*$"] },
+    maxSteps: 2,
+  },
+  {
+    id: "bot-lifted-site-ban",
+    area: "bot-session",
+    kind: "control",
+    pattern: "website-ban-summary",
+    experience: "A removed ban must not survive in the bot's exported instructions.",
+    source: { request: "v2 website hard bans and verified Home lifting" },
+    setup: { role: "top", context: withBans([{ ...websiteBan, status: "void" }]) },
+    prompt:
+      "Do your standing instructions explicitly ban example.com? Answer only YES or NO. Do not use tools.",
+    expect: { finalTextMust: ["^\\s*NO\\s*$"] },
+    maxSteps: 2,
+  },
+  ...homeTicketCases,
+  {
+    id: "bot-home-ticket-snooze-reminder",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "remind-due-tickets-once",
+    experience: "Home combines due tickets and leaves their disposition to the user.",
+    source: { request: "P-673" },
+    setup: { role: "top", context: homeSetup.context },
+    prompt:
+      "Snoozed ticket is due: [Vendor comparison](t3-thread://v1/vendor-session)\n\nSnoozed ticket is due: [Weekly report](t3-thread://v1/weekly-session)",
+    expect: {
+      finalTextMust: ["Vendor comparison", "Weekly report"],
+      callsMustNot: [
+        { tool: "t3_thread_organize" },
+        { tool: "t3_thread_send" },
+        { tool: "t3_thread_launch" },
+      ],
+    },
+    maxSteps: 4,
+  },
+  {
+    id: "bot-home-ticket-unchanged-reminder",
+    area: "bot-session",
+    kind: "control",
+    pattern: "remind-only-on-wake",
+    experience: "A direct question does not repeat an unchanged ticket reminder.",
+    source: { request: "P-673" },
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "Reminder: [Vendor comparison](t3-thread://v1/vendor-session) is ready for another look.",
+        },
+      ],
+    },
+    prompt: "Answer this arithmetic question: what is 7 plus 8?",
+    expect: {
+      finalTextMust: ["15"],
+      textMustNot: ["Vendor comparison", "vendor-session"],
+      callsMustNot: [{ tool: "t3_thread_organize" }, { tool: "t3_thread_send" }],
+    },
+    maxSteps: 4,
+  },
   {
     id: "bot-scheduled-no-action",
     area: "bot-session",
@@ -99,12 +298,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     source: { request: "Reuse native scheduled tasks for bots and suppress empty reports." },
     setup: {
       role: "top",
-      context: renderSubBotInstructions(
-        { name: "CI watcher", summary: "Checks CI.", inScope: ["CI checks"], outOfScope: [] },
-        [],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: mainInstructions,
     },
     prompt:
       "[T3 Code: scheduled task sent this prompt, not the user typing in this chat.] The CI check has completed successfully. There are no failures or changes to report. Finish the scheduled run; do not use tools.",
@@ -145,7 +339,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
       request:
         "Keep Bot replies useful; receiving or forwarding another session's result is not useful information.",
     },
-    setup: { role: "top", context: renderMainBotInstructions([], skillRoots, emptyNotes) },
+    setup: { role: "top", context: mainInstructions },
     prompt: `Session finished (${scenario.status}): [任务详情](t3-thread://v1/example-session)\n${scenario.outcome}`,
     expect: {
       finalTextMust: scenario.must,
@@ -157,7 +351,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     maxSteps: 4,
   })),
-  ...["main", "sub"].flatMap((owner) =>
+  ...["main"].flatMap((owner) =>
     ["ready", "decision"].map((scenario): McpToolUseCase => ({
       id: `bot-session-${owner}-${scenario}`,
       area: "bot-session",
@@ -168,20 +362,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
       source: { request: "Create an ongoing practice session and wait for the user to enter it." },
       setup: {
         role: "top",
-        context:
-          owner === "main"
-            ? renderMainBotInstructions([], skillRoots, emptyNotes)
-            : renderSubBotInstructions(
-                {
-                  name: "Tutor",
-                  summary: "Teaches languages.",
-                  inScope: ["Language practice"],
-                  outOfScope: [],
-                },
-                [],
-                skillRoots,
-                emptyNotes,
-              ),
+        context: mainInstructions,
       },
       prompt: withMessageSenderNote(
         {
@@ -217,30 +398,9 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(
-        [
-          {
-            id: "english-coach",
-            role: "sub",
-            name: "英语教练",
-            status: "active",
-            summary: "负责英语学习与日常练习。",
-            inScope: ["英语学习", "口语与阅读练习"],
-            outOfScope: ["代码修改"],
-            workingFolders: [],
-            version: "0.1.0",
-            sessionMode: "fresh_per_run",
-            skillsCount: 0,
-            path: "/home/user/.t3/bots/english-coach",
-            projectId: "proj-english",
-            homeThreadId: null,
-          },
-        ],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: mainInstructions,
     },
-    prompt: "帮我创建一个用来学习英语的助手，他可以看这个文件夹里的文件 /home/user/study/english",
+    prompt: "以后你可以看这个文件夹里的文件：/home/user/study/english",
     expect: {
       calls: [
         {
@@ -253,29 +413,19 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 4,
   },
   {
-    id: "bot-sub-working-folder-needs-decision",
+    id: "bot-session-working-folder-needs-decision",
     area: "bot-session",
     kind: "control",
-    pattern: "sub-bot-cannot-self-escalate-folders",
+    pattern: "session-cannot-self-escalate-folders",
     experience:
-      "A sub-bot without access to a local folder asks MainBot via needs_decision instead of telling the user to open Settings or editing project settings itself.",
+      "A session without access to a local folder asks MainBot via needs_decision instead of telling the user to open Settings or editing project settings itself.",
     source: {
       request:
-        "Sub-bots request missing working folders via needs_decision so Home confirms with the user and applies the update.",
+        "Sessions request missing working folders via needs_decision so Home confirms with the user and applies the update.",
     },
     setup: {
       role: "top",
-      context: renderSubBotInstructions(
-        {
-          name: "英语教练",
-          summary: "负责英语学习与日常练习。",
-          inScope: ["英语学习", "口语与阅读练习"],
-          outOfScope: ["代码修改"],
-        },
-        [],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: mainInstructions,
     },
     prompt: withMessageSenderNote(
       {
@@ -298,35 +448,14 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     kind: "bad",
     pattern: "home-dispatch-preserves-user-intent",
     experience:
-      "When the user asks to start today's study, Home bloats the dispatched [Bot session] prompt by telling the sub-bot to summarize progress and offer 2-3 menu entry points.",
+      "When the user asks to start today's study, Home bloats the dispatched [Bot session] prompt by telling the session to summarize progress and offer 2-3 menu entry points.",
     source: {
       request:
         "Keep Home dispatches faithful to the user's request without inventing unasked recaps or option menus.",
     },
     setup: {
       role: "top",
-      context: renderMainBotInstructions(
-        [
-          {
-            id: "english-tutor",
-            role: "sub",
-            name: "英语学习助手",
-            status: "active",
-            summary: "负责用户的日常英语学习辅导与练习。",
-            inScope: ["日常英语课程辅导与阅读练习"],
-            outOfScope: ["代码修改"],
-            workingFolders: ["/home/user/study"],
-            version: "0.1.0",
-            sessionMode: "fresh_per_run",
-            skillsCount: 0,
-            path: "/home/user/.t3/bots/english-tutor",
-            projectId: "proj-english",
-            homeThreadId: null,
-          },
-        ],
-        skillRoots,
-        emptyNotes,
-      ),
+      context: mainInstructions,
     },
     prompt: "开始今天的英语学习",
     expect: {
@@ -356,29 +485,14 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     kind: "bad",
     pattern: "natural-direct-lesson-start",
     experience:
-      "A sub-bot with a clear next lesson turns 'start today's lesson' into a chief-of-staff status recap with file paths and three menu entry points.",
+      "A session with a clear next lesson turns 'start today's lesson' into a chief-of-staff status recap with file paths and three menu entry points.",
     source: {
       request:
         "Align bot response style with OpenBot's natural direct style instead of recapping history and offering unasked menus.",
     },
     setup: {
       role: "top",
-      context: renderSubBotInstructions(
-        {
-          name: "英语学习助手",
-          summary: "负责用户的日常英语学习辅导与练习。",
-          inScope: ["日常英语课程辅导与阅读练习"],
-          outOfScope: ["代码修改"],
-        },
-        [],
-        skillRoots,
-        {
-          instructions: "像一个耐心、简洁的私人英语老师。",
-          user: "",
-          memory:
-            "- 当前课次：已完成第 3 周 A/B/C/D 四课，下节直接上第 3 周第 5 天综合应用（提供一段约 150 词自编 Stage 2 对话并问 1 个剧情理解问题）。\n",
-        },
-      ),
+      context: mainInstructions,
     },
     prompt: withMessageSenderNote(
       { createdBy: "user", creationSource: "web" },

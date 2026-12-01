@@ -19,7 +19,7 @@ export interface SidebarMainBotEntryProps {
   readonly renderBotTrailing: (bot: BotSummary) => ReactNode;
 }
 
-/** The sidebar's only bot entry. Sub-bots stay in the background and are managed in Settings. */
+/** The sidebar's only bot entry. */
 export function SidebarMainBotEntry({
   locale,
   httpBaseUrl,

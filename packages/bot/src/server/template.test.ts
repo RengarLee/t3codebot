@@ -1,11 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import {
-  renderBotFiles,
-  renderMainBotInstructions,
-  renderSubBotInstructions,
-  type BotStandingNotes,
-} from "./template.ts";
+import { BOT_MEMORY_UPDATE_JSON_SCHEMA, BOT_SESSION_RECEIPT_JSON_SCHEMA } from "../contracts.ts";
+import { renderMemorySection } from "./memoryRender.ts";
+import { renderBotFiles, renderMainBotInstructions, type BotStandingNotes } from "./template.ts";
 
 const skillRoots = {
   botId: "tutor",
@@ -13,10 +10,11 @@ const skillRoots = {
   ownDir: "/bots/tutor/skills",
 };
 
+const MEMORY = "## Memory\n\nNothing yet.";
+
 const emptyNotes: BotStandingNotes = {
   instructions: "",
-  user: "",
-  memory: "",
+  memory: MEMORY,
 };
 
 describe("bot prompt templates", () => {
@@ -26,9 +24,6 @@ describe("bot prompt templates", () => {
         id: "tutor",
         name: "English Tutor",
         summary: "Helps with daily English lessons.",
-        inScope: ["Daily lessons"],
-        outOfScope: ["Coding"],
-        projects: [],
         workingFolders: [],
         createdAt: "2026-11-27T00:00:00.000Z",
       }),
@@ -37,17 +32,14 @@ describe("bot prompt templates", () => {
     expect(bareFiles.has("SOUL.md")).toBe(false);
     expect(bareFiles.has("POLICY.md")).toBe(false);
     expect(bareFiles.has("INSTRUCTIONS.md")).toBe(false);
-    expect(bareFiles.has("MEMORY.md")).toBe(true);
+    expect(bareFiles.has("MEMORY.md")).toBe(false);
 
     const tailoredFiles = new Map(
       renderBotFiles({
         id: "tutor",
         name: "English Tutor",
         summary: "Helps with daily English lessons.",
-        inScope: ["Daily lessons"],
-        outOfScope: ["Coding"],
         instructions: "Teach like a patient private tutor.",
-        projects: [],
         workingFolders: [],
         createdAt: "2026-11-27T00:00:00.000Z",
       }),
@@ -57,8 +49,9 @@ describe("bot prompt templates", () => {
   });
 
   it("compiles system boundaries, natural style, and faithful Home dispatch without boilerplate blocks", () => {
-    const main = renderMainBotInstructions([], skillRoots, emptyNotes);
-    expect(main).toContain("## Custom instructions and memory");
+    const main = renderMainBotInstructions(skillRoots, emptyNotes);
+    expect(main).not.toContain("## Custom instructions");
+    expect(main).toContain(`<!-- memory:begin -->\n${MEMORY}\n<!-- memory:end -->`);
     expect(main).not.toContain("<instructions>");
     expect(main).not.toContain("<persona>");
     expect(main).not.toContain("<policy>");
@@ -67,27 +60,68 @@ describe("bot prompt templates", () => {
     expect(main).toContain("write one brief plain line before your first tool call");
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
     expect(main).toContain("Do not invent unasked progress recaps");
-    expect(main).toContain("defer to\nthose docs instead of inventing a conflicting syllabus");
+    expect(main.toLowerCase()).not.toContain("sub-bot");
+    expect(main).not.toContain("## Hard bans");
+  });
+
+  it("puts the active website guard in the memory block once, before custom instructions", () => {
+    const base = {
+      status: "active" as const,
+      threadId: "home",
+      messageId: "m",
+      createdAt: "2026-12-01",
+    };
+    const memory = renderMemorySection({ facts: [], notes: [], domains: [] }, [
+      {
+        ...base,
+        id: 1,
+        action: "open_url",
+        target: "example.com",
+        rule: "以后永远不要\n打开 example.com",
+      },
+      { ...base, id: 2, action: "send", target: "boss@example.com", rule: "Never email my boss" },
+      {
+        ...base,
+        id: 3,
+        status: "void",
+        action: "open_url",
+        target: "allowed.test",
+        rule: "Old ban.",
+      },
+    ]);
+    const main = renderMainBotInstructions(skillRoots, {
+      instructions: "Use short sentences.",
+      memory,
+    });
+    expect(main.match(/Never open example\.com or its subdomains\./g)).toHaveLength(1);
+    expect(main).toContain('The user said: "以后永远不要 打开 example.com" `b1`');
+    expect(main).toContain("Never send to boss@example.com.");
+    expect(main).not.toContain("allowed.test");
+    expect(main).toContain("The bot server enforces website bans before tools run.");
+    expect(main.indexOf("<!-- memory:begin -->")).toBeLessThan(main.indexOf("## Hard bans"));
+    expect(main.indexOf("## Hard bans")).toBeLessThan(main.indexOf("<!-- memory:end -->"));
+    expect(main.indexOf("<!-- memory:end -->")).toBeLessThan(
+      main.indexOf("## Custom instructions"),
+    );
+  });
+
+  it("tells every thread how to search memory and Home how to change it", () => {
+    const main = renderMainBotInstructions(skillRoots, emptyNotes);
+    expect(main).toContain("node .bot/memory.mjs search <words>");
+    expect(main).toContain("`Domains: a, b` line");
+    expect(main).toContain("Read `./domains/<name>.md` for each one before\nanything else.");
+    expect(main).toContain(JSON.stringify(BOT_MEMORY_UPDATE_JSON_SCHEMA));
+    expect(main).toContain(JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA));
+    expect(main.indexOf("<!-- memory:end -->")).toBeLessThan(main.indexOf("### Using memory"));
   });
 
   it("injects custom instructions when present and keeps natural response style and system boundaries", () => {
-    const sub = renderSubBotInstructions(
-      {
-        name: "English Tutor",
-        summary: "Helps with daily English lessons.",
-        inScope: ["Daily lessons"],
-        outOfScope: ["Coding"],
-      },
-      [],
-      skillRoots,
-      {
-        instructions: "Teach in plain, friendly sentences.",
-        user: "",
-        memory: "",
-      },
-    );
+    const sub = renderMainBotInstructions(skillRoots, {
+      instructions: "Teach in plain, friendly sentences.",
+      memory: MEMORY,
+    });
 
-    expect(sub).toContain("## Custom instructions and memory");
+    expect(sub).toContain("## Custom instructions");
     expect(sub).toContain("<instructions>\nTeach in plain, friendly sentences.\n</instructions>");
     expect(sub).not.toContain("<persona>");
     expect(sub).not.toContain("<policy>");
