@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./web/BotMemoryTallyLine": {
+      "types": "./src/web/BotMemoryTallyLine.tsx",
+      "import": "./src/web/BotMemoryTallyLine.tsx"
+    },
     "./web/BotSessionsPanel": {
       "types": "./src/web/BotSessionsPanel.tsx",
       "import": "./src/web/BotSessionsPanel.tsx"

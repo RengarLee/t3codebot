@@ -12,6 +12,8 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_LIST_ROUTE,
+  BOT_MEMORY_TALLY_ROUTE,
+  BotMemoryTallyResponseSchema,
   BOT_MEMORY_ROUTE,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
@@ -56,6 +58,7 @@ import {
 
 export interface BotApiClientOptions {
   readonly httpBaseUrl?: string | null | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 const BOT_STATE_CHANGED_EVENT = "t3codebot:server_state_changed";
@@ -284,6 +287,7 @@ async function postCommand<A>(
           : `Request failed with status ${response.status}.`;
       return { ok: false as const, status: response.status, detail };
     }).pipe(Effect.provide(botHttpLayer(options?.httpBaseUrl))),
+    { signal: options?.signal },
   );
   if (!outcome.ok) throw new BotApiRequestError({ status: outcome.status, detail: outcome.detail });
   return outcome.value;
@@ -395,6 +399,19 @@ export function setSkillReviewEnabled(enabled: boolean, options?: BotApiClientOp
 /** Starts a review of the bot's unreviewed chats without waiting for them; ignores the switch. */
 export function startSkillReview(botId: string, options?: BotApiClientOptions) {
   return postSkillCommand("reviewNow", { botId }, SkillReviewNowResponseSchema, options);
+}
+
+/** What each delivery recalled and saved; read-only and never shown to the model. */
+export function fetchBotMemoryTallies(
+  deliveryIds: ReadonlyArray<string>,
+  options?: BotApiClientOptions,
+) {
+  return postCommand(
+    BOT_MEMORY_TALLY_ROUTE,
+    { deliveryIds },
+    BotMemoryTallyResponseSchema,
+    options,
+  );
 }
 
 export function listBotSchedules(botId: string, options?: BotApiClientOptions) {

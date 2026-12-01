@@ -59,7 +59,7 @@ import {
   BOT_TICKET_PRIORITY,
   isBotTicketThread,
   isBotTicketSnoozed,
-  resolveBotTicketStatus,
+  resolveBotTicket,
   type BotTicketStatus,
 } from "./botTicketStatus";
 import { useThreadSettleAction } from "./BotSessionSettleControl";
@@ -99,7 +99,7 @@ export function countBotActiveSessionStatuses(
   let doneCount = 0;
   for (const thread of activeSessions) {
     if (!isBotTicketThread(thread) || isBotTicketSnoozed(thread, now)) continue;
-    const status = resolveBotTicketStatus(thread, receipts.get(thread.id));
+    const { status } = resolveBotTicket(thread, receipts.get(thread.id));
     if (status === null) continue;
     const priority = BOT_TICKET_PRIORITY[status];
     if (priority === 0) attentionCount += 1;
@@ -189,17 +189,18 @@ function BotThreadDetails({
   const sessionsById = new Map<string, EnvironmentThreadShell>(
     sessions.map((thread) => [thread.id, thread]),
   );
-  const statuses = new Map(
-    sessions.map((thread) => [thread.id, resolveBotTicketStatus(thread, receipts.get(thread.id))]),
+  const tickets = new Map(
+    sessions.map((thread) => [thread.id, resolveBotTicket(thread, receipts.get(thread.id))]),
   );
-  const isSettled = (thread: EnvironmentThreadShell) => statuses.get(thread.id) === "settled";
+  const isSettled = (thread: EnvironmentThreadShell) =>
+    tickets.get(thread.id)?.status === "settled";
   const priority = (thread: EnvironmentThreadShell) => {
     if (isBotTicketSnoozed(thread, now)) return 2;
-    const status = statuses.get(thread.id);
+    const status = tickets.get(thread.id)?.status;
     return status == null ? 2 : BOT_TICKET_PRIORITY[status];
   };
   const isWorking = (thread: EnvironmentThreadShell) => {
-    const status = statuses.get(thread.id);
+    const status = tickets.get(thread.id)?.status;
     return status != null && BOT_TICKET_PRIORITY[status] === 2;
   };
   const working = sortThreadsForSidebar(sessions.filter(isWorking));
@@ -253,13 +254,14 @@ function BotThreadDetails({
             <BotSessionRow
               key={id}
               thread={thread}
-              status={statuses.get(thread.id) ?? null}
-              outcome={receipts.get(thread.id)?.outcome}
+              status={tickets.get(thread.id)?.status ?? null}
+              outcome={tickets.get(thread.id)?.outcome}
               snoozed={isBotTicketSnoozed(thread, now)}
               current={thread.id === threadId}
               onOpen={(targetId, intent) => {
                 onSelect();
-                if (intent === "primary") actions.select(thread, statuses.get(thread.id) ?? null);
+                if (intent === "primary")
+                  actions.select(thread, tickets.get(thread.id)?.status ?? null);
                 else openSession(targetId, intent);
               }}
             />

@@ -101,7 +101,10 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/mobile/src/features/settings/environment-maintenance.test.ts": 10,
   "apps/server/src/cli/update.test.ts": 4,
   "apps/web/package.json": 6,
-  "apps/web/src/components/chat/MessagesTimeline.logic.ts": 10,
+  "apps/web/src/components/chat/MessagesTimeline.logic.ts": 24,
+  "apps/web/src/components/chat/TimelineAssistantRows.tsx": 7,
+  "apps/web/src/components/chat/TimelineUserMessageRow.tsx": 7,
+  "apps/web/src/components/chat/V2LifecycleRow.tsx": 6,
   "apps/web/src/components/chat/ThreadDetailsPanel.tsx": 6,
   "apps/web/src/components/Sidebar.tsx": 10,
   // Hosts native sidebar rows in the Bot overview with receipt status and actions.

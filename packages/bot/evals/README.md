@@ -13,7 +13,7 @@ Uses the already authenticated official Codex CLI without editing its configurat
 
 Flags: --out required; --model; --samples (default 3); repeatable --case; --baseline path/to/results.json. Results contain raw final answers and pass/fail; review.md includes the earlier results for manual comparison on the same model. A case fails when at least half its samples fail. The command conservatively exits nonzero on any failed sample.
 
-Preference extraction requires a user-scoped add mentioning Chinese. Controls require zero operations. Reading memory requires more than 20 Chinese characters; inspect the captured answer for actual correctness. These are narrow behavior checks, not proof of general semantic understanding. Add cases to the data array with their acceptance source; do not copy the production prompt. CLI or schema failures are reported as failures, never model passes.
+Preference extraction requires a user-scoped add mentioning Chinese and the ID of the user message that taught it. The response-language case runs from a workspace containing the generated Bot instructions and grades the completed receipt’s outcome using the same schema as a Home dispatch. Controls require zero operations. Reading memory requires more than 20 Chinese characters; inspect the captured answer for actual correctness. These are narrow behavior checks, not proof of general semantic understanding. Add cases to the data array with their acceptance source; do not copy the production prompt. CLI or schema failures are reported as failures, never model passes.
 
 Deterministic persistence proof:
 
