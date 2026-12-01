@@ -1,0 +1,764 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Shares the bot store's node:sqlite connection.
+import type * as NodeSqlite from "node:sqlite";
+
+import type * as Effect from "effect/Effect";
+
+import type { BotStoreError } from "./db.ts";
+
+export type MemoryStatus = "temp" | "active" | "archived" | "void";
+export type FactSource = "user" | "inferred" | "external";
+/** Outside content may only ever become a fact, so a note's source has no `external`. */
+export type NoteSource = "user" | "inferred";
+
+interface MemoryItemBase {
+  readonly id: number;
+  readonly text: string;
+  /** Empty means global. */
+  readonly domains: ReadonlyArray<string>;
+  readonly status: MemoryStatus;
+  readonly supersededBy: number | null;
+  readonly pinned: boolean;
+  readonly uses: number;
+  readonly lastUsedAt: string | null;
+  readonly threadId: string | null;
+  readonly messageId: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface FactItem extends MemoryItemBase {
+  readonly kind: "fact";
+  readonly entity: string;
+  readonly source: FactSource;
+}
+
+export interface NoteItem extends MemoryItemBase {
+  readonly kind: "note";
+  readonly source: NoteSource;
+}
+
+export type MemoryItem = FactItem | NoteItem;
+export type MemoryKind = MemoryItem["kind"];
+
+/** A row with its current heat; `Infinity` for a pinned one. */
+export type RankedMemoryItem = MemoryItem & { readonly heat: number };
+
+type NewItemFields = "text" | "domains" | "pinned" | "threadId" | "messageId";
+export type NewMemoryItem =
+  | (Pick<FactItem, "kind" | "entity" | "source" | NewItemFields> & {
+      readonly status: "temp" | "active";
+    })
+  | (Pick<NoteItem, "kind" | "source" | NewItemFields> & { readonly status: "temp" | "active" });
+
+export interface MemoryDomain {
+  readonly name: string;
+  readonly about: string;
+  readonly aliases: ReadonlyArray<string>;
+  readonly archived: boolean;
+  readonly updatedAt: string;
+}
+
+export type BanAction = "open_url" | "delete" | "send" | "pay";
+
+export interface MemoryBan {
+  readonly id: number;
+  readonly action: BanAction;
+  readonly target: string;
+  readonly rule: string;
+  readonly status: "active" | "void";
+  readonly threadId: string | null;
+  readonly messageId: string | null;
+  readonly createdAt: string;
+}
+
+export type NewMemoryBan = Omit<MemoryBan, "id" | "status" | "createdAt">;
+
+export type MemorySearchHit =
+  | (Pick<FactItem, "kind" | "id" | "entity" | "text" | "domains" | "threadId" | "messageId"> & {
+      readonly temp: boolean;
+      readonly line: string;
+    })
+  | (Pick<NoteItem, "kind" | "id" | "text" | "domains" | "threadId" | "messageId"> & {
+      readonly temp: boolean;
+      readonly line: string;
+    })
+  | {
+      readonly kind: "receipt";
+      readonly id: number;
+      readonly outcome: string;
+      readonly threadId: string;
+      readonly receivedAt: string;
+      readonly line: string;
+    };
+
+/** What one receipt says about the work: the domains it ran in and the skills it used. */
+export interface ReceiptTags {
+  readonly id: number;
+  readonly threadId: string;
+  readonly domains: ReadonlyArray<string>;
+  readonly skills: ReadonlyArray<string>;
+  readonly receivedAt: string;
+}
+
+/** Short ids are what agents and the user see: `f12`, `n7`, `b3`, `r5` (a receipt's rowid). */
+export type MemoryRef =
+  | { readonly table: "fact"; readonly id: number }
+  | { readonly table: "note"; readonly id: number }
+  | { readonly table: "ban"; readonly id: number }
+  | { readonly table: "receipt"; readonly id: number };
+
+const REF_PREFIX = { fact: "f", note: "n", ban: "b", receipt: "r" } as const;
+const REF_TABLE = { f: "fact", n: "note", b: "ban", r: "receipt" } as const;
+
+export function formatShortId(ref: MemoryRef): string {
+  return `${REF_PREFIX[ref.table]}${ref.id}`;
+}
+
+export function parseShortId(value: string): MemoryRef | null {
+  const match = /^([fnbr])([1-9][0-9]{0,15})$/.exec(value.trim());
+  if (match === null) return null;
+  return { table: REF_TABLE[match[1] as keyof typeof REF_TABLE], id: Number(match[2]) };
+}
+
+export const MEMORY_HALF_LIFE_DAYS = 30;
+export const MEMORY_SEARCH_LIMIT = 10;
+
+/**
+ * The forgetting curve, the one place heat is defined. Reads a row's own `pinned`, `uses`,
+ * `last_used_at` and `created_at`, and binds `:now`.
+ */
+export const HEAT_SQL = `(CASE WHEN pinned = 1 THEN 9e999 ELSE (1 + ln(1 + uses)) * pow(0.5, (julianday(:now) - julianday(coalesce(last_used_at, created_at))) / ${MEMORY_HALF_LIFE_DAYS}.0) END)`;
+
+/** `HEAT_SQL` for code that already holds a row; a test pins the two equal. */
+export function heatOf(
+  row: Pick<MemoryItem, "pinned" | "uses" | "lastUsedAt" | "createdAt">,
+  now: string,
+): number {
+  if (row.pinned) return Number.POSITIVE_INFINITY;
+  const days = (Date.parse(now) - Date.parse(row.lastUsedAt ?? row.createdAt)) / 86_400_000;
+  return (1 + Math.log(1 + row.uses)) * 0.5 ** (days / MEMORY_HALF_LIFE_DAYS);
+}
+
+/** Search words, the same split on the server and in the workspace CLI. */
+export function searchTokens(query: string): ReadonlyArray<string> {
+  return query
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+}
+
+/**
+ * The one search the server and the workspace CLI both run. Binds `:query` (the whole trimmed
+ * query), `:tokens` (JSON array of `searchTokens`), `:now` and `:limit`. Facts whose entity is the
+ * query or a token come first; then by how many tokens matched (three or more characters through
+ * the trigram index, shorter ones by LIKE), then by heat (receipts by recency).
+ */
+export const MEMORY_SEARCH_SQL = `
+WITH
+tok(t) AS (SELECT DISTINCT value FROM json_each(:tokens) WHERE typeof(value) = 'text' AND length(value) > 0),
+pat(t, p) AS (SELECT t, '"' || replace(t, '"', '""') || '"' FROM tok WHERE length(t) >= 3),
+lk(t, l) AS (
+  SELECT t, '%' || replace(replace(replace(t, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%'
+  FROM tok WHERE length(t) < 3
+),
+hit(kind, id, t) AS (
+  SELECT 'f', bot_facts_fts.rowid, pat.t FROM pat CROSS JOIN bot_facts_fts WHERE bot_facts_fts MATCH pat.p
+  UNION SELECT 'f', f.id, lk.t FROM lk CROSS JOIN bot_facts AS f
+    WHERE f.text LIKE lk.l ESCAPE '\\' OR f.entity LIKE lk.l ESCAPE '\\'
+  UNION SELECT 'n', bot_notes_fts.rowid, pat.t FROM pat CROSS JOIN bot_notes_fts WHERE bot_notes_fts MATCH pat.p
+  UNION SELECT 'n', n.id, lk.t FROM lk CROSS JOIN bot_notes AS n WHERE n.text LIKE lk.l ESCAPE '\\'
+  UNION SELECT 'r', bot_receipts_fts.rowid, pat.t FROM pat CROSS JOIN bot_receipts_fts WHERE bot_receipts_fts MATCH pat.p
+  UNION SELECT 'r', r.rowid, lk.t FROM lk CROSS JOIN bot_session_receipts AS r WHERE r.outcome LIKE lk.l ESCAPE '\\'
+),
+score(kind, id, matched) AS (SELECT kind, id, count(*) FROM hit GROUP BY kind, id),
+found AS (
+  SELECT 'f' AS kind, id, entity, text, domains_json, status, thread_id, message_id, NULL AS received_at,
+    (entity = :query OR entity IN (SELECT t FROM tok)) AS entity_hit, ${HEAT_SQL} AS rank
+  FROM bot_facts WHERE status IN ('active', 'temp')
+  UNION ALL
+  SELECT 'n', id, NULL, text, domains_json, status, thread_id, message_id, NULL, 0, ${HEAT_SQL}
+  FROM bot_notes WHERE status IN ('active', 'temp')
+  UNION ALL
+  SELECT 'r', rowid, NULL, outcome, '[]', 'active', thread_id, NULL, received_at, 0,
+    pow(0.5, (julianday(:now) - julianday(received_at)) / ${MEMORY_HALF_LIFE_DAYS}.0)
+  FROM bot_session_receipts
+),
+ranked AS (
+  SELECT found.*, coalesce(score.matched, 0) AS matched
+  FROM found LEFT JOIN score ON score.kind = found.kind AND score.id = found.id
+  WHERE found.entity_hit OR score.matched IS NOT NULL
+),
+one_line AS (
+  SELECT ranked.*, trim(replace(replace(text, char(13), ' '), char(10), ' ')) AS flat FROM ranked
+)
+SELECT kind, id, entity, text, domains_json, status, thread_id, message_id, received_at, entity_hit, matched,
+  kind || id
+  || CASE WHEN status = 'temp' THEN ' [temp]' ELSE '' END
+  || ' '
+  || CASE WHEN kind = 'r'
+       THEN substr(received_at, 1, 10) || ' ' || CASE WHEN length(flat) > 200 THEN substr(flat, 1, 199) || '…' ELSE flat END
+       ELSE flat END
+  || CASE WHEN json_array_length(domains_json) > 0
+       THEN ' (' || (SELECT group_concat(value, ', ') FROM json_each(domains_json)) || ')' ELSE '' END
+  || CASE WHEN thread_id IS NOT NULL THEN ' thread=' || thread_id ELSE '' END
+  || CASE WHEN message_id IS NOT NULL THEN ' message=' || message_id ELSE '' END AS line
+FROM one_line
+ORDER BY entity_hit DESC, matched DESC, rank DESC, kind, id DESC
+LIMIT :limit`;
+
+/** Counts a use: binds `:ids` (JSON array) and `:now`. An archived row that gets used is active again. */
+const touchSql = (table: "bot_facts" | "bot_notes") =>
+  `UPDATE ${table} SET uses = uses + 1, last_used_at = :now,
+     status = CASE status WHEN 'archived' THEN 'active' ELSE status END
+   WHERE status <> 'void' AND id IN (SELECT value FROM json_each(:ids))`;
+export const MEMORY_TOUCH_FACTS_SQL = touchSql("bot_facts");
+export const MEMORY_TOUCH_NOTES_SQL = touchSql("bot_notes");
+
+/** Appended to the store's `MIGRATIONS`; the FTS tables are external-content trigram indexes. */
+export const MEMORY_MIGRATION_SQL = `
+  CREATE TABLE bot_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity TEXT NOT NULL,
+    text TEXT NOT NULL,
+    domains_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL CHECK (source IN ('user', 'inferred', 'external')),
+    status TEXT NOT NULL CHECK (status IN ('temp', 'active', 'archived', 'void')),
+    superseded_by INTEGER,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    uses INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    thread_id TEXT,
+    message_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX idx_bot_facts_entity ON bot_facts (entity);
+
+  CREATE TABLE bot_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    domains_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL CHECK (source IN ('user', 'inferred')),
+    status TEXT NOT NULL CHECK (status IN ('temp', 'active', 'archived', 'void')),
+    superseded_by INTEGER,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    uses INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    thread_id TEXT,
+    message_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE bot_domains (
+    name TEXT PRIMARY KEY,
+    about TEXT NOT NULL,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    archived INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE bot_bans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL CHECK (action IN ('open_url', 'delete', 'send', 'pay')),
+    target TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'void')),
+    thread_id TEXT,
+    message_id TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  ALTER TABLE bot_session_receipts ADD COLUMN domains_json TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE bot_session_receipts ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]';
+
+  CREATE VIRTUAL TABLE bot_facts_fts USING fts5(
+    text, entity, content = 'bot_facts', content_rowid = 'id', tokenize = 'trigram'
+  );
+  CREATE TRIGGER bot_facts_fts_ai AFTER INSERT ON bot_facts BEGIN
+    INSERT INTO bot_facts_fts (rowid, text, entity) VALUES (new.id, new.text, new.entity);
+  END;
+  CREATE TRIGGER bot_facts_fts_ad AFTER DELETE ON bot_facts BEGIN
+    INSERT INTO bot_facts_fts (bot_facts_fts, rowid, text, entity) VALUES ('delete', old.id, old.text, old.entity);
+  END;
+  CREATE TRIGGER bot_facts_fts_au AFTER UPDATE OF text, entity ON bot_facts BEGIN
+    INSERT INTO bot_facts_fts (bot_facts_fts, rowid, text, entity) VALUES ('delete', old.id, old.text, old.entity);
+    INSERT INTO bot_facts_fts (rowid, text, entity) VALUES (new.id, new.text, new.entity);
+  END;
+
+  CREATE VIRTUAL TABLE bot_notes_fts USING fts5(
+    text, content = 'bot_notes', content_rowid = 'id', tokenize = 'trigram'
+  );
+  CREATE TRIGGER bot_notes_fts_ai AFTER INSERT ON bot_notes BEGIN
+    INSERT INTO bot_notes_fts (rowid, text) VALUES (new.id, new.text);
+  END;
+  CREATE TRIGGER bot_notes_fts_ad AFTER DELETE ON bot_notes BEGIN
+    INSERT INTO bot_notes_fts (bot_notes_fts, rowid, text) VALUES ('delete', old.id, old.text);
+  END;
+  CREATE TRIGGER bot_notes_fts_au AFTER UPDATE OF text ON bot_notes BEGIN
+    INSERT INTO bot_notes_fts (bot_notes_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO bot_notes_fts (rowid, text) VALUES (new.id, new.text);
+  END;
+
+  CREATE VIRTUAL TABLE bot_receipts_fts USING fts5(
+    outcome, content = 'bot_session_receipts', content_rowid = 'rowid', tokenize = 'trigram'
+  );
+  INSERT INTO bot_receipts_fts (bot_receipts_fts) VALUES ('rebuild');
+  CREATE TRIGGER bot_receipts_fts_ai AFTER INSERT ON bot_session_receipts BEGIN
+    INSERT INTO bot_receipts_fts (rowid, outcome) VALUES (new.rowid, new.outcome);
+  END;
+  CREATE TRIGGER bot_receipts_fts_ad AFTER DELETE ON bot_session_receipts BEGIN
+    INSERT INTO bot_receipts_fts (bot_receipts_fts, rowid, outcome) VALUES ('delete', old.rowid, old.outcome);
+  END;
+  CREATE TRIGGER bot_receipts_fts_au AFTER UPDATE OF outcome ON bot_session_receipts BEGIN
+    INSERT INTO bot_receipts_fts (bot_receipts_fts, rowid, outcome) VALUES ('delete', old.rowid, old.outcome);
+    INSERT INTO bot_receipts_fts (rowid, outcome) VALUES (new.rowid, new.outcome);
+  END;
+`;
+
+const MEMORY_IMPORTED_KEY = "memory_v2_imported";
+const EXPORTED_TOP_KEY = "memory_exported_top";
+
+export interface MemoryStoreShape {
+  /** Rows whose text already exists as an active or temp row of the same kind are skipped. */
+  readonly insert: (
+    items: ReadonlyArray<NewMemoryItem>,
+    now: string,
+  ) => Effect.Effect<ReadonlyArray<MemoryItem>, BotStoreError>;
+  readonly get: (kind: MemoryKind, id: number) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  /** Hottest first. */
+  readonly list: (
+    kind: MemoryKind,
+    statuses: ReadonlyArray<MemoryStatus>,
+    now: string,
+  ) => Effect.Effect<ReadonlyArray<RankedMemoryItem>, BotStoreError>;
+  /** `touch` counts every fact and note hit as used; the Settings view passes false. */
+  readonly search: (
+    query: string,
+    options: { readonly touch: boolean; readonly now: string },
+  ) => Effect.Effect<ReadonlyArray<MemorySearchHit>, BotStoreError>;
+  readonly touch: (
+    refs: ReadonlyArray<{ readonly kind: MemoryKind; readonly id: number }>,
+    now: string,
+  ) => Effect.Effect<void, BotStoreError>;
+  /** The old row becomes `void` pointing at the new one. Null when the old row is unknown or void. */
+  readonly supersede: (
+    kind: MemoryKind,
+    id: number,
+    replacement: NewMemoryItem,
+    now: string,
+  ) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  /** Soft delete: the row stays, marked `void`. Null when unknown. */
+  readonly void: (
+    kind: MemoryKind,
+    id: number,
+    now: string,
+  ) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  readonly setPinned: (
+    kind: MemoryKind,
+    id: number,
+    pinned: boolean,
+    now: string,
+  ) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  readonly listDomains: () => Effect.Effect<ReadonlyArray<MemoryDomain>, BotStoreError>;
+  readonly upsertDomain: (
+    domain: Omit<MemoryDomain, "updatedAt">,
+    now: string,
+  ) => Effect.Effect<void, BotStoreError>;
+  readonly listBans: () => Effect.Effect<ReadonlyArray<MemoryBan>, BotStoreError>;
+  readonly insertBan: (ban: NewMemoryBan, now: string) => Effect.Effect<MemoryBan, BotStoreError>;
+  readonly listReceiptTags: () => Effect.Effect<ReadonlyArray<ReceiptTags>, BotStoreError>;
+  /**
+   * The one-time move of the old memory files: inserts the lines as active user notes and marks
+   * the import done in one transaction. Null when it was already done.
+   */
+  readonly importNotes: (
+    lines: ReadonlyArray<string>,
+    now: string,
+  ) => Effect.Effect<number | null, BotStoreError>;
+  /** The memory section last exported into `AGENTS.md`, so other rewrites of it keep it as is. */
+  readonly exportedTop: () => Effect.Effect<string, BotStoreError>;
+  readonly setExportedTop: (section: string) => Effect.Effect<void, BotStoreError>;
+}
+
+interface RawItemRow {
+  readonly id: number;
+  readonly entity?: string;
+  readonly text: string;
+  readonly domains_json: string;
+  readonly source: string;
+  readonly status: MemoryStatus;
+  readonly superseded_by: number | null;
+  readonly pinned: number;
+  readonly uses: number;
+  readonly last_used_at: string | null;
+  readonly thread_id: string | null;
+  readonly message_id: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly heat?: number;
+}
+
+interface RawSearchRow {
+  readonly kind: "f" | "n" | "r";
+  readonly id: number;
+  readonly entity: string | null;
+  readonly text: string;
+  readonly domains_json: string;
+  readonly status: string;
+  readonly thread_id: string | null;
+  readonly message_id: string | null;
+  readonly received_at: string | null;
+  readonly line: string;
+}
+
+const TABLE = { fact: "bot_facts", note: "bot_notes" } as const;
+
+function decodeStrings(json: string): ReadonlyArray<string> {
+  const value: unknown = JSON.parse(json);
+  return Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
+}
+
+function mapItem(kind: MemoryKind, row: RawItemRow): MemoryItem {
+  const base = {
+    id: row.id,
+    text: row.text,
+    domains: decodeStrings(row.domains_json),
+    status: row.status,
+    supersededBy: row.superseded_by,
+    pinned: row.pinned === 1,
+    uses: row.uses,
+    lastUsedAt: row.last_used_at,
+    threadId: row.thread_id,
+    messageId: row.message_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+  return kind === "fact"
+    ? { ...base, kind, entity: row.entity ?? "", source: row.source as FactSource }
+    : { ...base, kind, source: row.source as NoteSource };
+}
+
+function mapSearchRow(row: RawSearchRow): MemorySearchHit {
+  if (row.kind === "r") {
+    return {
+      kind: "receipt",
+      id: row.id,
+      outcome: row.text,
+      threadId: row.thread_id ?? "",
+      receivedAt: row.received_at ?? "",
+      line: row.line,
+    };
+  }
+  const base = {
+    id: row.id,
+    text: row.text,
+    domains: decodeStrings(row.domains_json),
+    temp: row.status === "temp",
+    threadId: row.thread_id,
+    messageId: row.message_id,
+    line: row.line,
+  };
+  return row.kind === "f"
+    ? { ...base, kind: "fact", entity: row.entity ?? "" }
+    : { ...base, kind: "note" };
+}
+
+export function makeMemoryStore(
+  db: NodeSqlite.DatabaseSync,
+  tryOp: <A>(operation: string, thunk: () => A) => Effect.Effect<A, BotStoreError>,
+): MemoryStoreShape {
+  const transaction = <A>(thunk: () => A): A => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = thunk();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  };
+
+  const selectItem = (kind: MemoryKind, id: number): MemoryItem | null => {
+    const row = db.prepare(`SELECT * FROM ${TABLE[kind]} WHERE id = ?`).get(id) as unknown as
+      | RawItemRow
+      | undefined;
+    return row === undefined ? null : mapItem(kind, row);
+  };
+
+  const insertRow = (item: NewMemoryItem, now: string, dedupe: boolean): MemoryItem | null => {
+    const table = TABLE[item.kind];
+    if (dedupe) {
+      const duplicate = db
+        .prepare(`SELECT 1 FROM ${table} WHERE text = ? AND status IN ('active', 'temp') LIMIT 1`)
+        .get(item.text);
+      if (duplicate !== undefined) return null;
+    }
+    const values = [
+      item.text,
+      JSON.stringify(item.domains),
+      item.source,
+      item.status,
+      item.pinned ? 1 : 0,
+      item.threadId,
+      item.messageId,
+      now,
+      now,
+    ] as const;
+    const result =
+      item.kind === "fact"
+        ? db
+            .prepare(
+              `INSERT INTO bot_facts (entity, text, domains_json, source, status, pinned, thread_id,
+                 message_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(item.entity, ...values)
+        : db
+            .prepare(
+              `INSERT INTO bot_notes (text, domains_json, source, status, pinned, thread_id,
+                 message_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(...values);
+    return selectItem(item.kind, Number(result.lastInsertRowid));
+  };
+
+  const touchRows = (
+    refs: ReadonlyArray<{ readonly kind: MemoryKind; readonly id: number }>,
+    now: string,
+  ) => {
+    for (const [kind, sql] of [
+      ["fact", MEMORY_TOUCH_FACTS_SQL],
+      ["note", MEMORY_TOUCH_NOTES_SQL],
+    ] as const) {
+      const ids = refs.filter((ref) => ref.kind === kind).map((ref) => ref.id);
+      if (ids.length > 0) db.prepare(sql).run({ ids: JSON.stringify(ids), now });
+    }
+  };
+
+  const readSetting = (key: string) =>
+    db.prepare("SELECT value FROM bot_settings WHERE key = ?").get(key) as unknown as
+      | { readonly value: string }
+      | undefined;
+  const writeSetting = (key: string, value: string) =>
+    db
+      .prepare(
+        `INSERT INTO bot_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, value);
+
+  return {
+    insert: (items, now) =>
+      tryOp("memory.insert", () =>
+        transaction(() => items.flatMap((item) => insertRow(item, now, true) ?? [])),
+      ),
+
+    get: (kind, id) => tryOp("memory.get", () => selectItem(kind, id)),
+
+    list: (kind, statuses, now) =>
+      tryOp("memory.list", () => {
+        const rows = db
+          .prepare(
+            `SELECT *, ${HEAT_SQL} AS heat FROM ${TABLE[kind]}
+              WHERE status IN (SELECT value FROM json_each(:statuses))
+              ORDER BY heat DESC, id DESC`,
+          )
+          .all({ statuses: JSON.stringify(statuses), now }) as unknown as ReadonlyArray<RawItemRow>;
+        return rows.map((row) => ({ ...mapItem(kind, row), heat: row.heat ?? 0 }));
+      }),
+
+    search: (query, options) =>
+      tryOp("memory.search", () => {
+        const tokens = searchTokens(query);
+        if (tokens.length === 0) return [];
+        const hits = (
+          db.prepare(MEMORY_SEARCH_SQL).all({
+            query: query.trim(),
+            tokens: JSON.stringify(tokens),
+            now: options.now,
+            limit: MEMORY_SEARCH_LIMIT,
+          }) as unknown as ReadonlyArray<RawSearchRow>
+        ).map(mapSearchRow);
+        if (options.touch) {
+          touchRows(
+            hits.flatMap((hit) => (hit.kind === "receipt" ? [] : [{ kind: hit.kind, id: hit.id }])),
+            options.now,
+          );
+        }
+        return hits;
+      }),
+
+    touch: (refs, now) => tryOp("memory.touch", () => touchRows(refs, now)),
+
+    supersede: (kind, id, replacement, now) =>
+      tryOp("memory.supersede", () =>
+        transaction(() => {
+          const old = selectItem(kind, id);
+          if (old === null || old.status === "void") return null;
+          const next = insertRow(replacement, now, false);
+          if (next === null) return null;
+          db.prepare(
+            `UPDATE ${TABLE[kind]} SET status = 'void', superseded_by = ?, updated_at = ? WHERE id = ?`,
+          ).run(next.id, now, id);
+          return next;
+        }),
+      ),
+
+    void: (kind, id, now) =>
+      tryOp("memory.void", () => {
+        db.prepare(`UPDATE ${TABLE[kind]} SET status = 'void', updated_at = ? WHERE id = ?`).run(
+          now,
+          id,
+        );
+        return selectItem(kind, id);
+      }),
+
+    setPinned: (kind, id, pinned, now) =>
+      tryOp("memory.setPinned", () => {
+        db.prepare(
+          `UPDATE ${TABLE[kind]} SET pinned = ?, updated_at = ? WHERE id = ? AND status <> 'void'`,
+        ).run(pinned ? 1 : 0, now, id);
+        return selectItem(kind, id);
+      }),
+
+    listDomains: () =>
+      tryOp("memory.listDomains", () => {
+        const rows = db
+          .prepare("SELECT name, about, aliases_json, archived, updated_at FROM bot_domains")
+          .all() as unknown as ReadonlyArray<{
+          name: string;
+          about: string;
+          aliases_json: string;
+          archived: number;
+          updated_at: string;
+        }>;
+        return rows.map((row) => ({
+          name: row.name,
+          about: row.about,
+          aliases: decodeStrings(row.aliases_json),
+          archived: row.archived === 1,
+          updatedAt: row.updated_at,
+        }));
+      }),
+
+    upsertDomain: (domain, now) =>
+      tryOp("memory.upsertDomain", () => {
+        db.prepare(
+          `INSERT INTO bot_domains (name, about, aliases_json, archived, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET about = excluded.about,
+             aliases_json = excluded.aliases_json, archived = excluded.archived,
+             updated_at = excluded.updated_at`,
+        ).run(
+          domain.name,
+          domain.about,
+          JSON.stringify(domain.aliases),
+          domain.archived ? 1 : 0,
+          now,
+        );
+      }),
+
+    listBans: () =>
+      tryOp("memory.listBans", () => {
+        const rows = db
+          .prepare(
+            `SELECT id, action, target, rule, status, thread_id, message_id, created_at
+               FROM bot_bans ORDER BY id`,
+          )
+          .all() as unknown as ReadonlyArray<{
+          id: number;
+          action: BanAction;
+          target: string;
+          rule: string;
+          status: "active" | "void";
+          thread_id: string | null;
+          message_id: string | null;
+          created_at: string;
+        }>;
+        return rows.map((row) => ({
+          id: row.id,
+          action: row.action,
+          target: row.target,
+          rule: row.rule,
+          status: row.status,
+          threadId: row.thread_id,
+          messageId: row.message_id,
+          createdAt: row.created_at,
+        }));
+      }),
+
+    insertBan: (ban, now) =>
+      tryOp("memory.insertBan", () => {
+        const result = db
+          .prepare(
+            `INSERT INTO bot_bans (action, target, rule, status, thread_id, message_id, created_at)
+             VALUES (?, ?, ?, 'active', ?, ?, ?)`,
+          )
+          .run(ban.action, ban.target, ban.rule, ban.threadId, ban.messageId, now);
+        return {
+          ...ban,
+          id: Number(result.lastInsertRowid),
+          status: "active",
+          createdAt: now,
+        } satisfies MemoryBan;
+      }),
+
+    listReceiptTags: () =>
+      tryOp("memory.listReceiptTags", () => {
+        const rows = db
+          .prepare(
+            `SELECT rowid AS id, thread_id, domains_json, skills_json, received_at
+               FROM bot_session_receipts ORDER BY received_at DESC`,
+          )
+          .all() as unknown as ReadonlyArray<{
+          id: number;
+          thread_id: string;
+          domains_json: string;
+          skills_json: string;
+          received_at: string;
+        }>;
+        return rows.map((row) => ({
+          id: row.id,
+          threadId: row.thread_id,
+          domains: decodeStrings(row.domains_json),
+          skills: decodeStrings(row.skills_json),
+          receivedAt: row.received_at,
+        }));
+      }),
+
+    importNotes: (lines, now) =>
+      tryOp("memory.importNotes", () =>
+        transaction(() => {
+          if (readSetting(MEMORY_IMPORTED_KEY) !== undefined) return null;
+          const inserted = lines.flatMap(
+            (text) =>
+              insertRow(
+                {
+                  kind: "note",
+                  text,
+                  domains: [],
+                  source: "user",
+                  status: "active",
+                  pinned: false,
+                  threadId: null,
+                  messageId: null,
+                },
+                now,
+                true,
+              ) ?? [],
+          );
+          writeSetting(MEMORY_IMPORTED_KEY, now);
+          return inserted.length;
+        }),
+      ),
+
+    exportedTop: () =>
+      tryOp("memory.exportedTop", () => readSetting(EXPORTED_TOP_KEY)?.value ?? ""),
+
+    setExportedTop: (section) =>
+      tryOp("memory.setExportedTop", () => {
+        writeSetting(EXPORTED_TOP_KEY, section);
+      }),
+  };
+}

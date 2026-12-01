@@ -19,6 +19,7 @@ import {
   type SkillTrigger,
 } from "../contracts.ts";
 import { BotServerHost } from "./host.ts";
+import { MEMORY_MIGRATION_SQL, makeMemoryStore, type MemoryStoreShape } from "./memoryStore.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
@@ -140,6 +141,7 @@ export class BotStoreError extends Schema.TaggedError<
 
 export interface BotStoreShape {
   readonly sqlitePath: string;
+  readonly memory: MemoryStoreShape;
   readonly getHome: (botId: string) => Effect.Effect<BotHomeRecord | null, BotStoreError>;
   readonly getHomesByBot: () => Effect.Effect<ReadonlyMap<string, BotHome>, BotStoreError>;
   readonly upsertHome: (
@@ -471,6 +473,7 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       CREATE INDEX idx_bot_home_notices_thread ON bot_home_notices (thread_id);
     `,
   },
+  { version: 10, name: "memory_v2", sql: MEMORY_MIGRATION_SQL },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
@@ -736,6 +739,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
 
   return {
     sqlitePath,
+    memory: makeMemoryStore(db, tryOp),
 
     getHome: (botId) => tryOp("getHome", () => selectHome(botId)),
 
