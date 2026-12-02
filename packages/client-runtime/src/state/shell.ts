@@ -26,6 +26,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { AsyncResult, Atom } from "effect/reactivity";
 
+import { makeVisibleProjectFilter } from "./projectVisibility.ts";
 import { observeServerTime } from "../clock.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
@@ -890,12 +891,33 @@ export function createEnvironmentShellAtoms<R, E>(
     | R,
     E
   >,
+  configAtom?: (id: EnvironmentId) => Atom.Atom<Pick<ServerConfig, "hiddenProjectIds"> | null>,
 ) {
-  const stateAtom = Atom.family((environmentId: EnvironmentId) =>
+  const rawStateAtom = Atom.family((environmentId: EnvironmentId) =>
     runtime.atom(shellStateChanges(environmentId), {
       initialValue: EMPTY_SHELL_STATE,
     }),
   );
+
+  const stateAtom = Atom.family((environmentId: EnvironmentId) => {
+    const raw = rawStateAtom(environmentId);
+    if (!configAtom) return raw;
+    const idsAtom = Atom.make((get) => get(configAtom(environmentId))?.hiddenProjectIds);
+    const filterAtom = Atom.make((get) => {
+      const ids = get(idsAtom);
+      return ids?.length ? makeVisibleProjectFilter(ids) : null;
+    });
+    return Atom.make((get) => {
+      const state = get(raw);
+      const filter = get(filterAtom);
+      return filter === null
+        ? state
+        : AsyncResult.map(state, (value) => ({
+            ...value,
+            snapshot: Option.map(value.snapshot, filter),
+          }));
+    });
+  });
 
   const stateValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) =>

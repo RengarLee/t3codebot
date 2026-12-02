@@ -58,7 +58,6 @@ export function SidebarBotsBar() {
   const routeThread = useThreadShell(target?.kind === "server" ? target.threadRef : null);
   const bots = useBotList(httpBaseUrl);
   const mainBot = bots.find((candidate) => candidate.id === MAIN_BOT_ID);
-  const botProjectIds = useBotProjectIds(httpBaseUrl);
   if (!enabled) return null;
   const openThread = (threadId: string) => {
     if (environmentId === null) return;
@@ -77,8 +76,10 @@ export function SidebarBotsBar() {
           activeProjectId={
             routeThread !== null &&
             routeThread.environmentId === environmentId &&
-            botProjectIds?.has(routeThread.projectId)
-              ? (mainBot?.projectId ?? routeThread.projectId)
+            mainBot !== undefined &&
+            mainBot.projectId !== null &&
+            routeThread.projectId === mainBot.projectId
+              ? mainBot.projectId
               : null
           }
           onOpenThread={openThread}
@@ -98,12 +99,7 @@ export function SidebarBotsBar() {
           )}
           renderBotTrailing={(bot) =>
             environmentId === null ? null : (
-              <BotSidebarStatusPills
-                bot={bot}
-                bots={bots}
-                environmentId={environmentId}
-                locale={locale}
-              />
+              <BotSidebarStatusPills bot={bot} environmentId={environmentId} locale={locale} />
             )
           }
         />
@@ -114,21 +110,16 @@ export function SidebarBotsBar() {
 
 function BotSidebarStatusPills({
   bot,
-  bots,
   environmentId,
   locale,
 }: {
   readonly bot: BotSummary;
-  readonly bots: ReadonlyArray<BotSummary>;
   readonly environmentId: EnvironmentId;
   readonly locale: string | undefined;
 }) {
   const t = createBotTranslator(locale);
-  const projectRefs = bots.flatMap((candidate) =>
-    candidate.projectId === null
-      ? []
-      : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
-  );
+  const projectRefs =
+    bot.projectId === null ? [] : [{ environmentId, projectId: ProjectId.make(bot.projectId) }];
   const activeSessions = useThreadShellsForProjectRefs(projectRefs).filter(
     (thread) =>
       isBotTicketThread(thread) &&

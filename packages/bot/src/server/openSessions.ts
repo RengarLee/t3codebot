@@ -11,11 +11,11 @@ export const isLiveSessionStatus = (status: string | null | undefined) =>
   ["preparing", "queued", "starting", "running", "waiting"].includes(status ?? "idle");
 
 export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (deps: BotHomeDeps) {
-  const homes = yield* deps.store.getHomesByBot();
-  const projectIds = [...homes.values()].flatMap((home) => home.projectId ?? []);
-  const homeIds = new Set([...homes.values()].map((home) => home.homeThreadId));
-  return (yield* deps.orchestration.readOpenSessions(projectIds)).filter(
-    (thread) => !homeIds.has(thread.threadId) && !isBotBackgroundThreadTitle(thread.title),
+  const mainHome = yield* deps.store.getHome(MAIN_BOT_ID);
+  if (mainHome?.projectId == null) return [];
+  return (yield* deps.orchestration.readOpenSessions([mainHome.projectId])).filter(
+    (thread) =>
+      thread.threadId !== mainHome.homeThreadId && !isBotBackgroundThreadTitle(thread.title),
   );
 });
 
