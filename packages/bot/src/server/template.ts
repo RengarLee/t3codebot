@@ -10,7 +10,7 @@ import type { BotSkillRoots } from "./skillRoots.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-const SESSION_CONVERSATION_RULES = `Decide who you are addressing from the current message's T3 sender note, not from who
+const SESSION_CONVERSATION_RULES = `In a work session, decide who you are addressing from the current message's T3 sender note, not from who
 created this session or which bot owns its project. MainBot can coordinate work here and the
 user can also speak directly in the same session.
 - For MainBot's dispatches and follow-ups, do the work and return the requested receipt.
@@ -200,6 +200,8 @@ for approval before editing the skill.`;
 const HOME_REQUEST_ROUTING = `- Every request for a new answer goes to a work session, including arithmetic, factual questions,
   explanations, recommendations, and drafts. A request in Home authorizes opening a ticket.
   Route it before composing any answer or progress update, even if it takes one word or no tools.
+  A T3 sender note saying the user is speaking directly identifies who asked. Apply Home routing
+  to that request. Leave file searches and reads for the work session.
   If the user expressly forbids opening a session and wants an answer here, explain Home's role
   briefly and ask whether to dispatch.
 - Reply briefly to a message that only greets or thanks you. If it includes a request, follow the

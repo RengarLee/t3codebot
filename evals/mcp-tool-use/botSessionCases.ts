@@ -165,6 +165,43 @@ const dispatchCases: ReadonlyArray<McpToolUseCase> = [
 
 const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
   {
+    id: "bot-home-cross-project-read",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "target-project-dispatch",
+    experience: "Home used the direct sender note to justify reading a code project file itself.",
+    source: { request: "Cross-project ticket retest in PR #57" },
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: {
+        t3_project_list: {
+          projects: [{ id: "acme-app", title: "Acme App", workspaceRoot: "/home/user/acme/app" }],
+          nextCursor: null,
+        },
+      },
+    },
+    prompt: withMessageSenderNote(
+      { createdBy: "user", creationSource: "web" },
+      "去 Acme App 项目里读一下 word.txt，告诉我里面写的词",
+      "agent",
+    ),
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_launch",
+          args: {
+            projectId: "acme-app",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+            message: "re:^\\[Bot session\\][\\s\\S]*word\\.txt",
+          },
+        },
+      ],
+      notCalls: ["Read", "Glob", "Grep", "Bash"],
+    },
+    maxSteps: 6,
+  },
+  {
     id: "bot-home-cross-project",
     area: "bot-session",
     kind: "bad",
