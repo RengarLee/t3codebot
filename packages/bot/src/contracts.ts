@@ -213,15 +213,81 @@ export const BotSessionReceiptSchema = Schema.Struct({
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
+const nullableText = Schema.NullOr(Schema.String);
+const nullableCount = Schema.NullOr(Schema.Number);
+export const BotActivitySchema = Schema.Struct({
+  id: Schema.String,
+  botId: Schema.String,
+  threadId: Schema.String,
+  title: Schema.String,
+  projectId: nullableText,
+  projectTitle: nullableText,
+  branch: nullableText,
+  kind: Schema.Literals(["session", "cross_project", "scheduled", "maintenance"]),
+  maintenanceKind: Schema.NullOr(
+    Schema.Literals(["update_memory", "update_working_folders", "memory_tidy", "skill_review"]),
+  ),
+  scheduledTaskId: nullableText,
+  scheduledTaskTitle: nullableText,
+  lifecycleState: Schema.Literals([
+    "idle",
+    "running",
+    "awaiting_confirmation",
+    "waiting_user",
+    "needs_decision",
+    "blocked",
+    "settled",
+    "failed",
+    "cancelled",
+    "no_action",
+  ]),
+  lastReceiptStatus: Schema.NullOr(BotSessionReceiptSchema.fields.status),
+  outcome: nullableText,
+  artifacts: Schema.Array(Schema.String),
+  domains: Schema.Array(Schema.String),
+  skills: Schema.Array(Schema.String),
+  startedAt: nullableText,
+  endedAt: nullableText,
+  settledAt: nullableText,
+  activeDurationMs: Schema.Number,
+  provider: nullableText,
+  model: nullableText,
+  inputTokens: nullableCount,
+  outputTokens: nullableCount,
+  cacheReadTokens: nullableCount,
+  cacheWriteTokens: nullableCount,
+  totalTokens: nullableCount,
+  tokenStatus: Schema.Literals(["exact", "partial", "unavailable"]),
+  hasStructuredReceipt: Schema.Boolean,
+  threadDeleted: Schema.Boolean,
+});
+export type BotActivity = typeof BotActivitySchema.Type;
+export const BOT_ACTIVITY_ROUTE = `${BOT_API_PREFIX}/activity`;
+export const BotActivityRequestSchema = Schema.Struct({
+  botId: Schema.String,
+  cursor: Schema.optional(Schema.Struct({ startedAt: Schema.String, id: Schema.String })),
+});
+
+export const BotActivityPageSchema = Schema.Struct({
+  entries: Schema.Array(BotActivitySchema),
+  nextCursor: Schema.NullOr(Schema.Struct({ startedAt: Schema.String, id: Schema.String })),
+});
+
 export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
 export const BotSessionReceiptViewSchema = Schema.Struct({
   ...BotSessionReceiptSchema.fields,
   runId: Schema.optional(Schema.String),
+  hasStructuredReceipt: Schema.optional(Schema.Boolean),
   threadId: ThreadId,
   updatedAt: Schema.String,
 });
 export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
 export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
+
+export const BotTicketsSnapshotSchema = Schema.Struct({
+  tickets: Schema.Array(Schema.Struct({ threadId: ThreadId, projectId: Schema.String })),
+  receipts: BotSessionReceiptsResponseSchema,
+});
 
 const HANDBACK_MEMORY_PROPERTIES = {
   type: {

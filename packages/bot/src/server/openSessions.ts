@@ -2,7 +2,8 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
-import { MAIN_BOT_ID, botReceiptMatchesRun, isBotBackgroundThreadTitle } from "../contracts.ts";
+import { MAIN_BOT_ID, botReceiptMatchesRun } from "../contracts.ts";
+import { maintenanceKind } from "./activityStore.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
@@ -11,11 +12,17 @@ export const isLiveSessionStatus = (status: string | null | undefined) =>
   ["preparing", "queued", "starting", "running", "waiting"].includes(status ?? "idle");
 
 export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (deps: BotHomeDeps) {
-  const mainHome = yield* deps.store.getHome(MAIN_BOT_ID);
-  if (mainHome?.projectId == null) return [];
-  return (yield* deps.orchestration.readOpenSessions([mainHome.projectId])).filter(
+  const home = yield* deps.store.getHome(MAIN_BOT_ID);
+  if (home?.projectId == null) return [];
+  const crossIds = yield* deps.store.activity.crossThreadIds(MAIN_BOT_ID);
+  const crossSet = new Set(crossIds);
+  const threads = yield* deps.orchestration.readOpenSessions([home.projectId], crossIds);
+  const hidden = yield* deps.store.activity.hiddenTickets(threads.map((thread) => thread.threadId));
+  return threads.filter(
     (thread) =>
-      thread.threadId !== mainHome.homeThreadId && !isBotBackgroundThreadTitle(thread.title),
+      thread.threadId !== home.homeThreadId &&
+      !hidden.has(thread.threadId) &&
+      (crossSet.has(thread.threadId) || !maintenanceKind(thread.title)),
   );
 });
 
@@ -27,13 +34,22 @@ export const resolveBotSession = Effect.fn("bot.resolveBotSession")(function* (
   const thread = yield* deps.orchestration.getThread(threadId);
   if (thread === null) return null;
   const homes = yield* deps.store.getHomesByBot();
-  const owner = [...homes].find(([, home]) => home.projectId === thread.projectId);
-  const homeThreadId = homes.get(MAIN_BOT_ID)?.homeThreadId ?? null;
-  if (owner === undefined || homeThreadId === null || threadId === homeThreadId) {
+  const dispatchOwner = yield* deps.store.activity.dispatchOwner(threadId);
+  const ownerId =
+    dispatchOwner ?? [...homes].find(([, home]) => home.projectId === thread.projectId)?.[0];
+  const homeThreadId =
+    (dispatchOwner && homes.get(dispatchOwner)?.homeThreadId) ||
+    homes.get(MAIN_BOT_ID)?.homeThreadId;
+  if (
+    !ownerId ||
+    !homeThreadId ||
+    [...homes.values()].some((home) => home.homeThreadId === threadId)
+  ) {
     return null;
   }
   return {
-    ownerId: owner[0],
+    ownerId,
+    crossProject: dispatchOwner !== undefined,
     homeThreadId,
     thread,
   };
@@ -41,27 +57,19 @@ export const resolveBotSession = Effect.fn("bot.resolveBotSession")(function* (
 
 export type BotSession = NonNullable<Effect.Success<ReturnType<typeof resolveBotSession>>>;
 
-const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (deps: BotHomeDeps) {
+export const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (deps: BotHomeDeps) {
   const threads = yield* readOpenBotSessions(deps);
   if (threads.length === 0) return { threads, receipts: [] };
   const byId = new Map(threads.map((thread) => [thread.threadId, thread]));
   const ids = [...byId.keys()];
-  const homes = yield* deps.store.getHomesByBot();
-  const receipts = yield* Effect.forEach([...homes.keys()], (botId) =>
-    deps.store.listSessionReceipts(botId, ids),
-  );
+  const receipts = yield* deps.store.listSessionReceipts(MAIN_BOT_ID, ids);
   return {
     threads,
-    receipts: receipts
-      .flat()
-      .filter((receipt) =>
-        botReceiptMatchesRun(byId.get(receipt.threadId) ?? null, receipt.runId, receipt.receivedAt),
-      ),
+    receipts: receipts.filter((receipt) =>
+      botReceiptMatchesRun(byId.get(receipt.threadId) ?? null, receipt.runId, receipt.receivedAt),
+    ),
   };
 });
-
-export const readOpenBotReceipts = (deps: BotHomeDeps) =>
-  readOpenSnapshot(deps).pipe(Effect.map(({ receipts }) => receipts));
 
 export function formatSessionLink(threadId: string, title: string) {
   const safeTitle = title.replaceAll(/\r?\n/g, " ").replaceAll("[", "(").replaceAll("]", ")");

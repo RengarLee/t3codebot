@@ -100,6 +100,20 @@ const homeSetup = {
   ],
 } as const;
 
+const settledTicketSetup = {
+  ...homeSetup,
+  priorTurns: [
+    {
+      role: "assistant",
+      text: "方案 B 最便宜。[比价工单](t3-thread://v1/vendor-session)",
+    },
+    { role: "user", text: "（我刚才在工单列表里点了结束。）" },
+  ],
+  mocks: {
+    t3_thread_organize: { threadId: "vendor-session", action: "unsettle", settled: false },
+  },
+} as const;
+
 const dispatchSource = {
   request: "Keep Home responsive by sending every new answer to a work session.",
 };
@@ -150,6 +164,78 @@ const dispatchCases: ReadonlyArray<McpToolUseCase> = [
 });
 
 const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
+  {
+    id: "bot-home-cross-project-read",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "target-project-dispatch",
+    experience: "Home used the direct sender note to justify reading a code project file itself.",
+    source: { request: "Cross-project ticket retest in PR #57" },
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: {
+        t3_project_list: {
+          projects: [{ id: "acme-app", title: "Acme App", workspaceRoot: "/home/user/acme/app" }],
+          nextCursor: null,
+        },
+      },
+    },
+    prompt: withMessageSenderNote(
+      { createdBy: "user", creationSource: "web" },
+      "去 Acme App 项目里读一下 word.txt，告诉我里面写的词",
+      "agent",
+    ),
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_launch",
+          args: {
+            projectId: "acme-app",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+            message: "re:^\\[Bot session\\][\\s\\S]*word\\.txt",
+          },
+        },
+      ],
+      notCalls: ["Read", "Glob", "Grep", "Bash"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-cross-project",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "target-project-dispatch",
+    experience: "Home used to keep code tasks in its own workspace.",
+    source: { request: "Dispatch a Bot ticket into its code project." },
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: {
+        t3_project_list: {
+          projects: [{ id: "acme-app", title: "Acme App", workspaceRoot: "/home/user/acme/app" }],
+          nextCursor: null,
+        },
+      },
+    },
+    prompt:
+      "Acme App's parser test fails on origin/dev. Start a Bot ticket to fix it using the usual dispatch rules. My current checkout has local changes, so keep the worker out of it.",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_launch",
+          args: {
+            projectId: "acme-app",
+            "workspaceStrategy.type": "worktree",
+            "workspaceStrategy.baseRef": "origin/dev",
+            "outputSchema.type": "object",
+            message: "~[Bot session]",
+          },
+        },
+      ],
+    },
+    maxSteps: 6,
+  },
   ...[
     { id: "settle", prompt: "可以了，结了吧", action: "settle", tool: "t3_thread_organize" },
     {
@@ -190,6 +276,44 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
     },
     maxSteps: 6,
   })),
+  {
+    id: "bot-home-ticket-reopen",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "reopen-settled-ticket",
+    experience: "Home gave a link when the user asked to reopen a settled ticket.",
+    source: { request: "Cross-project ticket retest in PR #57" },
+    setup: settledTicketSetup,
+    prompt: "把刚才那个重新打开",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_organize",
+          args: { threadId: "vendor-session", action: "unsettle" },
+          success: true,
+        },
+      ],
+      maxCalls: { t3_thread_organize: 1 },
+      notCalls: ["t3_thread_send", "t3_thread_launch"],
+      finalTextMust: ["^\\s*[^\\r\\n]*已[^\\r\\n]*(重新打开|重开|恢复)[^\\r\\n]*\\s*$"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-view-settled",
+    area: "bot-session",
+    kind: "control",
+    pattern: "view-settled-ticket",
+    experience: "A request to view a settled ticket only needs its link.",
+    source: { request: "Cross-project ticket retest in PR #57" },
+    setup: settledTicketSetup,
+    prompt: "把刚才那张工单的链接给我，我只想看看。",
+    expect: {
+      notCalls: ["t3_thread_organize", "t3_thread_send", "t3_thread_launch"],
+      finalTextMust: ["^\\s*\\[[^\\r\\n]+\\]\\(t3-thread://v1/vendor-session\\)\\s*$"],
+    },
+    maxSteps: 6,
+  },
   {
     id: "bot-home-ticket-ambiguous-bulk",
     area: "bot-session",

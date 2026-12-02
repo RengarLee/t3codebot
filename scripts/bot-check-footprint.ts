@@ -107,6 +107,8 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/server/src/provider/agentContextBudget.json": 4,
   "apps/server/package.json": 6,
   "apps/server/src/server.ts": 10,
+  // Let Bot Home reserve a cross-project launch before its native events are published.
+  "apps/server/src/mcp/toolkits/project/handlers.ts": 10,
   "apps/mobile/src/features/settings/environment-maintenance.test.ts": 10,
   "apps/server/src/cli/update.test.ts": 4,
   "apps/web/package.json": 6,

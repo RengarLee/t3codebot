@@ -20,7 +20,7 @@ export interface BanPolicyDeps {
   readonly store: Pick<
     BotStoreShape,
     "getHome" | "listActiveBans" | "addBan" | "voidBans" | "memory"
-  >;
+  > & { readonly activity?: Pick<BotStoreShape["activity"], "dispatchOwner"> };
   readonly readEvidence: BotServerHostShape["readHomeBanEvidence"];
   readonly postNotice: BotServerHostShape["postNotice"];
   /** Rewrites the main bot's AGENTS.md, serialized with its other writers. */
@@ -167,7 +167,13 @@ export function makeBanPolicy(deps: BanPolicyDeps) {
     input: BotToolGuardInput,
   ) {
     const main = yield* deps.store.getHome(MAIN_BOT_ID);
-    if (!main || main.projectId !== input.projectId) return null;
+    if (!main) return null;
+    if (
+      main.projectId !== input.projectId &&
+      (!deps.store.activity ||
+        (yield* deps.store.activity.dispatchOwner(input.threadId)) !== MAIN_BOT_ID)
+    )
+      return null;
     if (main.homeThreadId !== null) yield* sync(main.homeThreadId);
     const bans = yield* deps.store.listActiveBans();
     const first = bans.find(isEnforceableBan);

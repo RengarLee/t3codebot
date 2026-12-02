@@ -16,6 +16,10 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
+  BOT_ACTIVITY_ROUTE,
+  BotActivityRequestSchema,
+  BotActivityPageSchema,
+  BotTicketsSnapshotSchema,
   BOT_MEMORY_COMMANDS,
   BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
@@ -42,14 +46,14 @@ import {
 } from "../contracts.ts";
 import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
-import { openBotStore, type BotHome } from "./db.ts";
+import { BotStore, openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
-import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
+import { readOpenSnapshot, writeOpenSessionLedger } from "./openSessions.ts";
 import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
@@ -125,6 +129,9 @@ const isLegacyMemoryTallyRequest = Schema.is(
 );
 const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
 const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
+const encodeTicketsSnapshot = Schema.encodeEffect(BotTicketsSnapshotSchema);
+const decodeActivityRequest = Schema.decodeUnknownEffect(BotActivityRequestSchema);
+const encodeActivityPage = Schema.encodeEffect(BotActivityPageSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -135,7 +142,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
     const host = yield* BotServerHost;
     const { stateDir } = host;
     const paths = yield* resolveBotStoragePaths(stateDir);
-    const store = yield* openBotStore(paths.sqlitePath);
+    const sharedStore = yield* Effect.serviceOption(BotStore);
+    const store =
+      sharedStore._tag === "Some" ? sharedStore.value : yield* openBotStore(paths.sqlitePath);
 
     const homeDeps: BotHomeDeps | null =
       host.orchestration === undefined
@@ -284,9 +293,18 @@ export const botHttpRoutesLayer = Layer.unwrap(
         const mainHome = yield* store.getHome(MAIN_BOT_ID);
         const projectIds = mainHome?.projectId == null ? [] : [mainHome.projectId];
         const parent = yield* homeDeps.orchestration.getThread(input.value.parentThreadId);
-        if (parent === null || !projectIds.includes(parent.projectId))
+        const dispatches = yield* store.activity.dispatchParents();
+        if (
+          parent === null ||
+          (!projectIds.includes(parent.projectId) &&
+            !dispatches.some((d) => d.threadId === parent.threadId))
+        )
           return jsonError("Session not found.", 404);
-        const result = yield* homeDeps.orchestration.readSessions({ ...input.value, projectIds });
+        const result = yield* homeDeps.orchestration.readSessions({
+          ...input.value,
+          projectIds,
+          dispatches,
+        });
         return jsonOk(yield* encodeSessionsResponse(result));
       }).pipe(
         Effect.catchTags({
@@ -302,19 +320,56 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_SESSION_RECEIPTS_ROUTE,
       Effect.gen(function* () {
         if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
-        const receipts = yield* readOpenBotReceipts(homeDeps);
+        const { threads, receipts } = yield* readOpenSnapshot(homeDeps);
+        const receiptViews = receipts.map(({ receivedAt, ...receipt }) => ({
+          ...receipt,
+          threadId: ThreadId.make(receipt.threadId),
+          updatedAt: receivedAt,
+        }));
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (!new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")) {
+          return jsonOk(yield* encodeReceiptsResponse(receiptViews));
+        }
+        const recentlySettled = yield* store.activity.recentSettledDispatches(MAIN_BOT_ID);
+        const tickets = new Map(
+          recentlySettled.map((thread) => [thread.threadId, thread.projectId]),
+        );
+        for (const { threadId, projectId } of threads) {
+          if (projectId) tickets.set(threadId, projectId);
+        }
         return jsonOk(
-          yield* encodeReceiptsResponse(
-            receipts.map(({ receivedAt, ...receipt }) => ({
-              ...receipt,
-              threadId: ThreadId.make(receipt.threadId),
-              updatedAt: receivedAt,
+          yield* encodeTicketsSnapshot({
+            receipts: receiptViews,
+            tickets: [...tickets].map(([threadId, projectId]) => ({
+              threadId: ThreadId.make(threadId),
+              projectId,
             })),
-          ),
+          }),
         );
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const activityRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_ACTIVITY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const input = yield* request.json.pipe(
+          Effect.flatMap(decodeActivityRequest),
+          Effect.option,
+        );
+        if (input._tag === "None") return jsonError("Invalid activity query.");
+        return jsonOk(
+          yield* store.activity.list(input.value).pipe(Effect.flatMap(encodeActivityPage)),
+        );
+      }).pipe(
+        Effect.catchTags({
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
         }),
       ),
@@ -598,6 +653,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       healthRoute,
       sessionsRoute,
       receiptsRoute,
+      activityRoute,
       memoryTallyRoute,
       listBotsRoute,
       memoryViewRoute,

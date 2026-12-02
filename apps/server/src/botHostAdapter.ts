@@ -4,9 +4,11 @@ import {
   BotServerHost,
   type BotRequestAccess,
   type BotHostOrchestrationShape,
+  type BotHostThreadInfo,
   type BotHostThreadLifecycleEvent,
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
+export { botStoreLayer } from "@t3tools/bot/server/db";
 import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
 import { getRetiredBotProjectIds } from "@t3tools/bot/server/db";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
@@ -149,8 +151,18 @@ export const makeReadHomeBanEvidence = (sql: SqlClient.SqlClient) =>
     ),
   );
 
+const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const encodeDispatches = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Array(Schema.Struct({ threadId: Schema.String, parentId: Schema.String })),
+  ),
+);
+
 export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(function* (
-  input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
+  input: BotSessionsRequest & {
+    readonly projectIds: ReadonlyArray<string>;
+    readonly dispatches?: ReadonlyArray<{ threadId: string; parentId: string }>;
+  },
 ) {
   const sql = yield* SqlClient.SqlClient;
   // The first run's sender survives later messages; forks/subagents already have native lineage.
@@ -159,9 +171,10 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
     readonly parent_id: string;
     readonly created_at: string;
   }>`
-    WITH RECURSIVE sessions AS MATERIALIZED (
+    WITH RECURSIVE dispatches AS MATERIALIZED (SELECT json_extract(value,'$.threadId') AS id,json_extract(value,'$.parentId') AS parent_id FROM json_each(${encodeDispatches(input.dispatches ?? [])})),
+    sessions AS MATERIALIZED (
       SELECT t.thread_id, t.created_at,
-        COALESCE(json_extract(t.payload_json, '$.lineage.parentThreadId'),
+        COALESCE(d.parent_id,json_extract(t.payload_json, '$.lineage.parentThreadId'),
           CASE WHEN json_extract(t.payload_json, '$.createdBy') = 'agent' THEN (
             SELECT json_extract(m.payload_json, '$.senderThreadId')
             FROM orchestration_v2_projection_messages m
@@ -173,9 +186,10 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
             )
           ) END) AS parent_id
       FROM orchestration_v2_projection_threads t
+      LEFT JOIN dispatches d ON d.id=t.thread_id
       WHERE t.deleted_at IS NULL
-        AND t.project_id IN ${sql.in(input.projectIds)}
-        AND ${sql.and(BOT_BACKGROUND_TITLE_PREFIXES.map((prefix) => sql`substr(t.title, 1, ${prefix.length}) != ${prefix}`))}
+        AND (d.id IS NOT NULL OR (t.project_id IN ${sql.in(input.projectIds)}
+        AND ${sql.and(BOT_BACKGROUND_TITLE_PREFIXES.map((prefix) => sql`substr(t.title, 1, ${prefix.length}) != ${prefix}`))}))
     ), descendants(thread_id) AS (
       SELECT thread_id FROM sessions WHERE parent_id = ${input.parentThreadId}
       UNION
@@ -203,6 +217,7 @@ export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCa
   function* (input: {
     readonly projectIds: ReadonlyArray<string>;
     readonly inactiveBefore: string;
+    readonly crossThreadIds?: ReadonlyArray<string>;
   }) {
     const sql = yield* SqlClient.SqlClient;
     return yield* sql<{
@@ -218,7 +233,7 @@ export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCa
          ORDER BY item.ordinal DESC LIMIT 1) AS "lastStep"
       FROM orchestration_v2_projection_threads t
       JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.status IN ('preparing','starting','running')
-      WHERE t.project_id IN ${sql.in(input.projectIds)}
+      WHERE (t.project_id IN ${sql.in(input.projectIds)} OR t.thread_id IN (SELECT value FROM json_each(${encodeIds(input.crossThreadIds ?? [])})))
         AND t.archived_at IS NULL AND t.deleted_at IS NULL
         AND r.requested_at <= ${input.inactiveBefore}
         AND COALESCE((SELECT e.occurred_at FROM orchestration_events e
@@ -253,10 +268,39 @@ export const readRunStopSource = Effect.fn("botHostAdapter.readRunStopSource")(f
   return row?.source;
 });
 
+export const readRunUsage = Effect.fn("botHostAdapter.readRunUsage")(function* (
+  threadId: string,
+  runId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{
+    inputTokens: number | null;
+    outputTokens: number | null;
+    cacheReadTokens: number | null;
+    cacheWriteTokens: number | null;
+    tokenStatus: "exact" | "partial" | "unavailable";
+    reportedModel: string | null;
+  }>`WITH turns AS (
+    SELECT json_extract(t.payload_json,'$.turnTokenUsage') AS usage,
+      json_extract(t.payload_json,'$.model') AS model,t.ordinal
+    FROM orchestration_v2_projection_run_attempts a LEFT JOIN orchestration_v2_projection_provider_turns t
+      ON t.thread_id=a.thread_id AND t.run_attempt_id=a.attempt_id AND t.provider_thread_id=a.provider_thread_id
+    WHERE a.thread_id=${threadId} AND a.run_id=${runId}
+  ) SELECT sum(json_extract(usage,'$.inputTokens')) AS inputTokens,sum(json_extract(usage,'$.outputTokens')) AS outputTokens,
+    sum(json_extract(usage,'$.cachedInputTokens')) AS cacheReadTokens,sum(json_extract(usage,'$.cacheCreationTokens')) AS cacheWriteTokens,
+    CASE WHEN count(json_extract(usage,'$.inputTokens'))+count(json_extract(usage,'$.outputTokens'))=0 THEN 'unavailable'
+      WHEN count(*)=count(CASE WHEN json_extract(usage,'$.usageStatus')='complete' THEN 1 END) THEN 'exact' ELSE 'partial' END AS tokenStatus,
+    (SELECT model FROM turns WHERE model IS NOT NULL ORDER BY ordinal DESC LIMIT 1) AS reportedModel FROM turns`;
+  return row!;
+});
+
 function mapRunStatus(
   status: string,
 ): Extract<BotHostThreadLifecycleEvent, { readonly type: "run_status" }>["status"] | null {
   switch (status) {
+    case "queued":
+    case "preparing":
+    case "starting":
     case "running":
     case "waiting":
     case "completed":
@@ -304,6 +348,7 @@ export function mapDomainEvent(
                 : event.type === "thread.metadata-updated"
                   ? "metadata"
                   : "disposition",
+        ...(event.type === "thread.deleted" ? { deleted: true } : {}),
         snoozedUntil:
           event.payload.snoozedUntil == null
             ? null
@@ -320,6 +365,14 @@ export function mapDomainEvent(
       runId: event.payload.id,
       status,
     };
+  }
+  if (
+    event.type === "provider-turn.updated" &&
+    event.runId &&
+    event.payload.turnTokenUsage &&
+    event.payload.completedAt
+  ) {
+    return { type: "run_usage", threadId: event.threadId, runId: event.runId };
   }
   if (event.type === "run.output-submitted") {
     return {
@@ -470,18 +523,22 @@ const layerBotServerHostLive = Layer.effect(
             ["queued", "preparing", "starting", "running", "waiting"].includes(shell.status))
         );
       }),
-      readOpenSessions: Effect.fn("botHostAdapter.readOpenSessions")(function* (projectIds) {
+      readOpenSessions: Effect.fn("botHostAdapter.readOpenSessions")(function* (
+        projectIds,
+        crossThreadIds = [],
+      ) {
         if (projectIds.length === 0) return [];
         return yield* sql<{
           readonly threadId: string;
           readonly title: string;
+          readonly projectId: string;
           readonly updatedAt: string;
           readonly snoozedUntil: string | null;
           readonly runId: string | null;
           readonly requestedAt: string | null;
           readonly runStatus: string | null;
         }>`
-          SELECT t.thread_id AS "threadId", json_extract(t.payload_json, '$.title') AS title,
+          SELECT t.thread_id AS "threadId", t.project_id AS projectId, t.title,
             json_extract(t.payload_json, '$.updatedAt') AS "updatedAt",
             json_extract(t.payload_json, '$.snoozedUntil') AS "snoozedUntil",
             r.run_id AS "runId", r.requested_at AS "requestedAt", r.status AS "runStatus"
@@ -490,7 +547,7 @@ const layerBotServerHostLive = Layer.effect(
             SELECT latest.run_id FROM orchestration_v2_projection_runs latest
             WHERE latest.thread_id = t.thread_id ORDER BY latest.ordinal DESC LIMIT 1
           )
-          WHERE t.deleted_at IS NULL AND t.project_id IN ${sql.in(projectIds)}
+          WHERE t.deleted_at IS NULL AND (t.project_id IN ${sql.in(projectIds)} OR t.thread_id IN (SELECT value FROM json_each(${encodeIds(crossThreadIds)})))
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
         `.pipe(Effect.mapError((cause) => toHostError("readOpenSessions", cause)));
@@ -544,18 +601,18 @@ const layerBotServerHostLive = Layer.effect(
       }),
 
       getThread: Effect.fn("botHostAdapter.getThread")(function* (threadId) {
-        const records = yield* projections
-          .getThreadRecords(ThreadId.make(threadId), [])
-          .pipe(Effect.option);
-        if (records._tag === "None" || records.value.thread.deletedAt !== null) return null;
-        return {
-          threadId,
-          projectId: records.value.thread.projectId,
-          title: records.value.thread.title,
-          createdByServer:
-            records.value.thread.createdBy === "agent" &&
-            records.value.thread.creationSource === "server",
-        };
+        const [row] = yield* sql<
+          Omit<BotHostThreadInfo, "createdByServer"> & { serverCreated: number }
+        >`
+          SELECT t.thread_id AS threadId,t.project_id AS projectId,p.title AS projectTitle,t.title,
+            json_extract(t.payload_json,'$.branch') AS branch,t.created_at AS createdAt,
+            json_extract(t.payload_json,'$.settledAt') AS settledAt,
+            (json_extract(t.payload_json,'$.createdBy')='agent' AND json_extract(t.payload_json,'$.creationSource')='server') AS serverCreated
+          FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p ON p.project_id=t.project_id
+          WHERE t.thread_id=${threadId} AND t.deleted_at IS NULL`.pipe(
+          Effect.mapError((cause) => toHostError("getThread", cause)),
+        );
+        return row ? { ...row, createdByServer: row.serverCreated === 1 } : null;
       }),
 
       launchThread: Effect.fn("botHostAdapter.launchThread")(function* (input) {
@@ -726,7 +783,30 @@ const layerBotServerHostLive = Layer.effect(
           .reverse()
           .find((message) => message.role === "assistant" && message.text.trim().length > 0);
 
+        const usage = yield* readRunUsage(threadId, runId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => toHostError("readRunUsage", cause)),
+        );
+        const taskId = runUserMessage?.scheduledTaskId;
+        const schedule =
+          taskId === undefined
+            ? []
+            : yield* sql<{
+                title: string;
+              }>`SELECT title FROM scheduled_tasks WHERE task_id=${taskId}`.pipe(
+                Effect.mapError((cause) => toHostError("readScheduleTitle", cause)),
+              );
         return {
+          activity: {
+            ...usage,
+            ordinal: run.ordinal,
+            requestedAt: DateTime.formatIso(run.requestedAt),
+            startedAt: run.startedAt && DateTime.formatIso(run.startedAt),
+            endedAt: run.completedAt && DateTime.formatIso(run.completedAt),
+            provider: run.providerInstanceId,
+            model: usage.reportedModel ?? run.modelSelection.model,
+            scheduledTaskTitle: schedule[0]?.title ?? null,
+          },
           threadId,
           runId: run.id,
           isLatestRun: latest.runs.every((candidate) => candidate.ordinal <= run.ordinal),
@@ -760,6 +840,47 @@ const layerBotServerHostLive = Layer.effect(
         return toHostThreadMessages(records.value.messages);
       }),
 
+      historicalLaunches: Effect.fn("botHostAdapter.historicalLaunches")(function* (homeIds) {
+        // A local MCP launch gives its thread and initial message the same command ID.
+        // A later send into an existing thread has a different message ID.
+        return yield* sql<{
+          threadId: string;
+          projectId: string;
+          senderId: string;
+        }>`SELECT t.thread_id AS threadId,t.project_id AS projectId,
+          json_extract(m.payload_json,'$.senderThreadId') AS senderId FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_projection_messages m ON m.message_id=t.thread_id AND m.thread_id=t.thread_id
+          WHERE json_extract(t.payload_json,'$.creationSource')='mcp' AND json_extract(t.payload_json,'$.createdBy')='agent'
+            AND json_extract(m.payload_json,'$.creationSource')='mcp' AND m.role='user' AND t.deleted_at IS NULL
+            AND json_extract(m.payload_json,'$.senderThreadId') IN (SELECT value FROM json_each(${encodeIds(homeIds)}))`.pipe(
+          Effect.mapError((cause) => toHostError("historicalLaunches", cause)),
+        );
+      }),
+      activityHistory: (projectIds, dispatchIds) =>
+        Stream.paginate({ threadId: "", ordinal: -1 }, (cursor) =>
+          sql<{
+            threadId: string;
+            removed: number;
+            runId: string | null;
+            status: string | null;
+            ordinal: number;
+          }>`
+          SELECT t.thread_id AS threadId,t.deleted_at IS NOT NULL AS removed,r.run_id AS runId,r.status,coalesce(r.ordinal,0) AS ordinal
+          FROM orchestration_v2_projection_threads t LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id=t.thread_id
+          WHERE (t.project_id IN (SELECT value FROM json_each(${encodeIds(projectIds)}))
+            OR t.thread_id IN (SELECT value FROM json_each(${encodeIds(dispatchIds)})))
+            AND (t.thread_id,coalesce(r.ordinal,0))>(${cursor.threadId},${cursor.ordinal})
+          ORDER BY t.thread_id,coalesce(r.ordinal,0) LIMIT 128`.pipe(
+            Effect.mapError((cause) => toHostError("activityHistory", cause)),
+            Effect.map(
+              (rows) =>
+                [
+                  rows.map((row) => ({ ...row, deleted: row.removed === 1 })),
+                  rows.length === 128 ? Option.some(rows[127]!) : Option.none(),
+                ] as const,
+            ),
+          ),
+        ),
       subscribeThreadEvents: () =>
         orchestrator.streamDomainEvents.pipe(
           Stream.mapError((cause) => toHostError("subscribeThreadEvents", cause)),

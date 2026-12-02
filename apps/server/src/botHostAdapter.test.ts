@@ -22,6 +22,7 @@ import {
   readBotSessionRows,
   readDeliveryMemoryContext,
   readRunStopSource,
+  readRunUsage,
   readSilentRunCandidates,
   toHostThreadMessages,
 } from "./botHostAdapter.ts";
@@ -34,6 +35,48 @@ const message = (fields: Record<string, unknown>) =>
   }) as unknown as OrchestrationV2ConversationMessage;
 
 describe("bot host adapter", () => {
+  it.effect("adds root provider turns once and preserves missing attempts and zero usage", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const attempt = (id: string) => sql`INSERT INTO orchestration_v2_projection_run_attempts
+        (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+        VALUES (${id},'thread','run',1,'root','replay','provider-thread','completed','{}')`;
+      yield* attempt("first");
+      expect(yield* readRunUsage("thread", "run")).toMatchObject({
+        tokenStatus: "unavailable",
+        inputTokens: null,
+      });
+      const turn = (
+        id: string,
+        providerThread: string,
+        ordinal: number,
+        input: number,
+        output: number,
+      ) => sql`INSERT INTO orchestration_v2_projection_provider_turns
+        (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,payload_json)
+        VALUES (${id},'thread',${providerThread},'node','first',${ordinal},'completed',
+          ${JSON.stringify({ model: "reported-model", turnTokenUsage: { usageStatus: "complete", inputTokens: input, outputTokens: output, cachedInputTokens: 0 } })})`;
+      yield* turn("initial", "provider-thread", 1, 0, 0);
+      yield* turn("native-child", "child", 1, 700, 800);
+      expect(yield* readRunUsage("thread", "run")).toMatchObject({
+        tokenStatus: "exact",
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: null,
+      });
+      yield* turn("continuation", "provider-thread", 2, 12, 3);
+      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+        (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+        VALUES ('second','thread','run',2,'root2','replay','provider-thread','failed','{}')`;
+      expect(yield* readRunUsage("thread", "run")).toMatchObject({
+        tokenStatus: "partial",
+        inputTokens: 12,
+        outputTokens: 3,
+        reportedModel: "reported-model",
+      });
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
   it("delivers a person's finished words without waiting for their provider to start", () => {
     const base = {
       type: "message.updated" as const,

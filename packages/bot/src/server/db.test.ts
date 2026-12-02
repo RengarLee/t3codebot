@@ -32,6 +32,63 @@ CREATE TABLE bot_memory_line_changes (scope_key TEXT NOT NULL, revision INTEGER 
 `;
 
 describe("bot sqlite store (bots.sqlite)", () => {
+  it.effect.each(["dev", "ledger preview"])("upgrades the %s migration 17", (source) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sqlitePath = path.join(yield* fs.makeTempDirectoryScoped(), "bots.sqlite");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* openBotStore(sqlitePath);
+          yield* store.upsertSessionReceipt("main", "old", {
+            status: "done",
+            outcome: "Before the merge.",
+            artifacts: [],
+          });
+          if (source === "dev") {
+            yield* store.bumpSkillReviewCursor("old", "main", "first-run");
+          } else {
+            yield* store.activity.registerDispatch("old", "main", "acme", "home");
+          }
+        }),
+      );
+      const legacy = new NodeSqlite.DatabaseSync(sqlitePath);
+      if (source === "dev") {
+        legacy.exec(`
+          DELETE FROM bot_schema_migrations WHERE version = 18;
+          DROP TABLE bot_activity_threads;
+          DROP TABLE bot_activity_runs;
+          DROP TABLE bot_dispatches;
+          ALTER TABLE bot_session_receipts DROP COLUMN structured;
+        `);
+      } else {
+        legacy.exec(`
+          DELETE FROM bot_schema_migrations WHERE version = 17;
+          UPDATE bot_schema_migrations SET version = 17 WHERE version = 18;
+          DROP TABLE bot_skill_review_counted_runs;
+        `);
+      }
+      legacy.close();
+
+      const upgraded = yield* openBotStore(sqlitePath);
+      expect(yield* upgraded.listSessionReceipts("main")).toMatchObject([
+        { threadId: "old", outcome: "Before the merge." },
+      ]);
+      if (source === "dev") {
+        expect(yield* upgraded.bumpSkillReviewCursor("old", "main", "first-run")).toBeNull();
+        yield* upgraded.activity.registerDispatch("old", "main", "acme", "home");
+      } else {
+        expect(yield* upgraded.bumpSkillReviewCursor("old", "main", "first-run")).toMatchObject({
+          pendingRuns: 1,
+        });
+      }
+      expect(yield* upgraded.activity.dispatchOwner("old")).toBe("main");
+      const reopened = yield* openBotStore(sqlitePath);
+      expect(yield* reopened.activity.dispatchOwner("old")).toBe("main");
+      expect(yield* reopened.bumpSkillReviewCursor("old", "main", "first-run")).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("keeps each bot's Home binding and latest session receipts apart", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -70,6 +127,9 @@ describe("bot sqlite store (bots.sqlite)", () => {
           status: "done",
           outcome: "Shipped.",
           artifacts: ["docs/report.md"],
+          domains: [],
+          skills: [],
+          hasStructuredReceipt: false,
         },
       ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

@@ -21,6 +21,7 @@ import {
   BOT_MEMORY_ROUTE,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
+  BotTicketsSnapshotSchema,
   BotSessionReceiptsResponseSchema,
   BotSessionsResponseSchema,
   type BotSessionsRequest,
@@ -160,9 +161,13 @@ export function fetchBotMemory(options?: BotApiClientOptions): Promise<BotMemory
 
 export function fetchBotReceipts(httpBaseUrl: string | null | undefined, signal: AbortSignal) {
   return Effect.runPromise(
-    HttpClient.get(buildBotUrl(BOT_SESSION_RECEIPTS_ROUTE, httpBaseUrl)).pipe(
+    HttpClient.get(buildBotUrl(`${BOT_SESSION_RECEIPTS_ROUTE}?tickets=1`, httpBaseUrl)).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(BotSessionReceiptsResponseSchema)),
+      Effect.flatMap(
+        HttpClientResponse.schemaBodyJson(
+          Schema.Union([BotTicketsSnapshotSchema, BotSessionReceiptsResponseSchema]),
+        ),
+      ),
       Effect.provide(botHttpLayer(httpBaseUrl)),
     ),
     { signal },

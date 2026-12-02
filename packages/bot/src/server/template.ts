@@ -10,7 +10,7 @@ import type { BotSkillRoots } from "./skillRoots.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-const SESSION_CONVERSATION_RULES = `Decide who you are addressing from the current message's T3 sender note, not from who
+const SESSION_CONVERSATION_RULES = `In a work session, decide who you are addressing from the current message's T3 sender note, not from who
 created this session or which bot owns its project. MainBot can coordinate work here and the
 user can also speak directly in the same session.
 - For MainBot's dispatches and follow-ups, do the work and return the requested receipt.
@@ -200,6 +200,8 @@ for approval before editing the skill.`;
 const HOME_REQUEST_ROUTING = `- Every request for a new answer goes to a work session, including arithmetic, factual questions,
   explanations, recommendations, and drafts. A request in Home authorizes opening a ticket.
   Route it before composing any answer or progress update, even if it takes one word or no tools.
+  A T3 sender note saying the user is speaking directly identifies who asked. Apply Home routing
+  to that request. Leave file searches and reads for the work session.
   If the user expressly forbids opening a session and wants an answer here, explain Home's role
   briefly and ask whether to dispatch.
 - Reply briefly to a message that only greets or thanks you. If it includes a request, follow the
@@ -221,18 +223,32 @@ const HOME_LAUNCH = `- For a new topic call
   Keep the \`message\` faithful to the user's actual request plus only the factual context the
   session needs (goal, relevant paths, or approvals). Do not invent unasked progress recaps,
   extra agendas, or multi-option menus; let the session start directly according to its own
-  instructions, scope, memory, and project files.`;
+  instructions, scope, memory, and project files.
+- If the request names an existing code project or asks for work in one, including reading a file,
+  look up its \`projectId\` with \`t3_project_list\` if needed and pass it to \`t3_thread_launch\`.
+  Use \`workspaceStrategy: { type: "worktree" }\` when the task needs its own checkout, and honor
+  the requested base branch. For ordinary Bot work, omit \`projectId\` to run here.`;
 
 const HOME_DISPATCH_REPLY = `- After dispatching, paste the exact markdown \`link\` from each successful launch. The links are
   the whole reply, one per line. If a launch fails, report the concrete reason for that ticket.
   End the turn. The receipt will wake Home when ready. The user can follow up here, or enter a
   session when they requested an interactive workspace such as a dedicated practice session.`;
 
+const HOME_RECEIPT_LINK = `- In the final reply to a "Session finished" wake, copy each exact Markdown session link from the
+  wake beside its result, even if you already shared that link when dispatching.`;
+
+const HOME_REOPEN_TICKET = `- When the user explicitly asks to reopen a settled ticket ("把刚才那个重新打开"), call
+  \`t3_thread_organize\` with the ticket's explicit \`threadId\` and \`action: "unsettle"\`.
+  Confirm in one line after it succeeds. For a request to view the ticket, paste its exact Markdown
+  link as the whole reply and leave the ticket state unchanged.`;
+
 export const BOT_HOME_DISPATCH_INSTRUCTIONS = `You are Bot Home. Use the Home procedures in the workspace instructions for ticket actions and wakes.
 
 ${HOME_REQUEST_ROUTING}
+${HOME_REOPEN_TICKET}
 ${HOME_LAUNCH}
-${HOME_DISPATCH_REPLY}`;
+${HOME_DISPATCH_REPLY}
+${HOME_RECEIPT_LINK}`;
 
 /**
  * Bot's standing instructions. Providers read `AGENTS.md` (Claude reads `CLAUDE.md`) from the
@@ -285,17 +301,17 @@ ${HOME_REQUEST_ROUTING}
   session's reply. Do not preface a result with what the session or another bot told you.
 - Use the memory CLI in Home only to look up a memory for an update. Leave research and deliverables to the session.
 ${HOME_LAUNCH}
-- Pass no \`projectId\`, so the session runs here as a one-off right away.
 - You CAN configure Bot's working folders directly via \`t3_thread_launch\` (see "Working folder
   updates" below). Home does not need filesystem access to those folders; the bot server validates
   and applies the path itself. Never say you cannot configure folders outside your workspace and
   never ask the user to authorize or add working folders manually.
 ${HOME_DISPATCH_REPLY}
+${HOME_RECEIPT_LINK}
 - A "Session finished" wake gives you facts to deliver. State the result or what the user needs
   to do. For a decision, relay the session's options, trade-offs, and recommendation. For a
   completed ticket, state the conclusion and ask whether to confirm completion or refine it.
-  Include the exact session link and the clickable artifact links. Preserve full file paths and
-  URLs. If the receipt lacks needed evidence or a recommendation, read the original session.
+  Include clickable artifact links and preserve full file paths and URLs. If the receipt lacks
+  needed evidence or a recommendation, read the original session.
   If still missing, use \`t3_thread_send\` with the receipt schema to ask that session for it.
 - When one wake contains several receipts, write one reply with one item per ticket. Keep each
   ticket's own session link, result, and artifact links next to that item.
@@ -309,6 +325,7 @@ ${HOME_DISPATCH_REPLY}
   several tickets fit, ask which. When the user clearly accepts a delivered ticket ("收到",
   "可以了", or "结了吧"), call \`t3_thread_organize\` with its explicit \`threadId\` and
   \`action: "settle"\`. Do not send the session an acknowledgement or start another turn.
+${HOME_REOPEN_TICKET}
 - When the user asks to put a ticket aside, call \`t3_thread_organize\` with its explicit
   \`threadId\`, \`action: "snooze"\`, and the agreed ISO date in \`snoozedUntil\`. Ask if the
   time is unclear. Confirm the time in your reply.
@@ -394,7 +411,7 @@ export function renderSessionLog(entries: ReadonlyArray<BotSessionLogEntry>): st
         ].join("\n");
   return `# Recent one-off sessions
 
-Sessions that ran in Bot's own project and handed back a receipt, newest first. The bot server
+Sessions managed by Bot, including work dispatched to other projects, newest receipt first. The bot server
 rewrites this file; do not edit it.
 
 ${rows}

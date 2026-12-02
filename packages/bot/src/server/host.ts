@@ -52,6 +52,10 @@ export interface BotHostThreadInfo {
   readonly projectId: string;
   readonly title: string;
   readonly createdByServer?: boolean;
+  readonly projectTitle?: string | null;
+  readonly branch?: string | null;
+  readonly createdAt?: string;
+  readonly settledAt?: string | null;
 }
 
 export interface BotHostLaunchThreadInput {
@@ -105,6 +109,20 @@ export interface BotHostThreadRunResult {
   readonly threadId: string;
   readonly runId: string;
   readonly isLatestRun: boolean;
+  readonly activity?: {
+    readonly ordinal: number;
+    readonly startedAt: string | null;
+    readonly endedAt: string | null;
+    readonly requestedAt: string;
+    readonly provider: string;
+    readonly model: string;
+    readonly scheduledTaskTitle: string | null;
+    readonly inputTokens: number | null;
+    readonly outputTokens: number | null;
+    readonly cacheReadTokens: number | null;
+    readonly cacheWriteTokens: number | null;
+    readonly tokenStatus: "exact" | "partial" | "unavailable";
+  };
   readonly status: string | null;
   /** An external stop takes precedence if it races the silence detector's stop. */
   readonly stopSource?: "external" | "silence" | undefined;
@@ -135,6 +153,13 @@ export interface BotDeliveryMemoryContext {
   }>;
 }
 
+export interface BotActivityHistoryRow {
+  readonly threadId: string;
+  readonly deleted: boolean;
+  readonly runId: string | null;
+  readonly status: string | null;
+}
+
 export type BotHostThreadLifecycleEvent =
   | {
       readonly type: "user_message";
@@ -146,6 +171,7 @@ export type BotHostThreadLifecycleEvent =
       readonly type: "thread_changed";
       readonly threadId: string;
       readonly projectId: string;
+      readonly deleted?: boolean;
       readonly change: "created" | "metadata" | "snoozed" | "unsnoozed" | "disposition";
       readonly snoozedUntil: string | null;
       readonly occurredAt: string;
@@ -154,7 +180,21 @@ export type BotHostThreadLifecycleEvent =
       readonly type: "run_status";
       readonly threadId: string;
       readonly runId: string;
-      readonly status: "running" | "waiting" | "completed" | "failed" | "interrupted" | "cancelled";
+      readonly status:
+        | "queued"
+        | "preparing"
+        | "starting"
+        | "running"
+        | "waiting"
+        | "completed"
+        | "failed"
+        | "interrupted"
+        | "cancelled";
+    }
+  | {
+      readonly type: "run_usage";
+      readonly threadId: string;
+      readonly runId: string;
     }
   | {
       readonly type: "run_output";
@@ -177,12 +217,19 @@ export type BotHostThreadLifecycleEvent =
 export interface BotHostOrchestrationShape {
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readSessions: (
-    input: BotSessionsRequest & { readonly projectIds: ReadonlyArray<string> },
+    input: BotSessionsRequest & {
+      readonly projectIds: ReadonlyArray<string>;
+      readonly dispatches?: ReadonlyArray<{ threadId: string; parentId: string }>;
+    },
   ) => Effect.Effect<BotSessionsResponse, BotHostError>;
-  readonly readOpenSessions: (projectIds: ReadonlyArray<string>) => Effect.Effect<
+  readonly readOpenSessions: (
+    projectIds: ReadonlyArray<string>,
+    crossThreadIds?: ReadonlyArray<string>,
+  ) => Effect.Effect<
     ReadonlyArray<{
       readonly threadId: string;
       readonly title: string;
+      readonly projectId?: string;
       readonly updatedAt: string;
       readonly snoozedUntil: string | null;
       readonly runId: string | null;
@@ -219,6 +266,7 @@ export interface BotHostOrchestrationShape {
   readonly findSilentRuns: (input: {
     readonly projectIds: ReadonlyArray<string>;
     readonly inactiveBefore: string;
+    readonly crossThreadIds?: ReadonlyArray<string>;
   }) => Effect.Effect<
     ReadonlyArray<{
       readonly threadId: string;
@@ -248,6 +296,16 @@ export interface BotHostOrchestrationShape {
     homeThreadId: string,
     afterOrdinal: number,
   ) => Effect.Effect<BotDeliveryMemoryContext | null, BotHostError>;
+  readonly historicalLaunches?: (
+    homeIds: readonly string[],
+  ) => Effect.Effect<
+    ReadonlyArray<{ threadId: string; projectId: string; senderId: string }>,
+    BotHostError
+  >;
+  readonly activityHistory?: (
+    projectIds: readonly string[],
+    dispatchIds: readonly string[],
+  ) => Stream.Stream<BotActivityHistoryRow, BotHostError>;
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 
