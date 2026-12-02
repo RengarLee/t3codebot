@@ -104,7 +104,7 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 78,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
   "apps/server/package.json": 6,
-  "apps/server/src/server.ts": 11,
+  "apps/server/src/server.ts": 10,
   // Let Bot Home reserve a cross-project launch before its native events are published.
   "apps/server/src/mcp/toolkits/project/handlers.ts": 10,
   "apps/mobile/src/features/settings/environment-maintenance.test.ts": 10,

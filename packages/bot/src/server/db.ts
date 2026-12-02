@@ -310,11 +310,10 @@ export const prepareBotLaunch = Effect.fn("bot.prepareLaunch")(function* (
   if (callerId === undefined) return input;
   const store = yield* Effect.serviceOption(BotStore);
   if (store._tag === "None") return input;
-  const homes = yield* store.value.getHomesByBot();
-  const owner = [...homes].find(([, home]) => home.homeThreadId === callerId);
-  if (!owner) return input;
-  if (owner[1].projectId !== projectId) {
-    yield* store.value.activity.registerDispatch(threadId, owner[0], projectId, callerId);
+  const home = yield* store.value.getHome(MAIN_BOT_ID);
+  if (home?.homeThreadId !== callerId) return input;
+  if (home.projectId !== projectId) {
+    yield* store.value.activity.registerDispatch(threadId, MAIN_BOT_ID, projectId, callerId);
   }
   if (!input.message?.trim()) return input;
   return {

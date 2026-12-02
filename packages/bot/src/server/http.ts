@@ -19,6 +19,7 @@ import {
   BOT_ACTIVITY_ROUTE,
   BotActivityRequestSchema,
   BotActivityPageSchema,
+  BotTicketsSnapshotSchema,
   BOT_MEMORY_COMMANDS,
   BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
@@ -127,6 +128,9 @@ const isLegacyMemoryTallyRequest = Schema.is(
 );
 const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
 const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
+const encodeTicketsSnapshot = Schema.encodeEffect(BotTicketsSnapshotSchema);
+const decodeActivityRequest = Schema.decodeUnknownEffect(BotActivityRequestSchema);
+const encodeActivityPage = Schema.encodeEffect(BotActivityPageSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -307,23 +311,30 @@ export const botHttpRoutesLayer = Layer.unwrap(
       Effect.gen(function* () {
         if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
         const { threads, receipts } = yield* readOpenSnapshot(homeDeps);
-        const encoded = yield* encodeReceiptsResponse(
-          receipts.map(({ receivedAt, ...receipt }) => ({
-            ...receipt,
-            threadId: ThreadId.make(receipt.threadId),
-            updatedAt: receivedAt,
-          })),
-        );
+        const receiptViews = receipts.map(({ receivedAt, ...receipt }) => ({
+          ...receipt,
+          threadId: ThreadId.make(receipt.threadId),
+          updatedAt: receivedAt,
+        }));
         const request = yield* HttpServerRequest.HttpServerRequest;
+        if (!new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")) {
+          return jsonOk(yield* encodeReceiptsResponse(receiptViews));
+        }
+        const recentlySettled = yield* store.activity.recentSettledDispatches(MAIN_BOT_ID);
+        const tickets = new Map(
+          recentlySettled.map((thread) => [thread.threadId, thread.projectId]),
+        );
+        for (const { threadId, projectId } of threads) {
+          if (projectId) tickets.set(threadId, projectId);
+        }
         return jsonOk(
-          new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")
-            ? {
-                receipts: encoded,
-                tickets: threads.flatMap((t) =>
-                  t.projectId ? [{ threadId: t.threadId, projectId: t.projectId }] : [],
-                ),
-              }
-            : encoded,
+          yield* encodeTicketsSnapshot({
+            receipts: receiptViews,
+            tickets: [...tickets].map(([threadId, projectId]) => ({
+              threadId: ThreadId.make(threadId),
+              projectId,
+            })),
+          }),
         );
       }).pipe(
         Effect.catchTags({
@@ -340,14 +351,12 @@ export const botHttpRoutesLayer = Layer.unwrap(
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const input = yield* request.json.pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(BotActivityRequestSchema)),
+          Effect.flatMap(decodeActivityRequest),
           Effect.option,
         );
         if (input._tag === "None") return jsonError("Invalid activity query.");
         return jsonOk(
-          yield* store.activity
-            .list(input.value)
-            .pipe(Effect.flatMap(Schema.encodeEffect(BotActivityPageSchema))),
+          yield* store.activity.list(input.value).pipe(Effect.flatMap(encodeActivityPage)),
         );
       }).pipe(
         Effect.catchTags({

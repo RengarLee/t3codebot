@@ -21,7 +21,7 @@ import {
   BOT_MEMORY_ROUTE,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
-  BotOpenTicketsSchema,
+  BotTicketsSnapshotSchema,
   BotSessionReceiptsResponseSchema,
   BotSessionsResponseSchema,
   type BotSessionsRequest,
@@ -165,7 +165,7 @@ export function fetchBotReceipts(httpBaseUrl: string | null | undefined, signal:
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap(
         HttpClientResponse.schemaBodyJson(
-          Schema.Union([BotOpenTicketsSchema, BotSessionReceiptsResponseSchema]),
+          Schema.Union([BotTicketsSnapshotSchema, BotSessionReceiptsResponseSchema]),
         ),
       ),
       Effect.provide(botHttpLayer(httpBaseUrl)),

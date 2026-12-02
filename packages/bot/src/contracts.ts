@@ -284,7 +284,7 @@ export const BotSessionReceiptViewSchema = Schema.Struct({
 export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
 export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
 
-export const BotOpenTicketsSchema = Schema.Struct({
+export const BotTicketsSnapshotSchema = Schema.Struct({
   tickets: Schema.Array(Schema.Struct({ threadId: ThreadId, projectId: Schema.String })),
   receipts: BotSessionReceiptsResponseSchema,
 });

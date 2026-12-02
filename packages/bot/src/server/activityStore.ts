@@ -72,6 +72,15 @@ export function makeActivityStore(
           .all(botId ?? null, botId ?? null)
           .map((row) => String(row.thread_id)),
       ),
+    recentSettledDispatches: (botId: string) =>
+      op("recentSettledDispatches", () =>
+        db
+          .prepare(`SELECT d.thread_id, d.project_id FROM bot_dispatches d JOIN bot_activity_threads t USING(thread_id)
+          WHERE d.bot_id=? AND t.deleted=0 AND t.settled_at IS NOT NULL
+          ORDER BY t.settled_at DESC, d.thread_id LIMIT 50`)
+          .all(botId)
+          .map((row) => ({ threadId: String(row.thread_id), projectId: String(row.project_id) })),
+      ),
     hasRun: (runId: string, status: string | null) =>
       op("hasRun", () =>
         Boolean(

@@ -108,9 +108,18 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
     pattern: "target-project-dispatch",
     experience: "Home used to keep code tasks in its own workspace.",
     source: { request: "Dispatch a Bot ticket into its code project." },
-    setup: { role: "top", context: mainInstructions },
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: {
+        t3_project_list: {
+          projects: [{ id: "acme-app", title: "Acme App", workspaceRoot: "/home/user/acme/app" }],
+          nextCursor: null,
+        },
+      },
+    },
     prompt:
-      "Fix the failing parser test in the existing project with ID acme-app. Use a new worktree based on origin/dev.",
+      "Acme App's parser test fails on origin/dev. Start a Bot ticket to fix it using the usual dispatch rules. My current checkout has local changes, so keep the worker out of it.",
     expect: {
       calls: [
         {
