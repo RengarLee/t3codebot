@@ -146,7 +146,12 @@ import * as NodeCrypto from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Predicate from "effect/Predicate";
 import * as Clock from "effect/Clock";
-import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
+import {
+  BOT_HOME_CLAUDE_TOOLS,
+  BOT_HOME_MCP_EXPOSURE,
+  BotToolGuardRegistry,
+  claudeHomeResumeHook,
+} from "@t3tools/bot/server/banGuard";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -2649,22 +2654,7 @@ export function makeClaudeQueryOptions(input: {
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
-  const botInstructions = input.botThreadInstructions;
-  // Claude keeps the original system prompt when it resumes an existing session.
-  let botInstructionsPending = true;
-  const onBotPrompt: HookCallback | undefined =
-    input.resume && botInstructions
-      ? async () => {
-          if (!botInstructionsPending) return {};
-          botInstructionsPending = false;
-          return {
-            hookSpecificOutput: {
-              hookEventName: "UserPromptSubmit",
-              additionalContext: botInstructions,
-            },
-          };
-        }
-      : undefined;
+  const onBotPrompt = input.resume ? claudeHomeResumeHook(input.botThreadInstructions) : undefined;
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -2731,7 +2721,7 @@ export function makeClaudeQueryOptions(input: {
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
                 : "")),
-        input.resume ? undefined : botInstructions,
+        input.resume ? undefined : input.botThreadInstructions,
         ...launchAppendSystemPrompt,
       ]
         .filter(Boolean)
@@ -2745,7 +2735,6 @@ export function makeClaudeQueryOptions(input: {
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
             ...(onBotPrompt === undefined ? {} : { UserPromptSubmit: [{ hooks: [onBotPrompt] }] }),
-            // PreToolUse runs before permission checks, so a deny holds in bypassPermissions too.
             ...(input.onPreToolUse === undefined
               ? {}
               : { PreToolUse: [{ hooks: [input.onPreToolUse] }] }),
@@ -2885,6 +2874,7 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
+  readonly botHome?: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
@@ -2903,8 +2893,12 @@ export function claudeMcpQueryOverrides(input: {
       [CLAUDE_T3_MCP_SERVER]: {
         type: "http",
         url: session.endpoint,
+        ...(input.botHome ? { alwaysLoad: true } : {}),
         headers: {
           Authorization: session.authorizationHeader,
+          ...(input.botHome
+            ? { [McpProviderSession.MCP_TOOL_EXPOSURE_HEADER]: BOT_HOME_MCP_EXPOSURE }
+            : {}),
         },
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
@@ -13626,8 +13620,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 provider: CLAUDE_PROVIDER,
               }),
             );
+          const botThreadInstructions = yield* botToolGuards.threadInstructions(turnInput.threadId);
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
+            botHome: botThreadInstructions !== "",
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
             ...(queryPolicy.allowedTools === undefined
@@ -13836,7 +13832,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : undefined,
               shouldResume,
             ),
-            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            tools:
+              queryPolicy.tools ??
+              (botThreadInstructions ? BOT_HOME_CLAUDE_TOOLS : CLAUDE_CODE_PRESET_TOOLS),
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),
@@ -13855,7 +13853,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onElicitation,
             onStop,
             onPreToolUse,
-            botThreadInstructions: yield* botToolGuards.threadInstructions(turnInput.threadId),
+            botThreadInstructions,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),

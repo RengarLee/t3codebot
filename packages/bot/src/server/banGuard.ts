@@ -40,6 +40,43 @@ const isFileInput = Schema.is(Schema.Struct({ file_path: Schema.String }));
 const isCommandInput = Schema.is(Schema.Struct({ command: Schema.String }));
 const isSkillName = Schema.is(SkillNameSchema);
 
+export const BOT_HOME_MCP_EXPOSURE = "bot-home";
+export const BOT_HOME_CLAUDE_TOOLS = [
+  "Read",
+  "Edit",
+  "Write",
+  "Bash",
+  "PowerShell",
+  "ToolSearch",
+] as const;
+export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "t3_project_list",
+  "t3_project_read",
+  "t3_thread_launch",
+  "t3_thread_read",
+  "t3_thread_send",
+  "t3_thread_organize",
+  "schedule_task",
+  "list_scheduled_tasks",
+  "delete_scheduled_task",
+]);
+
+export function claudeHomeResumeHook(instructions: string | undefined) {
+  if (!instructions) return undefined;
+  // Claude retains the original system prompt on resume. Supply Home rules on the first prompt.
+  let pending = true;
+  return async () => {
+    if (!pending) return {};
+    pending = false;
+    return {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit" as const,
+        additionalContext: instructions,
+      },
+    };
+  };
+}
+
 export function makeHomeToolPolicy(
   path: Path.Path,
   workspace: string,
@@ -75,15 +112,7 @@ export function makeHomeToolPolicy(
   const allowed = new Map<string, true | ((input: unknown) => boolean)>([
     ["ToolSearch", true],
     ["mcp__t3-code__tool_search", true],
-    ["mcp__t3-code__t3_project_list", true],
-    ["mcp__t3-code__t3_project_read", true],
-    ["mcp__t3-code__t3_thread_launch", true],
-    ["mcp__t3-code__t3_thread_read", true],
-    ["mcp__t3-code__t3_thread_send", true],
-    ["mcp__t3-code__t3_thread_organize", true],
-    ["mcp__t3-code__schedule_task", true],
-    ["mcp__t3-code__list_scheduled_tasks", true],
-    ["mcp__t3-code__delete_scheduled_task", true],
+    ...Array.from(BOT_HOME_MCP_TOOLS, (name) => [`mcp__t3-code__${name}`, true] as const),
     [
       "Read",
       (input) => {
@@ -211,7 +240,7 @@ export function makeBotToolGuardRegistry(
         toolName: typeof hookInput.tool_name === "string" ? hookInput.tool_name : "",
         toolInput: hookInput.tool_input,
       }).pipe(
-        // {} rather than "allow", which would skip T3's own permission prompts.
+        // PreToolUse can deny calls even in bypass mode. An empty result keeps T3's prompts.
         Effect.map((denial): ClaudePreToolUseOutput =>
           denial === null
             ? {}

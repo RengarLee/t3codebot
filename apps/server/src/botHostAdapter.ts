@@ -9,7 +9,11 @@ import {
   type BotHostThreadMessage,
 } from "@t3tools/bot/server/host";
 export { botStoreLayer } from "@t3tools/bot/server/db";
-import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
+import {
+  BOT_HOME_MCP_EXPOSURE,
+  BOT_HOME_MCP_TOOLS,
+  BotToolGuardRegistry,
+} from "@t3tools/bot/server/banGuard";
 import { getRetiredBotProjectIds } from "@t3tools/bot/server/db";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
 import {
@@ -28,6 +32,9 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+// oxlint-disable-next-line t3code/no-raw-mcp-registration -- Adds visibility to existing MCP registrations.
+import * as McpServer from "effect/ai/McpServer";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -49,6 +56,7 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerConfig from "./config.ts";
+import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
 import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
 import { layerEventSink } from "./orchestration-v2/runtimeLayer.ts";
@@ -1043,4 +1051,18 @@ export const botServerRoutesLayer = botHttpRoutesLayer.pipe(
   Layer.provide(layerEventSink),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(ProjectStoreV2.layer),
+);
+
+export const botMcpServerLayer = McpHttpServer.layer.pipe(
+  Layer.provide(
+    McpServer.visibility(
+      ({ method, target, headers }) =>
+        Effect.succeed(
+          method !== "tools/list" ||
+            headers[MCP_TOOL_EXPOSURE_HEADER] !== BOT_HOME_MCP_EXPOSURE ||
+            BOT_HOME_MCP_TOOLS.has(target),
+        ),
+      { global: true },
+    ).pipe(Layer.provide(McpServer.McpServer.layer)),
+  ),
 );
