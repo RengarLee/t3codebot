@@ -44,6 +44,7 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
+import { makeHomeToolPolicy } from "./banGuard.ts";
 import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
 import { BotStore, openBotStore, type BotHome } from "./db.ts";
@@ -57,12 +58,13 @@ import { readOpenSnapshot, writeOpenSessionLedger } from "./openSessions.ts";
 import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
-import { writeMemoryCli } from "./memoryCli.ts";
+import { MEMORY_CLI_PATH, writeMemoryCli } from "./memoryCli.ts";
 import { exportMemory } from "./memoryExport.ts";
 import { importLegacyMemory } from "./memoryImport.ts";
 import { makeDream } from "./dream.ts";
 import { runMemoryCommand } from "./memoryCommands.ts";
 import { makeSkillReview } from "./skillReview.ts";
+import { botSkillRoots } from "./skillRoots.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 import { BOT_HOME_DISPATCH_INSTRUCTIONS } from "./template.ts";
@@ -141,7 +143,10 @@ export const botHttpRoutesLayer = Layer.unwrap(
   Effect.gen(function* () {
     const host = yield* BotServerHost;
     const { stateDir } = host;
+    const path = yield* Path.Path;
     const paths = yield* resolveBotStoragePaths(stateDir);
+    const mainBotPath = path.join(paths.directory, MAIN_BOT_ID);
+    const workspace = path.join(mainBotPath, "workspace");
     const sharedStore = yield* Effect.serviceOption(BotStore);
     const store =
       sharedStore._tag === "Some" ? sharedStore.value : yield* openBotStore(paths.sqlitePath);
@@ -175,8 +180,24 @@ export const botHttpRoutesLayer = Layer.unwrap(
             ),
           });
     if (bans !== null) {
+      const checkHomeTool = makeHomeToolPolicy(
+        path,
+        workspace,
+        botSkillRoots(path, { id: MAIN_BOT_ID, path: mainBotPath }),
+        MEMORY_CLI_PATH,
+      );
       yield* host.registerToolGuard(
-        (input) => bans.checkBotPermission(input).pipe(Effect.orDie),
+        (input) =>
+          Effect.gen(function* () {
+            if (input.toolName !== undefined) {
+              const home = yield* store.getHome(MAIN_BOT_ID);
+              if (home?.homeThreadId === input.threadId) {
+                const denial = checkHomeTool(input.toolName, input.toolInput);
+                if (denial !== null) return denial;
+              }
+            }
+            return yield* bans.checkBotPermission(input);
+          }).pipe(Effect.orDie),
         (threadId) =>
           store.getHome(MAIN_BOT_ID).pipe(
             Effect.map((home) =>
@@ -196,8 +217,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
     yield* exportMemory({ stateDir, store }, "all").pipe(
       Effect.catchCause((cause) => Effect.logWarning("bot memory export failed", { cause })),
     );
-    const path = yield* Path.Path;
-    yield* writeMemoryCli(path.join(paths.directory, MAIN_BOT_ID, "workspace")).pipe(
+    yield* writeMemoryCli(workspace).pipe(
       Effect.catchCause((cause) => Effect.logWarning("bot memory CLI write failed", { cause })),
     );
 

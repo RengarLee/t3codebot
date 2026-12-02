@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 
 import {
@@ -23,6 +24,7 @@ import {
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
+import { makeBotToolGuardRegistry } from "./banGuard.ts";
 import { getRetiredBotProjectIds, openBotStore } from "./db.ts";
 import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
@@ -185,6 +187,92 @@ describe("bot server module", () => {
       expect(listed.bots.map((bot) => bot.id)).toEqual([MAIN_BOT_ID]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
+
+  it.effect("limits Claude Home to the tools its dispatch and administration rules need", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const { directory, sqlitePath } = yield* resolveBotStoragePaths(stateDir);
+      const store = yield* openBotStore(sqlitePath);
+      const projectId = "bot-project";
+      const threadId = "home-thread";
+      yield* store.upsertHome(MAIN_BOT_ID, { projectId, homeThreadId: threadId });
+
+      const registry = makeBotToolGuardRegistry("strict");
+      const routes = botHttpRoutesLayer.pipe(
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize: () => Effect.void,
+            readHomeBanEvidence: () => Effect.succeed({ cursor: 0, messages: [] }),
+            registerToolGuard: registry.register,
+            postNotice: () => Effect.void,
+            orchestration: {
+              isThreadBusy: () => Effect.succeed(false),
+              readOpenSessions: () => Effect.succeed([]),
+              readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
+              ensureProject: () => Effect.succeed({ projectId }),
+              syncProjectFolders: () => Effect.void,
+              updateProjectTitle: () => Effect.void,
+              getThread: () => Effect.succeed({ threadId, projectId, title: "Home" }),
+              launchThread: () => Effect.die("unused"),
+              sendMessage: () => Effect.die("unused"),
+              settleThread: () => Effect.die("unused"),
+              findSilentRuns: () => Effect.succeed([]),
+              interruptRun: () => Effect.die("unused"),
+              readRunResult: () => Effect.succeed(null),
+              readThreadMessages: () => Effect.succeed(null),
+              readDeliveryMemoryContext: () => Effect.succeed(null),
+              subscribeThreadEvents: () => Stream.empty,
+            },
+          }),
+        ),
+        Layer.provide(nodeLayer),
+      );
+      const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+      const web = yield* Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+        ({ dispose }) => Effect.promise(() => dispose()),
+      );
+      const ready = yield* Effect.promise(() =>
+        web.handler(new Request(`http://localhost${BOT_HEALTH_ROUTE}`), services),
+      );
+      expect(ready.status).toBe(200);
+
+      const hook = (tool_name: string, tool_input: unknown, id = threadId) =>
+        registry.claudePreToolUse(
+          { hook_event_name: "PreToolUse", tool_name, tool_input },
+          { threadId: id, projectId, provider: "claudeAgent" },
+        );
+      const ledger = path.join(directory, MAIN_BOT_ID, "workspace", "OPEN_SESSIONS.md");
+      const word = path.join(stateDir, "code-project", "word.txt");
+      expect(yield* hook("Read", { file_path: ledger })).toEqual({});
+      expect(yield* hook("Read", { file_path: "./OPEN_SESSIONS.md" })).toEqual({});
+      expect(yield* hook("mcp__t3-code__t3_thread_launch", { title: "Read word.txt" })).toEqual({});
+      expect(yield* hook("Bash", { command: 'node .bot/memory.mjs search "生日 祝福"' })).toEqual(
+        {},
+      );
+      expect(yield* hook("Read", { file_path: word }, "work-thread")).toEqual({});
+      expect(yield* registry.admitTurn({ threadId, projectId, provider: "codex" })).toBeNull();
+
+      for (const result of yield* Effect.all([
+        hook("Read", { file_path: word }),
+        hook("Read", { file_path: path.join(stateDir, "code-project", "OPEN_SESSIONS.md") }),
+        hook("Grep", { path: stateDir, pattern: "word" }),
+        hook("Edit", { file_path: ledger }),
+        hook("Bash", { command: "node .bot/memory.mjs show f1 && cat word.txt" }),
+      ])) {
+        expect(result).toMatchObject({
+          hookSpecificOutput: {
+            permissionDecision: "deny",
+            permissionDecisionReason: expect.stringContaining("t3_thread_launch"),
+          },
+        });
+      }
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("refuses bot routes without a credential that grants the access", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
