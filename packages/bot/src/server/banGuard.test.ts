@@ -50,6 +50,23 @@ describe("bot tool guard registry", () => {
     }),
   );
 
+  it.effect("supplies thread instructions while the bot is mounted", () =>
+    Effect.gen(function* () {
+      const registry = makeBotToolGuardRegistry("strict");
+      const scope = yield* Scope.make();
+      yield* registry
+        .register(
+          () => Effect.succeed(null),
+          (threadId) => Effect.succeed(threadId === "home" ? "Home instructions" : ""),
+        )
+        .pipe(Scope.provide(scope));
+      assert.equal(yield* registry.threadInstructions("home"), "Home instructions");
+      assert.equal(yield* registry.threadInstructions("work"), "");
+      yield* Scope.close(scope, Exit.void);
+      assert.equal(yield* registry.threadInstructions("home"), "");
+    }),
+  );
+
   it.effect("passes everything through until a guard registers", () =>
     Effect.gen(function* () {
       const registry = makeBotToolGuardRegistry("pass-through");

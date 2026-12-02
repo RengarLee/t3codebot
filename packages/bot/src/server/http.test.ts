@@ -176,8 +176,10 @@ describe("bot server module", () => {
         "@AGENTS.md\n",
       );
 
+      yield* fs.writeFileString(instructionsPath, "# Bot\n\nIf no tool is needed, just answer.\n");
       const again = yield* ensureMainBotInStateDir(stateDir, store);
       expect(again.path).toBe(main.path);
+      expect(yield* fs.readFileString(instructionsPath)).toBe(initialInstructions);
 
       const listed = yield* listStateDirBots(stateDir);
       expect(listed.bots.map((bot) => bot.id)).toEqual([MAIN_BOT_ID]);
