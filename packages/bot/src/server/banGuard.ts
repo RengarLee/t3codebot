@@ -3,8 +3,13 @@ import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+
+import { SkillNameSchema } from "../contracts.ts";
 import { guardUnavailableMessage } from "./banMessages.ts";
+import type { BotSkillRoots } from "./skillRoots.ts";
 
 export interface BotToolGuardInput {
   readonly threadId: string;
@@ -28,6 +33,86 @@ export const INTERCEPTED_PROVIDERS: ReadonlySet<string> = new Set(["claudeAgent"
 export const BOT_BAN_SIGNAL = "bot-ban";
 
 export const GUARD_UNAVAILABLE_MESSAGE = guardUnavailableMessage();
+
+const HOME_TOOL_DENIAL =
+  "Bot Home routes work to sessions. Use t3_thread_launch to send this request to a work session.";
+const isFileInput = Schema.is(Schema.Struct({ file_path: Schema.String }));
+const isCommandInput = Schema.is(Schema.Struct({ command: Schema.String }));
+const isSkillName = Schema.is(SkillNameSchema);
+
+export function makeHomeToolPolicy(
+  path: Path.Path,
+  workspace: string,
+  skills: BotSkillRoots,
+  memoryCliPath: string,
+) {
+  const skillRoots = [skills.sharedDir, skills.ownDir];
+  const ledger = path.join(workspace, "OPEN_SESSIONS.md");
+  const isSkillFile = (file: string) =>
+    skillRoots.some((root) => {
+      const [name, basename, ...rest] = path.relative(root, file).split(path.sep);
+      return basename === "SKILL.md" && rest.length === 0 && isSkillName(name);
+    });
+  const isSkillInboxEntry = (file: string) =>
+    skillRoots.some((root) =>
+      /^\.inbox[/\\][\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.json$/i.test(
+        path.relative(root, file),
+      ),
+    );
+  const allowMemoryLookup = (input: unknown) => {
+    if (!isCommandInput(input)) return false;
+    const [, script, action, args = ""] =
+      /^node +(\S+) +(search|show)(.+)$/u.exec(input.command) ?? [];
+    if (script !== memoryCliPath && script !== `./${memoryCliPath}`) return false;
+    return action === "show"
+      ? /^(?: +[fnbr]\d+)+$/u.test(args)
+      : /^(?: +(?:[\p{L}\p{N}\p{M}_.:/,-]+|"[\p{L}\p{N}\p{M}_.:/, -]+"|'[\p{L}\p{N}\p{M}_.:/, -]+'))+$/u.test(
+          args,
+        );
+  };
+
+  // Keep this in sync with the Home procedures in template.ts.
+  const allowed = new Map<string, true | ((input: unknown) => boolean)>([
+    ["ToolSearch", true],
+    ["mcp__t3-code__tool_search", true],
+    ["mcp__t3-code__t3_project_list", true],
+    ["mcp__t3-code__t3_project_read", true],
+    ["mcp__t3-code__t3_thread_launch", true],
+    ["mcp__t3-code__t3_thread_read", true],
+    ["mcp__t3-code__t3_thread_send", true],
+    ["mcp__t3-code__t3_thread_organize", true],
+    ["mcp__t3-code__schedule_task", true],
+    ["mcp__t3-code__list_scheduled_tasks", true],
+    ["mcp__t3-code__delete_scheduled_task", true],
+    [
+      "Read",
+      (input) => {
+        if (!isFileInput(input)) return false;
+        const file = path.resolve(workspace, input.file_path);
+        return path.relative(ledger, file) === "" || isSkillFile(file);
+      },
+    ],
+    [
+      "Edit",
+      (input) => isFileInput(input) && isSkillFile(path.resolve(workspace, input.file_path)),
+    ],
+    [
+      "Write",
+      (input) => {
+        if (!isFileInput(input)) return false;
+        const file = path.resolve(workspace, input.file_path);
+        return isSkillFile(file) || isSkillInboxEntry(file);
+      },
+    ],
+    ["Bash", allowMemoryLookup],
+    ["PowerShell", allowMemoryLookup],
+  ]);
+
+  return (toolName: string, input: unknown): string | null => {
+    const rule = allowed.get(toolName);
+    return rule === true || rule?.(input) === true ? null : HOME_TOOL_DENIAL;
+  };
+}
 
 const REGISTRATION_WAIT = "30 seconds";
 
