@@ -244,11 +244,12 @@ export interface BotStoreShape {
   readonly getSkillReviewCursor: (
     threadId: string,
   ) => Effect.Effect<SkillReviewCursorRecord | null, BotStoreError>;
-  /** Counts one more finished run for the chat, creating its cursor on the first. */
+  /** Counts a finished run once, creating the cursor on the first run. Returns null for duplicates. */
   readonly bumpSkillReviewCursor: (
     threadId: string,
     botId: string,
-  ) => Effect.Effect<SkillReviewCursorRecord, BotStoreError>;
+    runId: string,
+  ) => Effect.Effect<SkillReviewCursorRecord | null, BotStoreError>;
   /** Moves the cursor to `lastMessageId` (null keeps the old one) and zeroes the run count. */
   readonly advanceSkillReviewCursor: (
     threadId: string,
@@ -592,6 +593,18 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       CREATE TRIGGER bot_delivery_sources_update AFTER UPDATE OF sources_json ON bot_delivery_memory BEGIN
         ${indexDeliverySources("d.delivery_id = NEW.delivery_id")}
       END;
+    `,
+  },
+  {
+    version: 17,
+    name: "skill_review_counted_runs",
+    sql: `
+      CREATE TABLE bot_skill_review_counted_runs (
+        thread_id TEXT NOT NULL REFERENCES bot_skill_review_cursors(thread_id)
+          ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY (thread_id, run_id)
+      ) WITHOUT ROWID;
     `,
   },
 ];
@@ -1327,20 +1340,40 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
     getSkillReviewCursor: (threadId) =>
       tryOp("getSkillReviewCursor", () => selectReviewCursor(threadId)),
 
-    bumpSkillReviewCursor: Effect.fn("bot.db.bumpSkillReviewCursor")(function* (threadId, botId) {
-      const now = yield* currentIsoNow;
-      return yield* tryOp("bumpSkillReviewCursor", () => {
-        db.prepare(
-          `INSERT INTO bot_skill_review_cursors
-             (thread_id, bot_id, last_message_id, pending_runs, updated_at)
-           VALUES (?, ?, NULL, 1, ?)
-           ON CONFLICT(thread_id) DO UPDATE SET
-             pending_runs = pending_runs + 1,
-             updated_at = excluded.updated_at`,
-        ).run(threadId, botId, now);
-        return selectReviewCursor(threadId) as SkillReviewCursorRecord;
-      });
-    }),
+    bumpSkillReviewCursor: Effect.fn("bot.db.bumpSkillReviewCursor")(
+      function* (threadId, botId, runId) {
+        const now = yield* currentIsoNow;
+        return yield* tryOp("bumpSkillReviewCursor", () => {
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            const inserted = db
+              .prepare(
+                `INSERT INTO bot_skill_review_counted_runs (thread_id, run_id) VALUES (?, ?)
+             ON CONFLICT(thread_id, run_id) DO NOTHING`,
+              )
+              .run(threadId, runId);
+            if (inserted.changes === 0) {
+              db.exec("COMMIT");
+              return null;
+            }
+            db.prepare(
+              `INSERT INTO bot_skill_review_cursors
+               (thread_id, bot_id, last_message_id, pending_runs, updated_at)
+             VALUES (?, ?, NULL, 1, ?)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               pending_runs = pending_runs + 1,
+               updated_at = excluded.updated_at`,
+            ).run(threadId, botId, now);
+            const cursor = selectReviewCursor(threadId);
+            db.exec("COMMIT");
+            return cursor;
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+        });
+      },
+    ),
 
     advanceSkillReviewCursor: Effect.fn("bot.db.advanceSkillReviewCursor")(
       function* (threadId, botId, lastMessageId) {
