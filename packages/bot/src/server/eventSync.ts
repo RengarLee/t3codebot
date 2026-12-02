@@ -7,6 +7,7 @@ import * as Stream from "effect/Stream";
 import {
   BOT_WAKE_NOTIFICATION_DETAIL,
   BotSessionReceiptSchema,
+  botReceiptMatchesRun,
   BotMemoryUpdateSchema,
   BotWorkingFoldersUpdateSchema,
   MAIN_BOT_ID,
@@ -14,13 +15,14 @@ import {
   isBotBackgroundThreadTitle,
   type BotSessionReceipt,
 } from "../contracts.ts";
+import { maintenanceKind } from "./activityStore.ts";
 import type { DreamService } from "./dream.ts";
 import { ingestHandback } from "./handback.ts";
 import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import type { BanPolicy } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { deliverReceipt, type HomeNoticeDelivery } from "./homeNotices.ts";
-import type { BotHostThreadLifecycleEvent } from "./host.ts";
+import type { BotActivityHistoryRow, BotHostThreadLifecycleEvent } from "./host.ts";
 import { resolveBotSession, writeOpenSessionLedger } from "./openSessions.ts";
 import { writeFileIfChanged } from "./registry.ts";
 import {
@@ -40,6 +42,14 @@ const decodeWorkingFoldersUpdate = Schema.decodeUnknownOption(BotWorkingFoldersU
 const decodeMemoryUpdate = Schema.decodeUnknownOption(BotMemoryUpdateSchema);
 
 const SESSION_LOG_LIMIT = 30;
+
+function fallbackReceipt(text: string | null): BotSessionReceipt {
+  return {
+    status: "done",
+    outcome: text?.trim().slice(0, 800) || "Completed without a structured summary.",
+    artifacts: [],
+  };
+}
 
 /** Rewrites the main bot's `SESSIONS.md` from its receipts, with titles read live from T3. */
 const writeSessionLog = Effect.fn("bot.eventSync.writeSessionLog")(function* (deps: BotHomeDeps) {
@@ -131,18 +141,50 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   }
   if (event.type === "thread_changed") {
     const homes = yield* deps.store.getHomesByBot();
-    if ([...homes.values()].some((home) => home.projectId === event.projectId)) {
+    if (
+      [...homes.values()].some((home) => home.projectId === event.projectId) ||
+      (yield* deps.store.activity.dispatchOwner(event.threadId))
+    ) {
+      if (event.deleted) yield* deps.store.activity.markDeleted(event.threadId);
+      else {
+        const session = yield* resolveBotSession(deps, event.threadId);
+        if (session)
+          yield* deps.store.activity.observeThread(
+            session.ownerId,
+            session.thread,
+            session.crossProject ? null : maintenanceKind(session.thread.title),
+          );
+      }
       if (delivery !== undefined) yield* delivery.threadChanged(event);
       yield* writeOpenSessionLedger(deps);
     }
     return false;
   }
 
+  const session = yield* resolveBotSession(deps, event.threadId);
+  const run =
+    session &&
+    (event.type === "run_status" || event.type === "run_output" || event.type === "run_usage")
+      ? yield* deps.orchestration.readRunResult(event.threadId, event.runId)
+      : null;
+  if (session && run) {
+    const decoded = decodeReceipt(event.type === "run_output" ? event.output : run.output);
+    const receipt = decoded._tag === "Some" ? decoded.value : null;
+    yield* deps.store.activity.observeThread(
+      session.ownerId,
+      session.thread,
+      session.crossProject ? null : maintenanceKind(session.thread.title),
+    );
+    yield* deps.store.activity.observeRun(run, receipt, receipt !== null);
+  }
+
+  if (event.type === "run_usage") return false;
+
   // A background thread (a review, the dream) sits in the bot's project but is nobody's session:
   // it never reaches the receipt logic below, so it cannot wake Home or be settled as a task.
   if (isReviewRelevant(event)) {
-    const thread = yield* deps.orchestration.getThread(event.threadId);
-    if (thread !== null && isBotBackgroundThreadTitle(thread.title)) {
+    const thread = session?.thread;
+    if (thread && !session?.crossProject && isBotBackgroundThreadTitle(thread.title)) {
       const isDream = thread.title.startsWith(DREAM_TITLE_PREFIX);
       if (isDream) {
         if (dream !== undefined) yield* dream.handleThreadEvent(event);
@@ -150,7 +192,6 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
         yield* review.handleThreadEvent(event);
       }
       if (event.type === "run_status" && thread.createdByServer === true) {
-        const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
         if (run?.isLatestRun && (!isDream || run.createdBy === "agent")) {
           yield* settleSkillReviewThread(deps.orchestration, event.threadId);
         }
@@ -171,10 +212,11 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     )
       return false;
 
-    const session = yield* resolveBotSession(deps, event.threadId);
-    if (session === null) return false;
-    const run = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
-    if (run === null || (run.createdBy !== "agent" && run.scheduledTaskId === undefined))
+    if (
+      session === null ||
+      run === null ||
+      (run.createdBy !== "agent" && run.scheduledTaskId === undefined)
+    )
       return false;
 
     if (receipt._tag === "Some") {
@@ -184,6 +226,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
           event.threadId,
           receipt.value,
           event.runId,
+          true,
         );
         yield* resetSessionRecovery(deps, event.threadId);
       } else if (receipt.value.readOutsideContent) {
@@ -217,7 +260,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       return true;
     }
 
-    if (session.ownerId !== MAIN_BOT_ID || !run.isLatestRun) return false;
+    if (session.crossProject || session.ownerId !== MAIN_BOT_ID || !run.isLatestRun) return false;
 
     if (memoryUpdate?._tag === "Some") {
       if (bans !== undefined) yield* bans.syncHomeBans(session.homeThreadId);
@@ -290,6 +333,8 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     event.type !== "run_status" ||
     (event.status !== "completed" && event.status !== "failed" && event.status !== "interrupted")
   ) {
+    if (session && event.type === "run_status" && run?.isLatestRun)
+      yield* writeOpenSessionLedger(deps);
     return false;
   }
 
@@ -313,15 +358,30 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     }
   }
 
-  const session = yield* resolveBotSession(deps, event.threadId);
   if (session === null) return false;
 
-  const latest = yield* deps.orchestration.readRunResult(event.threadId, event.runId);
+  const latest = run;
   if (latest === null || latest.status !== event.status) return false;
   if (event.status === "completed" && latest.isLatestRun) {
     yield* resetSessionRecovery(deps, event.threadId);
   }
-  if (latest.createdBy !== "agent" && latest.scheduledTaskId === undefined) return false;
+  if (latest.createdBy !== "agent" && latest.scheduledTaskId === undefined) {
+    if (session.crossProject && latest.isLatestRun && event.status === "completed") {
+      const decoded = decodeReceipt(latest.output);
+      const receipt =
+        decoded._tag === "Some" ? decoded.value : fallbackReceipt(latest.assistantText);
+      yield* deps.store.activity.observeRun(latest, receipt, decoded._tag === "Some");
+      yield* deps.store.upsertSessionReceipt(
+        session.ownerId,
+        event.threadId,
+        receipt,
+        event.runId,
+        decoded._tag === "Some",
+      );
+      yield* writeOpenSessionLedger(deps);
+    }
+    return false;
+  }
 
   const receipt = decodeReceipt(latest.output);
   if (receipt._tag === "Some") {
@@ -332,7 +392,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   const appliedByServer =
     decodeWorkingFoldersUpdate(latest.output)._tag === "Some" ||
     decodeMemoryUpdate(latest.output)._tag === "Some";
-  if (appliedByServer && session.ownerId === MAIN_BOT_ID) {
+  if (appliedByServer && !session.crossProject && session.ownerId === MAIN_BOT_ID) {
     if (latest.isLatestRun && event.status === "completed") {
       yield* trySettleThread(deps, event.threadId, event.runId);
       return true;
@@ -346,11 +406,8 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
       if (latest.isLatestRun) yield* trySettleThread(deps, event.threadId, event.runId);
       return true;
     }
-    const fallback = {
-      status: "done",
-      outcome: assistantDetail || "Completed without a structured summary.",
-      artifacts: [],
-    } satisfies BotSessionReceipt;
+    const fallback = fallbackReceipt(assistantDetail);
+    yield* deps.store.activity.observeRun(latest, fallback, false);
     if (latest.isLatestRun) {
       yield* deps.store.upsertSessionReceipt(
         session.ownerId,
@@ -395,6 +452,95 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
   return true;
 });
 
+const readHistory = Effect.fn("bot.readActivityHistory")(function* (deps: BotHomeDeps) {
+  const { activityHistory, historicalLaunches } = deps.orchestration;
+  if (!activityHistory) return Stream.empty;
+  const homes = yield* deps.store.getHomesByBot();
+  const parents = new Map(
+    [...homes].flatMap(([id, h]) =>
+      h.homeThreadId ? [[h.homeThreadId, { id, ...h }] as const] : [],
+    ),
+  );
+  if (
+    historicalLaunches &&
+    parents.size &&
+    !(yield* deps.store.getSetting("activity:imported-launches"))
+  ) {
+    for (const launch of yield* historicalLaunches([...parents.keys()])) {
+      const owner = parents.get(launch.senderId);
+      if (owner && launch.projectId !== owner.projectId)
+        yield* deps.store.activity.registerDispatch(
+          launch.threadId,
+          owner.id,
+          launch.projectId,
+          launch.senderId,
+        );
+    }
+    yield* deps.store.setSetting("activity:imported-launches", "1");
+  }
+  const stream = activityHistory(
+    [...homes.values()].map((h) => h.projectId),
+    yield* deps.store.activity.crossThreadIds(),
+  );
+  return stream.pipe(
+    Stream.filter((row) => !parents.has(row.threadId)),
+    Stream.map((row) => ({ ...row, type: "restore" as const })),
+  );
+});
+
+const restoreActivityRow = Effect.fn("bot.restoreActivityRow")(function* (
+  deps: BotHomeDeps,
+  row: BotActivityHistoryRow,
+) {
+  if (row.deleted) return yield* deps.store.activity.markDeleted(row.threadId);
+  const session = yield* resolveBotSession(deps, row.threadId);
+  if (!session) return;
+  yield* deps.store.activity.observeThread(
+    session.ownerId,
+    session.thread,
+    session.crossProject ? null : maintenanceKind(session.thread.title),
+  );
+  if (!row.runId || (yield* deps.store.activity.hasRun(row.runId, row.status))) return;
+  const run = yield* deps.orchestration.readRunResult(row.threadId, row.runId);
+  if (!run) return;
+  const output = decodeReceipt(run.output);
+  const receipt =
+    output._tag === "Some"
+      ? output.value
+      : run.status === "completed" &&
+          !(run.scheduledTaskId && run.assistantText?.trim() === "NO_ACTION") &&
+          (session.crossProject || run.scheduledTaskId !== undefined || run.createdBy === "agent")
+        ? fallbackReceipt(run.assistantText)
+        : null;
+  yield* deps.store.activity.observeRun(run, receipt, output._tag === "Some");
+  if (
+    receipt &&
+    run.isLatestRun &&
+    (session.crossProject || run.createdBy === "agent") &&
+    (session.crossProject || !maintenanceKind(session.thread.title)) &&
+    !(run.scheduledTaskId && run.assistantText?.trim() === "NO_ACTION")
+  ) {
+    const saved = (yield* deps.store.listSessionReceipts(session.ownerId, [row.threadId]))[0];
+    if (
+      !saved ||
+      !botReceiptMatchesRun(
+        { runId: run.runId, requestedAt: run.activity?.requestedAt ?? null },
+        saved.runId,
+        saved.receivedAt,
+      ) ||
+      (output._tag === "Some" && !saved.hasStructuredReceipt)
+    ) {
+      yield* deps.store.upsertSessionReceipt(
+        session.ownerId,
+        row.threadId,
+        receipt,
+        run.runId,
+        output._tag === "Some",
+      );
+    }
+  }
+});
+
 /** A scoped fiber, so disabling or reloading the bot module stops it. */
 export function startBotEventSyncWorker(
   deps: BotHomeDeps,
@@ -406,10 +552,32 @@ export function startBotEventSyncWorker(
   const silenceCheck = Stream.tick(SILENCE_CHECK_INTERVAL_MS).pipe(
     Stream.map(() => "check-silence" as const),
   );
+  const restore = Stream.unwrap(readHistory(deps)).pipe(
+    Stream.concat(Stream.make("history-ready" as const)),
+    Stream.catchCause((cause) =>
+      Stream.fromEffect(Effect.logWarning("bot activity restore failed", { cause })).pipe(
+        Stream.drain,
+      ),
+    ),
+  );
   return deps.orchestration.subscribeThreadEvents().pipe(
+    Stream.merge(restore, { haltStrategy: "left" }),
     Stream.merge(silenceCheck, { haltStrategy: "left" }),
-    Stream.runForEach((event) =>
-      event === "check-silence"
+    Stream.runForEach((event) => {
+      if (event === "history-ready")
+        return writeOpenSessionLedger(deps).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("bot ledger restore failed", { cause })),
+        );
+      if (typeof event !== "string" && event.type === "restore")
+        return restoreActivityRow(deps, event).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("bot activity row restore failed", {
+              threadId: event.threadId,
+              cause,
+            }),
+          ),
+        );
+      return event === "check-silence"
         ? checkSilentSessions(deps, delivery).pipe(
             Effect.catchCause((cause) => Effect.logWarning("bot silence check failed", { cause })),
           )
@@ -417,8 +585,8 @@ export function startBotEventSyncWorker(
             Effect.catchCause((cause) =>
               Effect.logWarning("bot session receipt failed", { threadId: event.threadId, cause }),
             ),
-          ),
-    ),
+          );
+    }),
     Effect.ignore,
     Effect.forkScoped,
   );

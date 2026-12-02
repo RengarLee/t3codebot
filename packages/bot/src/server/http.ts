@@ -16,6 +16,9 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
+  BOT_ACTIVITY_ROUTE,
+  BotActivityRequestSchema,
+  BotActivityPageSchema,
   BOT_MEMORY_COMMANDS,
   BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
@@ -42,14 +45,14 @@ import {
 } from "../contracts.ts";
 import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
-import { openBotStore, type BotHome } from "./db.ts";
+import { BotStore, openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
-import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
+import { readOpenSnapshot, writeOpenSessionLedger } from "./openSessions.ts";
 import { ThreadId } from "@t3tools/contracts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
@@ -134,7 +137,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
     const host = yield* BotServerHost;
     const { stateDir } = host;
     const paths = yield* resolveBotStoragePaths(stateDir);
-    const store = yield* openBotStore(paths.sqlitePath);
+    const sharedStore = yield* Effect.serviceOption(BotStore);
+    const store =
+      sharedStore._tag === "Some" ? sharedStore.value : yield* openBotStore(paths.sqlitePath);
 
     const homeDeps: BotHomeDeps | null =
       host.orchestration === undefined
@@ -276,9 +281,18 @@ export const botHttpRoutesLayer = Layer.unwrap(
           home.projectId === null ? [] : [home.projectId],
         );
         const parent = yield* homeDeps.orchestration.getThread(input.value.parentThreadId);
-        if (parent === null || !projectIds.includes(parent.projectId))
+        const dispatches = yield* store.activity.dispatchParents();
+        if (
+          parent === null ||
+          (!projectIds.includes(parent.projectId) &&
+            !dispatches.some((d) => d.threadId === parent.threadId))
+        )
           return jsonError("Session not found.", 404);
-        const result = yield* homeDeps.orchestration.readSessions({ ...input.value, projectIds });
+        const result = yield* homeDeps.orchestration.readSessions({
+          ...input.value,
+          projectIds,
+          dispatches,
+        });
         return jsonOk(yield* encodeSessionsResponse(result));
       }).pipe(
         Effect.catchTags({
@@ -294,19 +308,51 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_SESSION_RECEIPTS_ROUTE,
       Effect.gen(function* () {
         if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
-        const receipts = yield* readOpenBotReceipts(homeDeps);
+        const { threads, receipts } = yield* readOpenSnapshot(homeDeps);
+        const encoded = yield* encodeReceiptsResponse(
+          receipts.map(({ receivedAt, ...receipt }) => ({
+            ...receipt,
+            threadId: ThreadId.make(receipt.threadId),
+            updatedAt: receivedAt,
+          })),
+        );
+        const request = yield* HttpServerRequest.HttpServerRequest;
         return jsonOk(
-          yield* encodeReceiptsResponse(
-            receipts.map(({ receivedAt, ...receipt }) => ({
-              ...receipt,
-              threadId: ThreadId.make(receipt.threadId),
-              updatedAt: receivedAt,
-            })),
-          ),
+          new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")
+            ? {
+                receipts: encoded,
+                tickets: threads.flatMap((t) =>
+                  t.projectId ? [{ threadId: t.threadId, projectId: t.projectId }] : [],
+                ),
+              }
+            : encoded,
         );
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const activityRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_ACTIVITY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const input = yield* request.json.pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(BotActivityRequestSchema)),
+          Effect.option,
+        );
+        if (input._tag === "None") return jsonError("Invalid activity query.");
+        return jsonOk(
+          yield* store.activity
+            .list(input.value)
+            .pipe(Effect.flatMap(Schema.encodeEffect(BotActivityPageSchema))),
+        );
+      }).pipe(
+        Effect.catchTags({
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
         }),
       ),
@@ -589,6 +635,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       healthRoute,
       sessionsRoute,
       receiptsRoute,
+      activityRoute,
       memoryTallyRoute,
       listBotsRoute,
       memoryViewRoute,

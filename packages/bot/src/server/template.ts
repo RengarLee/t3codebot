@@ -257,7 +257,7 @@ ${renderWorkingFoldersSection()}
   session needs (goal, relevant paths, or approvals). Do not invent unasked progress recaps,
   extra agendas, or multi-option menus; let the session start directly according to its own
   instructions, scope, memory, and project files.
-- Pass no \`projectId\`, so the session runs here as a one-off right away.
+- For work in an existing code project, pass its \`projectId\` and use \`workspaceStrategy: { type: "worktree" }\` when the work needs its own checkout. Honor the requested base branch. Include the same session marker and receipt schema. For ordinary Bot work, omit \`projectId\` to run here.
 - You CAN configure Bot's working folders directly via \`t3_thread_launch\` (see "Working folder
   updates" below). Home does not need filesystem access to those folders; the bot server validates
   and applies the path itself. Never say you cannot configure folders outside your workspace and
@@ -368,7 +368,7 @@ export function renderSessionLog(entries: ReadonlyArray<BotSessionLogEntry>): st
         ].join("\n");
   return `# Recent one-off sessions
 
-Sessions that ran in Bot's own project and handed back a receipt, newest first. The bot server
+Sessions managed by Bot, including work dispatched to other projects, newest receipt first. The bot server
 rewrites this file; do not edit it.
 
 ${rows}

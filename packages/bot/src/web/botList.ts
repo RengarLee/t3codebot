@@ -24,10 +24,15 @@ interface BotListEntry {
 const entries = new Map<string, BotListEntry>();
 
 const EMPTY_RECEIPTS: ReadonlyMap<string, BotSessionReceiptView> = new Map();
+interface TicketSnapshot {
+  receipts: ReadonlyMap<string, BotSessionReceiptView>;
+  projects: ReadonlyMap<string, string> | null;
+}
+const emptySnapshot: TicketSnapshot = { receipts: EMPTY_RECEIPTS, projects: null };
 const receiptEntries = new Map<
   string,
   {
-    receipts: ReadonlyMap<string, BotSessionReceiptView>;
+    snapshot: TicketSnapshot;
     listeners: Set<() => void>;
     stop: () => void;
   }
@@ -40,7 +45,7 @@ function subscribeReceipts(httpBaseUrl: string | null | undefined, listener: () 
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const current = {
-      receipts: EMPTY_RECEIPTS,
+      snapshot: emptySnapshot,
       listeners: new Set<() => void>(),
       stop: () => {
         controller.abort();
@@ -51,15 +56,27 @@ function subscribeReceipts(httpBaseUrl: string | null | undefined, listener: () 
     receiptEntries.set(key, current);
     const load = async () => {
       try {
-        const receipts = await fetchBotReceipts(httpBaseUrl, controller.signal);
+        const result = await fetchBotReceipts(httpBaseUrl, controller.signal);
+        const receipts = "tickets" in result ? result.receipts : result;
+        const tickets = "tickets" in result ? result.tickets : null;
         if (controller.signal.aborted) return;
         if (
-          receipts.length !== current.receipts.size ||
+          (tickets !== null &&
+            (tickets.length !== current.snapshot.projects?.size ||
+              tickets.some(
+                (ticket) => current.snapshot.projects?.get(ticket.threadId) !== ticket.projectId,
+              ))) ||
+          receipts.length !== current.snapshot.receipts.size ||
           receipts.some(
-            (receipt) => current.receipts.get(receipt.threadId)?.updatedAt !== receipt.updatedAt,
+            (receipt) =>
+              current.snapshot.receipts.get(receipt.threadId)?.updatedAt !== receipt.updatedAt,
           )
         ) {
-          current.receipts = new Map(receipts.map((receipt) => [receipt.threadId, receipt]));
+          current.snapshot = {
+            receipts: new Map(receipts.map((receipt) => [receipt.threadId, receipt])),
+            projects:
+              tickets && new Map(tickets.map((ticket) => [ticket.threadId, ticket.projectId])),
+          };
           for (const notify of current.listeners) notify();
         }
       } catch {
@@ -80,14 +97,18 @@ function subscribeReceipts(httpBaseUrl: string | null | undefined, listener: () 
   };
 }
 
-export function useBotReceipts(httpBaseUrl: string | null | undefined, enabled: boolean) {
+export function useBotTickets(httpBaseUrl: string | null | undefined, enabled: boolean) {
   const subscribe = useCallback(
     (listener: () => void) => (enabled ? subscribeReceipts(httpBaseUrl, listener) : () => {}),
     [httpBaseUrl, enabled],
   );
   return useSyncExternalStore(subscribe, () =>
-    enabled ? (receiptEntries.get(httpBaseUrl ?? "")?.receipts ?? EMPTY_RECEIPTS) : EMPTY_RECEIPTS,
+    enabled ? (receiptEntries.get(httpBaseUrl ?? "")?.snapshot ?? emptySnapshot) : emptySnapshot,
   );
+}
+
+export function useBotReceipts(httpBaseUrl: string | null | undefined, enabled: boolean) {
+  return useBotTickets(httpBaseUrl, enabled).receipts;
 }
 
 function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () => void) {

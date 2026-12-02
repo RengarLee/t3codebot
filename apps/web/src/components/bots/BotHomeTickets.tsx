@@ -1,8 +1,8 @@
 import { MAIN_BOT_ID, type BotSummary } from "@t3tools/bot/contracts";
-import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
+import { useBotList } from "@t3tools/bot/web/botList";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { ProjectId, type ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import {
   CircleAlertIcon,
   CircleCheckIcon,
@@ -13,16 +13,11 @@ import { useState, useSyncExternalStore } from "react";
 
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { cn } from "../../lib/utils";
-import { useThreadShellsForProjectRefs } from "../../state/entities";
+import { useBotTicketThreads } from "./useBotTicketThreads";
 import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { sortThreadsForSidebar, useSnoozeWakeClock } from "../Sidebar.logic";
 import { ThreadSettleButton } from "./BotSessionSettleControl";
-import {
-  BOT_TICKET_PRIORITY,
-  isBotTicketSnoozed,
-  isBotTicketThread,
-  resolveBotTicket,
-} from "./botTicketStatus";
+import { BOT_TICKET_PRIORITY, isBotTicketSnoozed, resolveBotTicket } from "./botTicketStatus";
 import { botTicketActions } from "./botTicketActions";
 
 const COLLAPSED_COUNT = 3;
@@ -72,27 +67,12 @@ function BotHomeTickets({
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const t = createBotTranslator(locale);
   const [expanded, setExpanded] = useState(false);
-  const threads = useThreadShellsForProjectRefs(
-    bots.flatMap((bot) =>
-      bot.projectId === null
-        ? []
-        : [{ environmentId: home.environmentId, projectId: ProjectId.make(bot.projectId) }],
-    ),
-  );
-  const receipts = useBotReceipts(
-    useEnvironmentHttpBaseUrl(home.environmentId),
-    threads.length > 1,
-  );
+  const { threads, receipts } = useBotTicketThreads(home.environmentId, bots);
   const actions = botTicketActions(home);
   const now = useSnoozeWakeClock(threads);
   const tickets = sortThreadsForSidebar(threads)
     .flatMap((thread) => {
-      if (
-        thread.id === home.threadId ||
-        !isBotTicketThread(thread) ||
-        isBotTicketSnoozed(thread, now)
-      )
-        return [];
+      if (isBotTicketSnoozed(thread, now)) return [];
       const { status, outcome } = resolveBotTicket(thread, receipts.get(thread.id));
       if (
         status === null ||

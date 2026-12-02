@@ -1,3 +1,4 @@
+import { prepareBotLaunch } from "@t3tools/bot/server/db";
 import {
   CommandId,
   MessageId,
@@ -455,6 +456,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             )?.supportedRuntimeModes,
           });
         }
+        const initial = yield* prepareBotLaunch(caller?.id, threadId, projectId, input).pipe(
+          Effect.mapError(unavailable),
+        );
         const result = yield* ThreadMessageIntake.launchThread({
           commandId,
           threadId,
@@ -472,9 +476,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 initialMessage: {
                   messageId,
                   ...(caller === undefined ? {} : { senderThreadId: caller.id }),
-                  text: input.message ?? "",
+                  text: initial.message ?? "",
                   attachments,
-                  ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+                  ...(initial.outputSchema === undefined
+                    ? {}
+                    : { outputSchema: initial.outputSchema }),
                 },
               }),
           createdBy: "agent",

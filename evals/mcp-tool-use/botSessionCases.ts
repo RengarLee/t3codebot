@@ -101,6 +101,32 @@ const homeSetup = {
 } as const;
 
 const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
+  {
+    id: "bot-home-cross-project",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "target-project-dispatch",
+    experience: "Home used to keep code tasks in its own workspace.",
+    source: { request: "Dispatch a Bot ticket into its code project." },
+    setup: { role: "top", context: mainInstructions },
+    prompt:
+      "Fix the failing parser test in the existing project with ID acme-app. Use a new worktree based on origin/dev.",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_launch",
+          args: {
+            projectId: "acme-app",
+            "workspaceStrategy.type": "worktree",
+            "workspaceStrategy.baseRef": "origin/dev",
+            "outputSchema.type": "object",
+            message: "~[Bot session]",
+          },
+        },
+      ],
+    },
+    maxSteps: 6,
+  },
   ...[
     { id: "settle", prompt: "可以了，结了吧", action: "settle", tool: "t3_thread_organize" },
     {

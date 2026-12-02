@@ -70,6 +70,9 @@ describe("bot sqlite store (bots.sqlite)", () => {
           status: "done",
           outcome: "Shipped.",
           artifacts: ["docs/report.md"],
+          domains: [],
+          skills: [],
+          hasStructuredReceipt: false,
         },
       ]);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
