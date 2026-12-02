@@ -26,6 +26,7 @@ import {
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -438,6 +439,7 @@ export function toHostThreadMessages(
       ? [
           {
             id: message.id,
+            ...(message.runId === null ? {} : { runId: message.runId }),
             role: message.role,
             text: message.text,
             createdAt: DateTime.formatIso(message.createdAt),
@@ -455,6 +457,13 @@ const BOT_ACCESS_SCOPES = {
   read: AuthOrchestrationReadScope,
   operate: AuthOrchestrationOperateScope,
 } as const;
+
+function isThreadBusy(shell: OrchestrationV2ThreadShell) {
+  return (
+    shell.activeRunId !== null ||
+    ["queued", "preparing", "starting", "running", "waiting"].includes(shell.status)
+  );
+}
 
 /** Bot routes take the same credentials and scopes as the server's own orchestration routes. */
 export const makeBotRequestAuthorizer = (
@@ -517,12 +526,62 @@ const layerBotServerHostLive = Layer.effect(
         const shell = yield* projections
           .getThreadShell(ThreadId.make(threadId))
           .pipe(Effect.mapError((cause) => toHostError("isThreadBusy", cause)));
-        return (
-          shell !== null &&
-          (shell.activeRunId !== null ||
-            ["queued", "preparing", "starting", "running", "waiting"].includes(shell.status))
-        );
+        return shell !== null && isThreadBusy(shell);
       }),
+      readHomeContext: Effect.fn("botHostAdapter.readHomeContext")(
+        function* (id: string) {
+          const threadId = ThreadId.make(id);
+          const shell = yield* projections.getThreadShell(threadId);
+          if (
+            shell === null ||
+            shell.activeProviderThreadId === null ||
+            isThreadBusy(shell) ||
+            shell.pendingRuntimeRequest !== null ||
+            (shell.pendingBackgroundTasks?.length ?? 0) > 0
+          )
+            return null;
+          const lastActiveAt = shell.latestRunCompletedAt ?? shell.latestRunStartedAt;
+          if (lastActiveAt == null) return null;
+
+          const providerThreadId = shell.activeProviderThreadId;
+          const { providerTurns, providerThreads, contextTransfers } =
+            yield* projections.getThreadRecords(
+              threadId,
+              ["providerTurns", "providerThreads", "contextTransfers"],
+              {
+                providerTurnThreadIds: [providerThreadId],
+                providerThreadIds: [providerThreadId],
+                latestProviderTurnUsageOnly: true,
+                contextTransferStatuses: ["pending"],
+              },
+            );
+          if (contextTransfers.length > 0) return null;
+          const threadUsage = providerThreads[0]?.contextUsage;
+          const turnUsage = providerTurns[0]?.tokenUsage;
+          const usedTokens = turnUsage?.usedTokens ?? threadUsage?.usedTokens;
+          const maxTokens = turnUsage?.maxTokens ?? threadUsage?.maxTokens;
+          const usage =
+            usedTokens !== undefined && maxTokens != null && maxTokens > 0
+              ? { usedTokens, maxTokens }
+              : null;
+          const [count] =
+            usage === null
+              ? yield* sql<{ turns: number }>`
+            SELECT COUNT(*) AS turns FROM orchestration_v2_projection_runs
+            WHERE thread_id = ${threadId} AND provider_thread_id = ${providerThreadId}
+              AND json_extract(payload_json, '$.startedAt') IS NOT NULL
+              AND status IN ('completed', 'interrupted', 'failed')
+          `
+              : [];
+          return {
+            lastActiveAt: DateTime.formatIso(lastActiveAt),
+            usage,
+            turns: count?.turns ?? 0,
+          };
+        },
+        NodeSqliteClient.readOnly,
+        Effect.mapError((cause) => toHostError("readHomeContext", cause)),
+      ),
       readOpenSessions: Effect.fn("botHostAdapter.readOpenSessions")(function* (
         projectIds,
         crossThreadIds = [],
