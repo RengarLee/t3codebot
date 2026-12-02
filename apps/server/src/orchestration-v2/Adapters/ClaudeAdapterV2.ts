@@ -2651,14 +2651,19 @@ export function makeClaudeQueryOptions(input: {
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const botInstructions = input.botThreadInstructions;
   // Claude keeps the original system prompt when it resumes an existing session.
+  let botInstructionsPending = true;
   const onBotPrompt: HookCallback | undefined =
     input.resume && botInstructions
-      ? async () => ({
-          hookSpecificOutput: {
-            hookEventName: "UserPromptSubmit",
-            additionalContext: botInstructions,
-          },
-        })
+      ? async () => {
+          if (!botInstructionsPending) return {};
+          botInstructionsPending = false;
+          return {
+            hookSpecificOutput: {
+              hookEventName: "UserPromptSubmit",
+              additionalContext: botInstructions,
+            },
+          };
+        }
       : undefined;
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,

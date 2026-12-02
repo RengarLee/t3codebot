@@ -100,8 +100,8 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": 42,
   // Claude applies Bot's tool guard and the instructions for its bound Home thread.
   "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 42,
-  // Native-fork paths and CLI-update fixtures also support Windows.
-  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 78,
+  // Covers Windows fixtures and the Bot Home resume hook regression.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 114,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
   "packages/provider-core/src/server/orchestrationInstructions.ts": 2,
   "apps/server/src/provider/agentContextBudget.json": 4,
