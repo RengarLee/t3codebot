@@ -1,6 +1,8 @@
 import {
   AuthSessionId,
+  EnvironmentId,
   EventId,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   type OrchestrationV2ConversationMessage,
@@ -14,6 +16,7 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { ServerAuthMissingCredentialError } from "./auth/EnvironmentAuth.ts";
 import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
+import { claudeMcpQueryOverrides } from "./orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
   makeBotRequestAuthorizer,
@@ -35,6 +38,34 @@ const message = (fields: Record<string, unknown>) =>
   }) as unknown as OrchestrationV2ConversationMessage;
 
 describe("bot host adapter", () => {
+  it("loads the scoped T3 tool list before the first Bot Home prompt", () => {
+    const input = {
+      mcpSession: {
+        environmentId: EnvironmentId.make("env"),
+        threadId: ThreadId.make("home"),
+        providerSessionId: "session",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer token",
+        browserToolsAvailable: false,
+      },
+      readOnlySandbox: false,
+    };
+    const work = claudeMcpQueryOverrides(input);
+    const homeInput = { ...input, botHome: true };
+    const home = claudeMcpQueryOverrides(homeInput);
+    expect(home.mcpServers?.["t3-code"]).toEqual({
+      ...work.mcpServers?.["t3-code"],
+      alwaysLoad: true,
+      headers: { Authorization: "Bearer token", "t3-tool-exposure": "bot-home" },
+    });
+    expect(work.mcpServers?.["t3-code"]).toMatchObject({
+      headers: { Authorization: "Bearer token" },
+    });
+    expect(work.mcpServers?.["t3-code"]).not.toHaveProperty("alwaysLoad");
+    expect(work.mcpServers?.["t3-code"]).not.toHaveProperty("headers.t3-tool-exposure");
+  });
+
   it.effect("adds root provider turns once and preserves missing attempts and zero usage", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
