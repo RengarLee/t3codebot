@@ -245,6 +245,39 @@ describe("background skill review policy", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("does not review Home immediately after five runs with checkpoint updates", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({}, { projectId: "p-main" });
+      const messages: Array<BotHostThreadMessage> = [];
+      for (let turn = 1; turn <= 5; turn += 1) {
+        messages.push(
+          { id: `user-${turn}`, role: "user", createdBy: "user", text: "Hello" },
+          { id: `assistant-${turn}`, role: "assistant", createdBy: "agent", text: "Hi" },
+        );
+        fixture.addChat("main-home", messages);
+        fixture.threads.set("main-home", { projectId: "p-main", title: "Home" });
+        const completion = {
+          type: "run_status",
+          threadId: "main-home",
+          runId: `home-run-${turn}`,
+          status: "completed",
+        } as const;
+        yield* fixture.apply(completion);
+        yield* fixture.apply(completion);
+      }
+
+      yield* TestClock.adjust(300);
+      const launchedEarly = yield* Effect.raceFirst(
+        fixture.review.idle.pipe(Effect.as(false)),
+        fixture.nextLaunch.pipe(Effect.as(true)),
+      );
+      expect(launchedEarly).toBe(false);
+
+      yield* TestClock.adjust(IDLE_MS - 300);
+      expect(yield* fixture.nextLaunch).toMatchObject({ title: "Skill review: Home" });
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("reviews an idle chat after ten minutes when one run finished", () =>
     Effect.gen(function* () {
       const fixture = yield* setup();
