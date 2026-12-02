@@ -2,8 +2,8 @@ name: Bot Upstream Nightly Sync
 
 on:
   schedule:
-    # Poll upstream pingdotgg/t3code nightly releases once daily (02:00 UTC / 10:00 UTC+8).
-    - cron: "0 2 * * *"
+    # Poll upstream pingdotgg/t3code nightly releases once daily (02:23 UTC / 10:23 UTC+8).
+    - cron: "23 2 * * *"
   workflow_dispatch:
     inputs:
       upstream_tag:
