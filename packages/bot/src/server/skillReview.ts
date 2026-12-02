@@ -19,7 +19,7 @@ import {
   type SkillReviewResult,
   type SkillScope,
 } from "../contracts.ts";
-import type { BotStoreError, SkillReviewCursorRecord, SkillReviewRecord } from "./db.ts";
+import type { BotStoreError, SkillReviewRecord } from "./db.ts";
 import { findQuotedMessage, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type {
@@ -187,6 +187,7 @@ export interface SkillReviewService {
   readonly noteRunCompleted: (
     botId: string,
     threadId: string,
+    runId: string,
   ) => Effect.Effect<void, BotStoreError, FileSystem.FileSystem | Path.Path>;
   /** Routes an event of a review thread (see `SKILL_REVIEW_TITLE_PREFIX`) to the review it belongs to. */
   readonly handleThreadEvent: (
@@ -569,8 +570,9 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
 
   const noteRunCompleted: SkillReviewService["noteRunCompleted"] = Effect.fn(
     "bot.skillReview.noteRunCompleted",
-  )(function* (botId, threadId) {
-    const cursor: SkillReviewCursorRecord = yield* store.bumpSkillReviewCursor(threadId, botId);
+  )(function* (botId, threadId, runId) {
+    const cursor = yield* store.bumpSkillReviewCursor(threadId, botId, runId);
+    if (cursor === null) return;
     if (!(yield* isEnabled)) {
       yield* cancelTimer(threadId);
       return;
