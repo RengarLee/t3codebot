@@ -58,6 +58,11 @@ describe("bot prompt templates", () => {
     expect(main).toContain("## Boundaries");
     expect(main).toContain("### Response style");
     expect(main).toContain("write one brief plain line before your first tool call");
+    const [session, home] = main.split("## Home rules");
+    expect(session).toContain("If your initial task has that marker, you are a session");
+    expect(session).toContain("Only in a work session, if no tool is needed, just answer.");
+    expect(home).toContain("Every request for a new answer goes to a work session");
+    expect(home).toContain("Route changes, answers, and follow-up questions to the same session");
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
     expect(main).toContain("Do not invent unasked progress recaps");
     expect(main.toLowerCase()).not.toContain("sub-bot");
