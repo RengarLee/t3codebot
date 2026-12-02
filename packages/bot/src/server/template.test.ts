@@ -57,10 +57,12 @@ describe("bot prompt templates", () => {
     expect(main).not.toContain("<policy>");
     expect(main).toContain("## Boundaries");
     expect(main).toContain("### Response style");
-    expect(main).toContain("write one brief plain line before your first tool call");
     const [session, home] = main.split("## Home rules");
     expect(session).toContain("If your initial task has that marker, you are a session");
-    expect(session).toContain("Only in a work session, if no tool is needed, just answer.");
+    expect(session).toContain("In a work session, answer directly if no tool is needed.");
+    expect(session).toContain(
+      "If you use tools in a work session, write one brief plain line before your first tool call",
+    );
     expect(home).toContain("Every request for a new answer goes to a work session");
     expect(home).toContain("Route changes, answers, and follow-up questions to the same session");
     expect(main).toContain("Keep the `message` faithful to the user's actual request");
@@ -134,7 +136,7 @@ describe("bot prompt templates", () => {
     expect(sub).toContain("## Response style");
     expect(sub).toContain("## Boundaries");
     expect(sub).toContain("write one brief plain line before your first tool call");
-    expect(sub).toContain("except in a scheduled run or a structured-output-only task");
+    expect(sub).toContain("Skip that line for scheduled runs and structured-output-only tasks.");
     expect(sub).toContain("Leave out file paths, logs, IDs, past scores");
     expect(sub).toContain("Do not turn a direct request into a progress summary or a menu");
     expect(sub).toContain(
