@@ -12,6 +12,7 @@ import type * as Scope from "effect/Scope";
 
 import {
   DEFAULT_SKILL_REVIEW_SETTINGS,
+  MAIN_BOT_ID,
   type BotHomeRecord,
   type BotSessionReceipt,
   type SkillReviewSettings,
@@ -770,6 +771,43 @@ function makeBotStoreError(operation: string, cause: unknown): BotStoreError {
 }
 
 const currentIsoNow = Effect.map(DateTime.now, DateTime.formatIso);
+
+/** Legacy projects can outlive either their workspace or their entry in bots.sqlite. */
+export const getRetiredBotProjectIds = Effect.fn("bot.getRetiredProjectIds")(function* <
+  Id extends string,
+>(stateDir: string, projects: ReadonlyArray<{ readonly id: Id; readonly workspaceRoot: string }>) {
+  const directory = NodePath.join(stateDir, "bots");
+  const homes = yield* Effect.try({
+    try: () => {
+      const db = new NodeSqlite.DatabaseSync(NodePath.join(directory, "bots.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        return db
+          .prepare("SELECT bot_id, project_id FROM bot_homes WHERE project_id IS NOT NULL")
+          .all();
+      } finally {
+        db.close();
+      }
+    },
+    catch: (cause) => makeBotStoreError("readRetiredBotHomes", cause),
+  }).pipe(Effect.orElseSucceed(() => []));
+  const mainId = homes.find((row) => row.bot_id === MAIN_BOT_ID)?.project_id;
+  const retired = new Set(
+    homes.filter((row) => row.bot_id !== MAIN_BOT_ID).map((row) => row.project_id),
+  );
+  return projects
+    .filter(({ id, workspaceRoot }) => {
+      const relative = NodePath.relative(directory, workspaceRoot);
+      const normalized = NodePath.sep === "\\" ? relative.toLowerCase() : relative;
+      const segments = normalized.split(NodePath.sep);
+      const [bot, leaf] = segments;
+      const managed = segments.length === 2 && leaf === "workspace";
+      if (id === mainId || (managed && bot === MAIN_BOT_ID)) return false;
+      return retired.has(id) || (managed && !!bot && !bot.startsWith(".") && !bot.startsWith("_"));
+    })
+    .map((project) => project.id);
+});
 
 export function openBotStore(
   sqlitePath: string,

@@ -145,24 +145,27 @@ const entry = {
   updatedAt: "2026-11-01T00:00:00Z",
 } as const;
 
-it("keeps only the instructions editor and drops the old summary field", async () => {
+it("hides retired sub-bots, keeps only the instructions editor, and drops the old summary field", async () => {
   resetFixture();
   currentBots = [
     ...currentBots,
-    ...currentBots.map((bot) => ({ ...bot, id: "helper", name: "Helper", projectId: null })),
+    ...currentBots.map((bot) => ({
+      ...bot,
+      id: "helper",
+      name: "英语学习助手",
+      projectId: "d3271583-f33d-48ed-b408-7d833bf5397c",
+    })),
   ];
   await using screen = await render(
     <BotsSettingsView locale="en" httpBaseUrl="http://127.0.0.1:3773" onOpenThread={() => {}} />,
   );
 
-  await screen.getByTestId("settings-bot-row-helper").click();
-  await expect.element(screen.getByTestId("bot-file-editor-INSTRUCTIONS.md")).toBeVisible();
-  await expect.element(screen.getByTestId("bot-summary-input-helper")).not.toBeInTheDocument();
-  await expect.element(screen.getByTestId("bot-memory-open")).not.toBeInTheDocument();
+  await expect.element(screen.getByTestId("settings-bot-row-helper")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("英语学习助手")).not.toBeInTheDocument();
 
-  await screen.getByTestId("bot-detail-back").click();
   await screen.getByTestId("settings-bot-row-main").click();
   await expect.element(screen.getByTestId("bot-file-editor-INSTRUCTIONS.md")).toBeVisible();
+  await expect.element(screen.getByTestId("bot-summary-input-main")).not.toBeInTheDocument();
   await expect.element(screen.getByTestId("bot-file-editor-MEMORY.md")).not.toBeInTheDocument();
   await expect.element(screen.getByTestId("bot-file-editor-USER.md")).not.toBeInTheDocument();
   await expect.element(screen.getByTestId("bot-memory-open")).toBeVisible();
