@@ -4,8 +4,11 @@ on:
   workflow_run:
     workflows: [Bot Upstream Nightly Sync]
     types: [completed]
+  push:
+    branches: [main]
   schedule:
-    - cron: "17 * * * *"
+    # Daily fallback off the top of the hour (04:37 UTC / 12:37 UTC+8).
+    - cron: "37 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -36,20 +39,81 @@ jobs:
             exit 0
           fi
           if [[ -z "$SYNC_TOKEN" ]]; then
-            echo "::error::Set DEV_SYNC_TOKEN with Contents and Pull requests write access to this repository so PR verification can run without manual approval."
+            echo "::error::Set DEV_SYNC_TOKEN with Contents, Pull requests, and Workflows write access to this repository so PR verification can run without manual approval."
             exit 1
           fi
 
           main_sha=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
-          pr=$(gh pr list --base dev --head main --state open --json url --jq '.[0].url // empty')
-          if [[ -z "$pr" ]]; then
+          pr_number=$(gh pr list --base dev --head main --state open --json number --jq '.[0].number // empty')
+          if [[ -z "$pr_number" ]]; then
             body="$RUNNER_TEMP/dev-sync-pr.md"
             cat > "$body" <<'BODY'
           Bring upstream updates and fixes from main into dev while preserving commit ancestry.
 
           GitHub will merge this PR with a merge commit only after required verification passes and all conflicts and review threads are resolved. No direct push or branch-protection bypass is used.
           BODY
-            pr=$(gh pr create --base dev --head main --title 'chore(sync): merge main into dev' --body-file "$body")
+            pr_url=$(gh pr create --base dev --head main --title 'chore(sync): merge main into dev' --body-file "$body" | tail -n 1 | tr -d '\r')
+            pr_number="${pr_url##*/}"
           fi
-          echo "Sync PR: $pr" >> "$GITHUB_STEP_SUMMARY"
-          gh pr merge "$pr" --auto --merge --match-head-commit "$main_sha"
+
+          pr_info=$(gh pr view "$pr_number" --json url,autoMergeRequest,mergeable,headRefOid)
+          pr_url=$(jq -r '.url' <<< "$pr_info")
+          auto_merge_enabled=$(jq -r '.autoMergeRequest != null' <<< "$pr_info")
+          pr_head_sha=$(jq -r '.headRefOid' <<< "$pr_info")
+          mergeable=$(jq -r '.mergeable' <<< "$pr_info")
+
+          echo "Sync PR: $pr_url" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$auto_merge_enabled" == "true" && "$pr_head_sha" == "$main_sha" ]]; then
+            echo "Auto-merge is already enabled for \`${main_sha:0:8}\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "$mergeable" != "CONFLICTING" ]]; then
+            set +e
+            merge_output=$(gh pr merge "$pr_number" --auto --merge --match-head-commit "$main_sha" 2>&1)
+            merge_exit=$?
+            set -e
+
+            if [[ "$merge_exit" -eq 0 ]]; then
+              echo "Enabled auto-merge for \`${main_sha:0:8}\`." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            pr_state=$(gh pr view "$pr_number" --json mergeable,mergeStateStatus)
+            mergeable=$(jq -r '.mergeable' <<< "$pr_state")
+            merge_state=$(jq -r '.mergeStateStatus' <<< "$pr_state")
+
+            if [[ "$merge_state" == "CLEAN" ]]; then
+              gh pr merge "$pr_number" --merge --match-head-commit "$main_sha"
+              echo "Merged sync PR directly for \`${main_sha:0:8}\` (checks already green)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            if [[ "$mergeable" != "CONFLICTING" ]]; then
+              printf '%s\n' "$merge_output" >&2
+              exit "$merge_exit"
+            fi
+          fi
+
+          marker="<!-- dev-sync-conflict:${main_sha} -->"
+          already_commented=$(gh pr view "$pr_number" --json comments | jq -r --arg marker "$marker" '[.comments[] | (.body // "") | contains($marker)] | any')
+          if [[ "$already_commented" != "true" ]]; then
+            comment_file="$RUNNER_TEMP/dev-sync-conflict.md"
+            cat > "$comment_file" <<EOF
+          ${marker}
+          Automatic merge is paused because \`main\` (\`${main_sha:0:8}\`) has merge conflicts with \`dev\`.
+
+          Resolve via a temporary branch from \`origin/dev\` (do not merge \`dev\` into \`main\`):
+          \`\`\`bash
+          git fetch origin
+          git checkout -b chore/sync-main-into-dev origin/dev
+          git merge --no-ff origin/main
+          # resolve conflicts, verify with vp run check:changed, then open a PR into dev
+          \`\`\`
+          EOF
+            gh pr comment "$pr_number" --body-file "$comment_file"
+          fi
+
+          echo "Merge conflicts detected between \`main\` (\`${main_sha:0:8}\`) and \`dev\`; PR left open for manual resolution." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::Sync PR #${pr_number} has merge conflicts with dev for ${main_sha:0:8}; resolve via a temporary branch from origin/dev."
