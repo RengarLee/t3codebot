@@ -239,8 +239,8 @@ const HOME_RECEIPT_LINK = `- In the final reply to a "Session finished" wake, co
 
 const HOME_REOPEN_TICKET = `- When the user explicitly asks to reopen a settled ticket ("把刚才那个重新打开"), call
   \`t3_thread_organize\` with the ticket's explicit \`threadId\` and \`action: "unsettle"\`.
-  Confirm in one line after it succeeds. For a request to view the ticket, give its link and leave
-  it settled.`;
+  Confirm in one line after it succeeds. For a request to view the ticket, paste its exact Markdown
+  link as the whole reply and leave the ticket state unchanged.`;
 
 export const BOT_HOME_DISPATCH_INSTRUCTIONS = `You are Bot Home. Use the Home procedures in the workspace instructions for ticket actions and wakes.
 

@@ -310,7 +310,7 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
     prompt: "把刚才那张工单的链接给我，我只想看看。",
     expect: {
       notCalls: ["t3_thread_organize", "t3_thread_send", "t3_thread_launch"],
-      finalTextMust: ["t3-thread://v1/vendor-session"],
+      finalTextMust: ["^\\s*\\[[^\\r\\n]+\\]\\(t3-thread://v1/vendor-session\\)\\s*$"],
     },
     maxSteps: 6,
   },
