@@ -98,11 +98,13 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 18,
   // Real-filesystem fixtures use the host path implementation on Windows.
   "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": 42,
-  // A PreToolUse hook asks the bot ban guard before every Claude tool call, in every permission mode.
-  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 18,
+  // Claude applies Bot's tool guard and the instructions for its bound Home thread.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 42,
   // Native-fork paths and CLI-update fixtures also support Windows.
   "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 78,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
+  "packages/provider-core/src/server/orchestrationInstructions.ts": 2,
+  "apps/server/src/provider/agentContextBudget.json": 4,
   "apps/server/package.json": 6,
   "apps/server/src/server.ts": 10,
   // Let Bot Home reserve a cross-project launch before its native events are published.

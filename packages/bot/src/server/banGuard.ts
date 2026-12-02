@@ -21,6 +21,7 @@ export interface BotToolGuardInput {
 
 /** The message to refuse with, or null to let the call or turn go ahead. */
 export type BotToolGuard = (input: BotToolGuardInput) => Effect.Effect<string | null>;
+type BotThreadInstructions = (threadId: string) => Effect.Effect<string>;
 
 /** Drivers whose every tool call reaches the guard, so their turns start without an admission check. */
 export const INTERCEPTED_PROVIDERS: ReadonlySet<string> = new Set(["claudeAgent"]);
@@ -48,7 +49,11 @@ type ClaudePreToolUseOutput =
 
 export interface BotToolGuardRegistryShape {
   /** Installs the guard until the scope closes. The latest registration wins. */
-  readonly register: (guard: BotToolGuard) => Effect.Effect<void, never, Scope.Scope>;
+  readonly register: (
+    guard: BotToolGuard,
+    instructions?: BotThreadInstructions,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly threadInstructions: BotThreadInstructions;
   /** Asks the guard about one tool call. Any failure of the guard refuses the call. */
   readonly checkToolCall: (
     input: BotToolGuardInput & { readonly toolName: string },
@@ -71,7 +76,7 @@ export interface BotToolGuardRegistryShape {
 export function makeBotToolGuardRegistry(
   mode: "strict" | "pass-through",
 ): BotToolGuardRegistryShape {
-  let current: BotToolGuard | undefined;
+  let current: { guard: BotToolGuard; instructions: BotThreadInstructions | undefined } | undefined;
   const registered = Latch.makeUnsafe(false);
   const unguarded = () => mode === "pass-through" && current === undefined;
 
@@ -81,7 +86,7 @@ export function makeBotToolGuardRegistry(
       : registered.await.pipe(
           Effect.timeoutOption(REGISTRATION_WAIT),
           Effect.flatMap((ready) => {
-            const guard = current;
+            const guard = current?.guard;
             if (Option.isNone(ready) || guard === undefined) {
               return Effect.logWarning("Bot hard-ban guard is not registered; refusing.").pipe(
                 Effect.as(GUARD_UNAVAILABLE_MESSAGE),
@@ -97,19 +102,23 @@ export function makeBotToolGuardRegistry(
         );
 
   return {
-    register: (guard) =>
+    register: (guard, instructions) =>
       Effect.acquireRelease(
         Effect.sync(() => {
-          current = guard;
+          const registration = { guard, instructions };
+          current = registration;
           registered.openUnsafe();
+          return registration;
         }),
-        () =>
+        (registration) =>
           Effect.sync(() => {
-            if (current !== guard) return;
+            if (current !== registration) return;
             current = undefined;
             registered.closeUnsafe();
           }),
-      ),
+      ).pipe(Effect.asVoid),
+    threadInstructions: (threadId) =>
+      Effect.suspend(() => current?.instructions?.(threadId) ?? Effect.succeed("")),
     checkToolCall: check,
     claudePreToolUse: (hookInput, thread) =>
       check({

@@ -1,7 +1,6 @@
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 import type { HttpServerRequest } from "effect/http";
 import type {
@@ -10,7 +9,7 @@ import type {
   BotSessionsRequest,
   BotSessionsResponse,
 } from "../contracts.ts";
-import type { BotToolGuard } from "./banGuard.ts";
+import type { BotToolGuardRegistryShape } from "./banGuard.ts";
 
 export class BotHostError extends Schema.TaggedError<
   BotHostError,
@@ -354,7 +353,7 @@ export interface BotServerHostShape {
    * Consults the guard before every tool call the host can intercept, in every permission mode,
    * and before each turn on a provider it cannot, until the scope closes.
    */
-  readonly registerToolGuard: (guard: BotToolGuard) => Effect.Effect<void, never, Scope.Scope>;
+  readonly registerToolGuard: BotToolGuardRegistryShape["register"];
   /** Writes a timeline notice without starting a provider turn. */
   readonly postNotice: (input: {
     readonly threadId: string;

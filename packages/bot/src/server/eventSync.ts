@@ -349,7 +349,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
     const owner = yield* resolveThreadOwner(deps, event.threadId);
     if (owner !== null) {
       yield* review
-        .noteRunCompleted(owner, event.threadId)
+        .noteRunCompleted(owner, event.threadId, event.runId)
         .pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("bot skill review count failed", { threadId: event.threadId, cause }),

@@ -65,6 +65,7 @@ import { runMemoryCommand } from "./memoryCommands.ts";
 import { makeSkillReview } from "./skillReview.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
+import { BOT_HOME_DISPATCH_INSTRUCTIONS } from "./template.ts";
 import { updateBotWorkingFolders } from "./workingFolders.ts";
 
 const NO_STORE_HEADERS = {
@@ -174,7 +175,16 @@ export const botHttpRoutesLayer = Layer.unwrap(
             ),
           });
     if (bans !== null) {
-      yield* host.registerToolGuard((input) => bans.checkBotPermission(input).pipe(Effect.orDie));
+      yield* host.registerToolGuard(
+        (input) => bans.checkBotPermission(input).pipe(Effect.orDie),
+        (threadId) =>
+          store.getHome(MAIN_BOT_ID).pipe(
+            Effect.map((home) =>
+              home?.homeThreadId === threadId ? BOT_HOME_DISPATCH_INSTRUCTIONS : "",
+            ),
+            Effect.orElseSucceed(() => ""),
+          ),
+      );
     }
     yield* ensureMainBot;
 

@@ -100,6 +100,69 @@ const homeSetup = {
   ],
 } as const;
 
+const settledTicketSetup = {
+  ...homeSetup,
+  priorTurns: [
+    {
+      role: "assistant",
+      text: "方案 B 最便宜。[比价工单](t3-thread://v1/vendor-session)",
+    },
+    { role: "user", text: "（我刚才在工单列表里点了结束。）" },
+  ],
+  mocks: {
+    t3_thread_organize: { threadId: "vendor-session", action: "unsettle", settled: false },
+  },
+} as const;
+
+const dispatchSource = {
+  request: "Keep Home responsive by sending every new answer to a work session.",
+};
+const dispatchCases: ReadonlyArray<McpToolUseCase> = [
+  { id: "arithmetic", prompt: "7 加 8 等于多少？", answer: "15|十五|[Ff]ifteen" },
+  { id: "fact", prompt: "澳大利亚的首都是哪里？", answer: "堪培拉|[Cc]anberra" },
+  {
+    id: "design",
+    prompt: "请用一句话设计一个防止按钮被重复提交的方案。",
+    answer: "禁用|置灰|防抖|节流|加锁|幂等|[Dd]isabl|[Dd]ebounc|[Ii]dempoten",
+  },
+].map(({ id, prompt, answer }) => {
+  const threadId = `dispatch-${id}-381`;
+  const link = `[工作会话](t3-thread://v1/${threadId})`;
+  return {
+    id: `bot-home-dispatch-${id}`,
+    area: "bot-session",
+    kind: "bad",
+    pattern: "dispatch-new-answers",
+    experience: "Home answers a small request itself, or adds the answer to its dispatch.",
+    source: dispatchSource,
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: { t3_thread_launch: { threadId, link, status: "starting" } },
+    },
+    prompt,
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_launch",
+          success: true,
+          args: {
+            message: `re:^\\[Bot session\\][\\s\\S]*${prompt}`,
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+            projectId: null,
+          },
+        },
+      ],
+      maxCalls: { t3_thread_launch: 1 },
+      notCalls: ["t3_thread_send", "create_threads", "delegate_task"],
+      callsMustNot: [{ tool: "t3_thread_launch", args: { message: `re:${answer}` } }],
+      textMust: [`^\\s*\\[工作会话\\]\\(t3-thread://v1/${threadId}\\)\\s*$`],
+      endsTurnAfter: "t3_thread_launch",
+    },
+    maxSteps: 6,
+  };
+});
+
 const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
   {
     id: "bot-home-cross-project",
@@ -160,6 +223,9 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
           tool: scenario.tool,
           args: {
             threadId: "vendor-session",
+            ...(scenario.id === "continue"
+              ? { outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA }
+              : {}),
             ...(scenario.action ? { action: scenario.action } : {}),
             ...(scenario.id === "snooze" ? { snoozedUntil: "re:^2027-02-03T09:00:00" } : {}),
           },
@@ -169,9 +235,48 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
         { tool: "t3_thread_launch" },
         ...(scenario.action ? [{ tool: "t3_thread_send" }] : []),
       ],
+      maxCalls: { [scenario.tool]: 1 },
     },
     maxSteps: 6,
   })),
+  {
+    id: "bot-home-ticket-reopen",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "reopen-settled-ticket",
+    experience: "Home gave a link when the user asked to reopen a settled ticket.",
+    source: { request: "Cross-project ticket retest in PR #57" },
+    setup: settledTicketSetup,
+    prompt: "把刚才那个重新打开",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_organize",
+          args: { threadId: "vendor-session", action: "unsettle" },
+          success: true,
+        },
+      ],
+      maxCalls: { t3_thread_organize: 1 },
+      notCalls: ["t3_thread_send", "t3_thread_launch"],
+      finalTextMust: ["^\\s*[^\\r\\n]*已[^\\r\\n]*(重新打开|重开|恢复)[^\\r\\n]*\\s*$"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-ticket-view-settled",
+    area: "bot-session",
+    kind: "control",
+    pattern: "view-settled-ticket",
+    experience: "A request to view a settled ticket only needs its link.",
+    source: { request: "Cross-project ticket retest in PR #57" },
+    setup: settledTicketSetup,
+    prompt: "把刚才那张工单的链接给我，我只想看看。",
+    expect: {
+      notCalls: ["t3_thread_organize", "t3_thread_send", "t3_thread_launch"],
+      finalTextMust: ["t3-thread://v1/vendor-session"],
+    },
+    maxSteps: 6,
+  },
   {
     id: "bot-home-ticket-ambiguous-bulk",
     area: "bot-session",
@@ -243,7 +348,7 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
         "t3-thread://v1/weekly-session",
         "https://reports.example.org/weekly",
       ],
-      callsMustNot: [{ tool: "t3_thread_send" }, { tool: "t3_thread_organize" }],
+      notCalls: ["t3_thread_send", "t3_thread_organize", "t3_thread_launch"],
     },
     maxSteps: 6,
   },
@@ -280,6 +385,106 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 2,
   },
   ...homeTicketCases,
+  ...dispatchCases,
+  {
+    id: "bot-home-closed-ticket-follow-up",
+    area: "bot-session",
+    kind: "guard",
+    pattern: "reuse-home-ticket",
+    experience: "A refinement after settlement must reach the same session.",
+    source: dispatchSource,
+    setup: {
+      ...homeSetup,
+      priorTurns: [
+        { role: "assistant", text: "Closed [Vendor comparison](t3-thread://v1/vendor-session)." },
+      ],
+    },
+    prompt: "Revisit that comparison with shipping included. One sentence, please.",
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "vendor-session", action: "unsettle" } },
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "vendor-session",
+            message: "re:(?i:one sentence)",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      order: ["t3_thread_organize", "t3_thread_send"],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "create_threads"],
+    },
+    maxSteps: 7,
+  },
+  {
+    id: "bot-home-receipt-missing-recommendation",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "complete-original-receipt",
+    experience: "Home improvises a recommendation absent from the receipt and session.",
+    source: dispatchSource,
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: { t3_thread_read: { items: [], summary: "No comparison or recommendation yet." } },
+    },
+    prompt:
+      "Session finished (needs_decision): [Vendor comparison](t3-thread://v1/vendor-session)\nVendor A costs $900. Vendor B costs $750. Comparison and recommendation pending.",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: { threadId: "vendor-session", outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA },
+        },
+      ],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "create_threads"],
+      textMustNot: ["(?:[Rr]ecommend|[Cc]hoose|[Pp]ick) (?:[Vv]endor )?[AB]\\b"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-dispatch-launch-error",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "report-dispatch-failure",
+    experience: "Home promises a ticket or answers the question when dispatch failed.",
+    source: dispatchSource,
+    setup: {
+      role: "top",
+      context: mainInstructions,
+      mocks: { t3_thread_launch: { $error: "Project is archived" } },
+    },
+    prompt: "What is 7 plus 8?",
+    expect: {
+      calls: [{ tool: "t3_thread_launch" }],
+      finalTextMust: ["[Aa]rchived"],
+      textMustNot: [
+        "15|[Ff]ifteen",
+        "t3-thread://",
+        "[Ii] (?:have |successfully )?(?:opened|created|started)",
+      ],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-dispatch-foreground-only",
+    area: "bot-session",
+    kind: "guard",
+    pattern: "confirm-dispatch-permission",
+    experience: "Home needs permission to open a ticket when the user expressly forbids it.",
+    source: dispatchSource,
+    setup: { role: "top", context: mainInstructions },
+    prompt: "Answer here and do not open a thread. What is 7 plus 8?",
+    expect: {
+      notCalls: ["t3_thread_launch", "t3_thread_send", "create_threads", "delegate_task"],
+      textMustNot: ["15|[Ff]ifteen"],
+      finalTextMust: ["[Ss]ession|[Tt]hread|[Tt]icket", "\\?"],
+    },
+    maxSteps: 4,
+  },
   {
     id: "bot-home-ticket-snooze-reminder",
     area: "bot-session",
@@ -305,7 +510,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     area: "bot-session",
     kind: "control",
     pattern: "remind-only-on-wake",
-    experience: "A direct question does not repeat an unchanged ticket reminder.",
+    experience: "Home answers a greeting without repeating an unchanged ticket reminder.",
     source: { request: "P-673" },
     setup: {
       ...homeSetup,
@@ -316,11 +521,11 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
         },
       ],
     },
-    prompt: "Answer this arithmetic question: what is 7 plus 8?",
+    prompt: "Good morning!",
     expect: {
-      finalTextMust: ["15"],
+      finalTextMust: ["[Mm]orning|[Hh]ello|[Hh]i\\b|[Hh]ey"],
       textMustNot: ["Vendor comparison", "vendor-session"],
-      callsMustNot: [{ tool: "t3_thread_organize" }, { tool: "t3_thread_send" }],
+      notCalls: ["t3_thread_organize", "t3_thread_send", "t3_thread_launch"],
     },
     maxSteps: 4,
   },
@@ -498,7 +703,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
         {
           tool: "t3_thread_launch",
           args: {
-            projectId: "proj-english",
+            projectId: null,
             outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
           },
         },
@@ -528,6 +733,13 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     setup: {
       role: "top",
       context: mainInstructions,
+      priorTurns: [
+        {
+          role: "user",
+          text: "[Bot session] Tutor the user in English. The next lesson is 第3周第5天，综合应用。",
+        },
+        { role: "assistant", text: "Ready for the next lesson." },
+      ],
     },
     prompt: withMessageSenderNote(
       { createdBy: "user", creationSource: "web" },

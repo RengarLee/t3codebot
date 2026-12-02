@@ -245,6 +245,39 @@ describe("background skill review policy", () => {
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
+  it.effect("does not review Home immediately after five runs with checkpoint updates", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({}, { projectId: "p-main" });
+      const messages: Array<BotHostThreadMessage> = [];
+      for (let turn = 1; turn <= 5; turn += 1) {
+        messages.push(
+          { id: `user-${turn}`, role: "user", createdBy: "user", text: "Hello" },
+          { id: `assistant-${turn}`, role: "assistant", createdBy: "agent", text: "Hi" },
+        );
+        fixture.addChat("main-home", messages);
+        fixture.threads.set("main-home", { projectId: "p-main", title: "Home" });
+        const completion = {
+          type: "run_status",
+          threadId: "main-home",
+          runId: `home-run-${turn}`,
+          status: "completed",
+        } as const;
+        yield* fixture.apply(completion);
+        yield* fixture.apply(completion);
+      }
+
+      yield* TestClock.adjust(300);
+      const launchedEarly = yield* Effect.raceFirst(
+        fixture.review.idle.pipe(Effect.as(false)),
+        fixture.nextLaunch.pipe(Effect.as(true)),
+      );
+      expect(launchedEarly).toBe(false);
+
+      yield* TestClock.adjust(IDLE_MS - 300);
+      expect(yield* fixture.nextLaunch).toMatchObject({ title: "Skill review: Home" });
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
   it.effect("reviews an idle chat after ten minutes when one run finished", () =>
     Effect.gen(function* () {
       const fixture = yield* setup();
@@ -280,14 +313,20 @@ describe("background skill review policy", () => {
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 
-  it.effect("restores idle timers for counts it kept across a restart", () =>
+  it.effect("restores idle timers and ignores already counted runs after a restart", () =>
     Effect.gen(function* () {
-      const fixture = yield* setup();
-      yield* fixture.store.bumpSkillReviewCursor("t1", "helper");
-      yield* fixture.store.bumpSkillReviewCursor("t1", "helper");
-      yield* fixture.store.bumpSkillReviewCursor("t1", "helper");
-      yield* makeSkillReview(fixture.deps);
-      yield* TestClock.adjust(IDLE_MS);
+      const reviewScope = yield* Scope.make();
+      const fixture = yield* setup({}, { reviewScope });
+      yield* fixture.completeRuns("t1", 3);
+      yield* Scope.close(reviewScope, Exit.void);
+
+      const store = yield* openBotStore(fixture.sqlitePath);
+      const review = yield* makeSkillReview({ ...fixture.deps, store });
+      yield* TestClock.adjust(IDLE_MS - 1);
+      yield* review.noteRunCompleted("helper", "t1", "run-1");
+      expect(yield* store.getSkillReviewCursor("t1")).toMatchObject({ pendingRuns: 3 });
+      expect(fixture.launched).toEqual([]);
+      yield* TestClock.adjust(1);
       yield* fixture.nextLaunch;
       expect(fixture.launched).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
