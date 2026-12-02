@@ -12,6 +12,7 @@ import type {
 const HOME_CONTEXT_LIMITS = {
   idleMs: 30 * 60_000,
   windowFraction: 0.5,
+  maxUsedTokens: 120_000,
   turnsWithoutUsage: 24,
   handoffTurns: 6,
   quoteCharacters: 500,
@@ -31,7 +32,11 @@ function atContextBoundary(context: BotHostHomeContext, now: number) {
     DateTime.formatIsoDate(previous) !== DateTime.formatIsoDate(current) ||
     (context.usage === null
       ? context.turns >= HOME_CONTEXT_LIMITS.turnsWithoutUsage
-      : context.usage.usedTokens >= context.usage.maxTokens * HOME_CONTEXT_LIMITS.windowFraction)
+      : context.usage.usedTokens >=
+        Math.min(
+          context.usage.maxTokens * HOME_CONTEXT_LIMITS.windowFraction,
+          HOME_CONTEXT_LIMITS.maxUsedTokens,
+        ))
   );
 }
 

@@ -95,29 +95,39 @@ function receipt(threadId: string, id = threadId, kind: "delivery" | "urgent" = 
   };
 }
 
-it.effect.each(["idle", "half full", "new local day", "missing usage", "below threshold"])(
-  "applies the Home reset policy when %s",
-  (scenario) =>
-    Effect.gen(function* () {
-      const { context, delivery, sent } = yield* fixture();
-      if (scenario === "idle") context.lastActiveAt = iso(now - 30 * 60_000);
-      if (scenario === "half full") context.usage = { usedTokens: 50, maxTokens: 100 };
-      if (scenario === "new local day") {
-        const local = DateTime.makeZonedUnsafe(now, { timeZone: DateTime.zoneMakeLocal() });
-        const midnight = DateTime.toEpochMillis(DateTime.startOf(local, "day"));
-        yield* TestClock.setTime(midnight);
-        context.lastActiveAt = iso(midnight - 1_000);
-      }
-      if (scenario === "missing usage") {
-        context.usage = null;
-        context.turns = 24;
-      }
-      if (scenario === "below threshold") context.turns = 24;
-      yield* delivery.publish(receipt("report", "report", "urgent"));
-      expect(sent).toHaveLength(1);
-      expect(sent[0]?.freshContext).toBe(scenario === "below threshold" ? undefined : true);
-      if (scenario === "below threshold") expect(sent[0]?.text).toBe("Result for report");
-    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+it.effect.each([
+  { scenario: "idle", resets: true },
+  { scenario: "half full", usage: { usedTokens: 100_000, maxTokens: 200_000 }, resets: true },
+  {
+    scenario: "at the token cap",
+    usage: { usedTokens: 120_000, maxTokens: 1_000_000 },
+    resets: true,
+  },
+  {
+    scenario: "below the token cap",
+    usage: { usedTokens: 119_000, maxTokens: 1_000_000 },
+    turns: 24,
+    resets: false,
+  },
+  { scenario: "new local day", resets: true },
+  { scenario: "missing usage", usage: null, turns: 24, resets: true },
+])("applies the Home reset policy for $scenario", ({ scenario, usage, turns, resets }) =>
+  Effect.gen(function* () {
+    const { context, delivery, sent } = yield* fixture();
+    if (scenario === "idle") context.lastActiveAt = iso(now - 30 * 60_000);
+    if (scenario === "new local day") {
+      const local = DateTime.makeZonedUnsafe(now, { timeZone: DateTime.zoneMakeLocal() });
+      const midnight = DateTime.toEpochMillis(DateTime.startOf(local, "day"));
+      yield* TestClock.setTime(midnight);
+      context.lastActiveAt = iso(midnight - 1_000);
+    }
+    if (usage !== undefined) context.usage = usage;
+    if (turns !== undefined) context.turns = turns;
+    yield* delivery.publish(receipt("report", "report", "urgent"));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.freshContext).toBe(resets ? true : undefined);
+    if (!resets) expect(sent[0]?.text).toBe("Result for report");
+  }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
 );
 
 it.effect("hands off six rounds and only older questions still awaiting a reply", () =>
