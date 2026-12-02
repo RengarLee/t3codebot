@@ -615,7 +615,7 @@ export function BotsSettingsView({
   renderAddFolderDialog,
 }: BotsSettingsViewProps) {
   const t = createBotTranslator(locale);
-  const bots = useBotList(httpBaseUrl);
+  const bots = useBotList(httpBaseUrl).filter((bot) => bot.id === MAIN_BOT_ID);
   const { openHome, openingBotId, failedBotId } = useOpenBotHome(httpBaseUrl, onOpenThread);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [openSkill, setOpenSkill] = useState<{
@@ -721,7 +721,7 @@ export function BotsSettingsView({
         httpBaseUrl={httpBaseUrl}
         t={t}
         bots={orderedBots}
-        botId={null}
+        botId={MAIN_BOT_ID}
         onOpenSkill={onOpenSkill}
         onOpenThread={onOpenThread}
       />

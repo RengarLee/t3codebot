@@ -260,7 +260,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_HEALTH_ROUTE,
       Effect.gen(function* () {
         const { bots } = yield* listStateDirBots(stateDir);
-        return jsonOk(createBotHealthPayload(bots.length));
+        return jsonOk(createBotHealthPayload(bots.filter((bot) => bot.id === MAIN_BOT_ID).length));
       }),
     );
 
@@ -276,10 +276,8 @@ export const botHttpRoutesLayer = Layer.unwrap(
           Effect.option,
         );
         if (input._tag === "None") return jsonError("Invalid session query.");
-        const homes = yield* store.getHomesByBot();
-        const projectIds = [...homes.values()].flatMap((home) =>
-          home.projectId === null ? [] : [home.projectId],
-        );
+        const mainHome = yield* store.getHome(MAIN_BOT_ID);
+        const projectIds = mainHome?.projectId == null ? [] : [mainHome.projectId];
         const parent = yield* homeDeps.orchestration.getThread(input.value.parentThreadId);
         const dispatches = yield* store.activity.dispatchParents();
         if (
@@ -397,8 +395,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
             .getHomesByBot()
             .pipe(Effect.orElseSucceed(() => new Map<string, BotHome>()));
         }
-        const result = yield* listStateDirBots(stateDir, homes);
-        return jsonOk(result);
+        const listed = yield* listStateDirBots(stateDir, homes);
+        const bots = listed.bots.filter((bot) => bot.id === MAIN_BOT_ID);
+        return jsonOk({ directory: listed.directory, bots });
       }),
     );
 

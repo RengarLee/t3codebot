@@ -10,6 +10,7 @@ import {
 } from "@t3tools/bot/server/host";
 export { botStoreLayer } from "@t3tools/bot/server/db";
 import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
+import { getRetiredBotProjectIds } from "@t3tools/bot/server/db";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
 import {
   AuthOrchestrationOperateScope,
@@ -1016,6 +1017,22 @@ const layerBotServerHostLive = Layer.effect(
     };
   }),
 );
+
+export const readHiddenBotProjectIds = Effect.fn("botHost.readHiddenProjectIds")(function* (
+  stateDir: string,
+  sql: SqlClient.SqlClient,
+) {
+  const projects = yield* sql<{ id: ProjectId; workspaceRoot: string }>`
+    SELECT project_id AS id, workspace_root AS workspaceRoot FROM projection_projects
+    WHERE deleted_at IS NULL
+  `.pipe(
+    NodeSqliteClient.readOnly,
+    Effect.orElseSucceed(() => []),
+  );
+  if (projects.length === 0) return {};
+  const hiddenProjectIds = yield* getRetiredBotProjectIds(stateDir, projects);
+  return hiddenProjectIds.length === 0 ? {} : { hiddenProjectIds };
+});
 
 /**
  * Single server mount point wired in `apps/server/src/server.ts`.

@@ -12,16 +12,15 @@ export const isLiveSessionStatus = (status: string | null | undefined) =>
   ["preparing", "queued", "starting", "running", "waiting"].includes(status ?? "idle");
 
 export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (deps: BotHomeDeps) {
-  const homes = yield* deps.store.getHomesByBot();
-  const projectIds = [...homes.values()].flatMap((home) => home.projectId ?? []);
-  const homeIds = new Set([...homes.values()].map((home) => home.homeThreadId));
-  const crossIds = yield* deps.store.activity.crossThreadIds();
+  const home = yield* deps.store.getHome(MAIN_BOT_ID);
+  if (home?.projectId == null) return [];
+  const crossIds = yield* deps.store.activity.crossThreadIds(MAIN_BOT_ID);
   const crossSet = new Set(crossIds);
-  const threads = yield* deps.orchestration.readOpenSessions(projectIds, crossIds);
+  const threads = yield* deps.orchestration.readOpenSessions([home.projectId], crossIds);
   const hidden = yield* deps.store.activity.hiddenTickets(threads.map((thread) => thread.threadId));
   return threads.filter(
     (thread) =>
-      !homeIds.has(thread.threadId) &&
+      thread.threadId !== home.homeThreadId &&
       !hidden.has(thread.threadId) &&
       (crossSet.has(thread.threadId) || !maintenanceKind(thread.title)),
   );
@@ -63,17 +62,12 @@ export const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (dep
   if (threads.length === 0) return { threads, receipts: [] };
   const byId = new Map(threads.map((thread) => [thread.threadId, thread]));
   const ids = [...byId.keys()];
-  const homes = yield* deps.store.getHomesByBot();
-  const receipts = yield* Effect.forEach([...homes.keys()], (botId) =>
-    deps.store.listSessionReceipts(botId, ids),
-  );
+  const receipts = yield* deps.store.listSessionReceipts(MAIN_BOT_ID, ids);
   return {
     threads,
-    receipts: receipts
-      .flat()
-      .filter((receipt) =>
-        botReceiptMatchesRun(byId.get(receipt.threadId) ?? null, receipt.runId, receipt.receivedAt),
-      ),
+    receipts: receipts.filter((receipt) =>
+      botReceiptMatchesRun(byId.get(receipt.threadId) ?? null, receipt.runId, receipt.receivedAt),
+    ),
   };
 });
 

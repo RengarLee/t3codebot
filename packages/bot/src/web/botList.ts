@@ -4,6 +4,7 @@ import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { HttpClientError } from "effect/http";
 
 import {
+  MAIN_BOT_ID,
   isBotBackgroundThreadTitle,
   type BotSessionReceiptView,
   type BotSummary,
@@ -168,7 +169,8 @@ function useBotListSnapshot(httpBaseUrl: string | null | undefined) {
 }
 
 export function useBotList(httpBaseUrl: string | null | undefined): ReadonlyArray<BotSummary> {
-  return useBotListSnapshot(httpBaseUrl) ?? EMPTY_BOTS;
+  const bots = useBotListSnapshot(httpBaseUrl);
+  return useMemo(() => bots?.filter((bot) => bot.id === MAIN_BOT_ID) ?? EMPTY_BOTS, [bots]);
 }
 
 /** While bot projects are unknown, upkeep threads are held back by title so they never flash. */

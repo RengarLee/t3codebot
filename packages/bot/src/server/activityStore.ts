@@ -64,12 +64,12 @@ export function makeActivityStore(
           .all()
           .map((row) => ({ threadId: String(row.thread_id), parentId: String(row.parent_id) })),
       ),
-    crossThreadIds: () =>
+    crossThreadIds: (botId?: string) =>
       op("crossThreadIds", () =>
         db
           .prepare(`SELECT d.thread_id FROM bot_dispatches d LEFT JOIN bot_activity_threads t USING(thread_id)
-        WHERE coalesce(t.deleted,0)=0`)
-          .all()
+        WHERE coalesce(t.deleted,0)=0 AND (? IS NULL OR d.bot_id=?)`)
+          .all(botId ?? null, botId ?? null)
           .map((row) => String(row.thread_id)),
       ),
     hasRun: (runId: string, status: string | null) =>

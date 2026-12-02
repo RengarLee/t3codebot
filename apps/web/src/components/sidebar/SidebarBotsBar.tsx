@@ -90,9 +90,9 @@ export function SidebarBotsBar() {
               </ThreadHoverCardPopup>
             </Tooltip>
           )}
-          renderBotTrailing={() =>
+          renderBotTrailing={(bot) =>
             environmentId === null ? null : (
-              <BotSidebarStatusPills bots={bots} environmentId={environmentId} locale={locale} />
+              <BotSidebarStatusPills bot={bot} environmentId={environmentId} locale={locale} />
             )
           }
         />
@@ -102,16 +102,16 @@ export function SidebarBotsBar() {
 }
 
 function BotSidebarStatusPills({
-  bots,
+  bot,
   environmentId,
   locale,
 }: {
-  readonly bots: ReadonlyArray<BotSummary>;
+  readonly bot: BotSummary;
   readonly environmentId: EnvironmentId;
   readonly locale: string | undefined;
 }) {
   const t = createBotTranslator(locale);
-  const { threads, receipts } = useBotTicketThreads(environmentId, bots);
+  const { threads, receipts } = useBotTicketThreads(environmentId, [bot]);
   const activeSessions = threads.filter((thread) => thread.settledOverride !== "settled");
   const now = useSnoozeWakeClock(activeSessions);
   const { attentionCount, runningCount, doneCount } = countBotActiveSessionStatuses(

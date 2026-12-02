@@ -23,7 +23,7 @@ import {
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
-import { openBotStore } from "./db.ts";
+import { getRetiredBotProjectIds, openBotStore } from "./db.ts";
 import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
 import {
@@ -347,5 +347,87 @@ describe("bot server module", () => {
         ({ dispose }) => Effect.promise(() => dispose()),
       );
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect(
+    "hides retired sub-bots from /api/bots/list and /api/bots/health while preserving their files and identifying their projects",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fs.makeTempDirectoryScoped();
+        const store = yield* openBotStore((yield* resolveBotStoragePaths(stateDir)).sqlitePath);
+        const legacy = yield* createBotInStateDir(stateDir, {
+          id: "english-helper",
+          name: "英语学习助手",
+          summary: "Legacy sub-bot",
+        });
+        yield* store.upsertHome(MAIN_BOT_ID, {
+          homeThreadId: "home-main",
+          projectId: "proj-main",
+        });
+        yield* store.upsertHome(legacy.id, {
+          homeThreadId: "home-legacy",
+          projectId: "d3271583-f33d-48ed-b408-7d833bf5397c",
+        });
+
+        const routes = botHttpRoutesLayer.pipe(
+          Layer.provide(
+            Layer.succeed(BotServerHost, {
+              stateDir,
+              authorize: () => Effect.void,
+              readHomeBanEvidence: () => Effect.die("unused"),
+              registerToolGuard: () => Effect.void,
+              postNotice: () => Effect.void,
+            }),
+          ),
+          Layer.provide(nodeLayer),
+        );
+        const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+          (web) =>
+            Effect.promise(async () => {
+              const listResponse = await web.handler(
+                new Request(`http://localhost${BOT_LIST_ROUTE}`, { method: "GET" }),
+                services,
+              );
+              expect(listResponse.status).toBe(200);
+              const listPayload = (await listResponse.json()) as {
+                directory: string;
+                bots: Array<{ id: string; projectId: string | null }>;
+              };
+              expect(listPayload.bots.map((bot) => bot.id)).toEqual([MAIN_BOT_ID]);
+
+              const healthResponse = await web.handler(
+                new Request(`http://localhost${BOT_HEALTH_ROUTE}`, { method: "GET" }),
+                services,
+              );
+              expect(healthResponse.status).toBe(200);
+              expect(await healthResponse.json()).toEqual({
+                ok: true,
+                module: "t3codebot",
+                botsCount: 1,
+              });
+            }),
+          ({ dispose }) => Effect.promise(() => dispose()),
+        );
+
+        const botsDir = (yield* resolveBotStoragePaths(stateDir)).directory;
+        const legacyId = "d3271583-f33d-48ed-b408-7d833bf5397c";
+        expect(
+          yield* getRetiredBotProjectIds(stateDir, [
+            { id: legacyId, workspaceRoot: path.join(stateDir, "moved") },
+            { id: "orphan", workspaceRoot: path.join(botsDir, "old-writer", "workspace") },
+            { id: "proj-main", workspaceRoot: path.join(botsDir, "main", "workspace") },
+            { id: "internal", workspaceRoot: path.join(botsDir, "_shared", "workspace") },
+            {
+              id: "ordinary",
+              workspaceRoot: path.join(stateDir, "other", "english-helper", "workspace"),
+            },
+          ]),
+        ).toEqual([legacyId, "orphan"]);
+        expect(yield* fs.exists(path.join(legacy.path, "bot.yaml"))).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
