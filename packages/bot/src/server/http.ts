@@ -7,10 +7,13 @@ import {
 } from "../contracts.ts";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import * as Duration from "effect/Duration";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import {
@@ -27,6 +30,7 @@ import {
   BotMemoryTallyRequestSchema,
   BotMemoryTallyResponseSchema,
   BOT_SESSION_RECEIPTS_ROUTE,
+  BOT_TICKETS_STREAM_ROUTE,
   BotSessionReceiptsResponseSchema,
   BOT_SESSIONS_ROUTE,
   BotSessionsRequestSchema,
@@ -54,8 +58,7 @@ import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
-import { readOpenSnapshot, writeOpenSessionLedger } from "./openSessions.ts";
-import { ThreadId } from "@t3tools/contracts";
+import { readTicketsSnapshot, writeOpenSessionLedger } from "./openSessions.ts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import { MEMORY_CLI_PATH, writeMemoryCli } from "./memoryCli.ts";
@@ -73,6 +76,9 @@ import { updateBotWorkingFolders } from "./workingFolders.ts";
 const NO_STORE_HEADERS = {
   "cache-control": "no-store",
 } as const;
+
+// Cloudflare closes a stream after about 100 idle seconds.
+const HEARTBEAT_INTERVAL = Duration.seconds(20);
 
 export const createBotHealthPayload = (botsCount = 0): BotHealthResponse => ({
   ok: true,
@@ -151,10 +157,16 @@ export const botHttpRoutesLayer = Layer.unwrap(
     const store =
       sharedStore._tag === "Some" ? sharedStore.value : yield* openBotStore(paths.sqlitePath);
 
+    const ticketsChanged = yield* Effect.acquireRelease(
+      PubSub.sliding<void>({ capacity: 1, replay: 1 }),
+      PubSub.shutdown,
+    );
+    const publishTicketsChanged = PubSub.publish(ticketsChanged, undefined).pipe(Effect.asVoid);
+    yield* publishTicketsChanged;
     const homeDeps: BotHomeDeps | null =
       host.orchestration === undefined
         ? null
-        : { stateDir, store, orchestration: host.orchestration };
+        : { stateDir, store, orchestration: host.orchestration, publishTicketsChanged };
     // Two clients opening Home at once must not launch two Home threads.
     const homeLock = yield* Semaphore.make(1);
 
@@ -340,36 +352,55 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_SESSION_RECEIPTS_ROUTE,
       Effect.gen(function* () {
         if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
-        const { threads, receipts } = yield* readOpenSnapshot(homeDeps);
-        const receiptViews = receipts.map(({ receivedAt, ...receipt }) => ({
-          ...receipt,
-          threadId: ThreadId.make(receipt.threadId),
-          updatedAt: receivedAt,
-        }));
+        const snapshot = yield* readTicketsSnapshot(homeDeps);
         const request = yield* HttpServerRequest.HttpServerRequest;
-        if (!new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")) {
-          return jsonOk(yield* encodeReceiptsResponse(receiptViews));
-        }
-        const recentlySettled = yield* store.activity.recentSettledDispatches(MAIN_BOT_ID);
-        const tickets = new Map(
-          recentlySettled.map((thread) => [thread.threadId, thread.projectId]),
-        );
-        for (const { threadId, projectId } of threads) {
-          if (projectId) tickets.set(threadId, projectId);
-        }
         return jsonOk(
-          yield* encodeTicketsSnapshot({
-            receipts: receiptViews,
-            tickets: [...tickets].map(([threadId, projectId]) => ({
-              threadId: ThreadId.make(threadId),
-              projectId,
-            })),
-          }),
+          new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")
+            ? yield* encodeTicketsSnapshot(snapshot)
+            : yield* encodeReceiptsResponse(snapshot.receipts),
         );
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
           BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const ticketsStreamRoute = HttpRouter.add("GET", BOT_TICKETS_STREAM_ROUTE, (request) =>
+      host.authorize(request, "read").pipe(
+        Effect.match({
+          onFailure: (error) => jsonError(error.detail, error.status),
+          onSuccess: ({ awaitInvalidation }) => {
+            if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
+            const snapshots = Stream.fromPubSub(ticketsChanged).pipe(
+              Stream.mapEffect(() =>
+                readTicketsSnapshot(homeDeps).pipe(
+                  Effect.flatMap(encodeTicketsSnapshot),
+                  Effect.map((snapshot) => `data: ${JSON.stringify(snapshot)}\n\n`),
+                ),
+              ),
+              Stream.changes,
+              Stream.catch((error) =>
+                Stream.fromEffect(Effect.logWarning("bot ticket stream ended", { error })).pipe(
+                  Stream.drain,
+                ),
+              ),
+            );
+            const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(Stream.map(() => ": ping\n\n"));
+            return HttpServerResponse.stream(
+              snapshots.pipe(
+                Stream.merge(heartbeat, { haltStrategy: "left" }),
+                Stream.interruptWhen(awaitInvalidation),
+                Stream.encodeText,
+              ),
+              {
+                contentType: "text/event-stream",
+                // no-transform keeps compression from buffering the stream.
+                headers: { "cache-control": "no-store, no-transform", "x-accel-buffering": "no" },
+              },
+            );
+          },
         }),
       ),
     );
@@ -673,6 +704,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       healthRoute,
       sessionsRoute,
       receiptsRoute,
+      ticketsStreamRoute,
       activityRoute,
       memoryTallyRoute,
       listBotsRoute,

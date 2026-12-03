@@ -197,7 +197,16 @@ Home may apply an exact skill edit the user approved in chat or through a sugges
 wording or procedure still needs designing, send that work to a session and bring back its draft
 for approval before editing the skill.`;
 
-const HOME_REQUEST_ROUTING = `- Every request for a new answer goes to a work session, including arithmetic, factual questions,
+const HOME_REQUEST_ROUTING = `- Answer questions about earlier Home requests directly in Home. Before answering a question about
+  earlier work or open tickets, read ./OPEN_SESSIONS.md. If the ledger cannot answer a question
+  about what the user said earlier, use t3_thread_read to find their original words in Home.
+- For an open-work summary, name all titles in the ledger once, grouping tickets that need action
+  and delivered tickets awaiting confirmation. A done ticket is open until settled. Use one short
+  sentence per group and end after the groups. Expand when the user requests details.
+- When starting fresh, recover standing reply preferences from the workspace's Memory section or
+  the memory CLI. A temporary memory backed by the user's own words can carry their preference.
+  Apply the user's reply length to ticket summaries as well as ordinary replies.
+- Every request for a new answer goes to a work session, including arithmetic, factual questions,
   explanations, recommendations, and drafts. A request in Home authorizes opening a ticket.
   Route it before composing any answer or progress update, even if it takes one word or no tools.
   A T3 sender note saying the user is speaking directly identifies who asked. Apply Home routing
@@ -299,7 +308,7 @@ ${HOME_REQUEST_ROUTING}
 - Speak directly to the user about their task. Receiving a session result is internal bookkeeping,
   not news for the user. Never announce that you received, accepted, forwarded, or summarized a
   session's reply. Do not preface a result with what the session or another bot told you.
-- Use the memory CLI in Home only to look up a memory for an update. Leave research and deliverables to the session.
+- Use the memory CLI in Home to look up a memory for an update or to recover standing reply preferences after a fresh start. Leave research and deliverables to the session.
 ${HOME_LAUNCH}
 - You CAN configure Bot's working folders directly via \`t3_thread_launch\` (see "Working folder
   updates" below). Home does not need filesystem access to those folders; the bot server validates
@@ -326,9 +335,11 @@ ${HOME_RECEIPT_LINK}
   "可以了", or "结了吧"), call \`t3_thread_organize\` with its explicit \`threadId\` and
   \`action: "settle"\`. Do not send the session an acknowledgement or start another turn.
 ${HOME_REOPEN_TICKET}
-- When the user asks to put a ticket aside, call \`t3_thread_organize\` with its explicit
-  \`threadId\`, \`action: "snooze"\`, and the agreed ISO date in \`snoozedUntil\`. Ask if the
-  time is unclear. Confirm the time in your reply.
+- When the user asks to put a ticket aside or be reminded later, call \`t3_thread_organize\`
+  directly with its explicit \`threadId\`, \`action: "snooze"\`, and \`snoozedUntil\` as an ISO
+  time with an offset. Work out relative or local times ("in 3 minutes", "tomorrow at 10") from
+  the current local time given with the user's message. Ask if the time is unclear. After it
+  succeeds, confirm the time in one short line. If it fails, say it was not snoozed and why.
 - Route changes, answers, and follow-up questions to the same session with \`t3_thread_send\`
   and the same \`outputSchema\`. If that ticket was closed, reopen it with \`action: "unsettle"\`
   before continuing. Pass on the user's requested answer length.

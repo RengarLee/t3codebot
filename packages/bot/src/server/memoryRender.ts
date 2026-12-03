@@ -8,19 +8,28 @@ import {
   formatShortId,
   type MemoryBan,
   type MemoryDomain,
+  type MemoryItem,
   type MemoryStoreShape,
   type RankedMemoryItem,
   type ReceiptTags,
 } from "./memoryStore.ts";
 
+export const isPendingRule = (row: MemoryItem) =>
+  row.status === "temp" && row.pinned && row.source === "user";
+
 export const readActiveMemory = Effect.fn("bot.memory.readActive")(function* (
   memory: MemoryStoreShape,
 ) {
   const now = DateTime.formatIso(yield* DateTime.now);
+  const temp = [
+    ...(yield* memory.list("note", ["temp"], now)),
+    ...(yield* memory.list("fact", ["temp"], now)),
+  ];
   return {
     facts: yield* memory.list("fact", ["active"], now),
     notes: yield* memory.list("note", ["active"], now),
     domains: yield* memory.listDomains(),
+    pending: temp.filter(isPendingRule),
   };
 });
 type ActiveMemory = Effect.Success<ReturnType<typeof readActiveMemory>>;
@@ -51,8 +60,10 @@ function hottest(
 const section = (title: string, lines: ReadonlyArray<string>) =>
   lines.length === 0 ? [] : ["", title, ...lines];
 
-/** The memory part of `workspace/AGENTS.md`: bans, global notes, global facts, domain directory. */
-export function renderMemorySection(data: ActiveMemory, bans: ReadonlyArray<MemoryBan>): string {
+export function renderMemorySection(
+  { pending = [], ...data }: Omit<ActiveMemory, "pending"> & Partial<Pick<ActiveMemory, "pending">>,
+  bans: ReadonlyArray<MemoryBan>,
+): string {
   const filenames = domainFileNames(data.domains);
   const activeBans = bans.filter((ban) => ban.status === "active");
   const banLines = activeBans.map((ban) => {
@@ -73,9 +84,18 @@ export function renderMemorySection(data: ActiveMemory, bans: ReadonlyArray<Memo
   const global = (items: ReadonlyArray<RankedMemoryItem>) =>
     items.filter((item) => item.domains.length === 0 && item.source !== "inferred");
   const kept = hottest(
-    [...global(data.notes), ...global(data.facts)],
+    [...pending, ...global(data.notes), ...global(data.facts)],
     MEMORY_VIEW_MAX_LINES - banLines.length - domains.length,
   );
+  const pendingLines = pending
+    .filter((item) => kept.has(item))
+    .map((item) =>
+      itemLine(
+        item.domains.length === 0
+          ? item
+          : { ...item, text: `${item.text} (${item.domains.join(", ")})` },
+      ),
+    );
   const notes = global(data.notes).filter((item) => kept.has(item));
   const facts = global(data.facts).filter((item) => kept.has(item));
   const body = [
@@ -86,6 +106,7 @@ export function renderMemorySection(data: ActiveMemory, bans: ReadonlyArray<Memo
           "The bot server enforces website bans before tools run. It records and lifts them from the user's own words in Home. Only report a change after the server confirms it.",
         ]
       : []),
+    ...section("The user pinned these rules. Follow them now:", pendingLines),
     ...section("Rules and preferences:", notes.map(itemLine)),
     ...section("Facts:", facts.map(itemLine)),
     ...section("Domains (the file holds that domain's rules, lessons and state):", domains),

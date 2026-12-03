@@ -511,17 +511,20 @@ describe("bot host adapter", () => {
   });
   it.effect("lets bot requests through only with the server's credential and scope", () =>
     Effect.gen(function* () {
-      const authorize = makeBotRequestAuthorizer({
-        authenticateHttpRequest: (request) =>
-          request.headers.authorization === "Bearer reader"
-            ? Effect.succeed({
-                sessionId: AuthSessionId.make("session-reader"),
-                subject: "reader",
-                method: "bearer-access-token",
-                scopes: ["orchestration:read"],
-              })
-            : Effect.fail(new ServerAuthMissingCredentialError({})),
-      });
+      const authorize = makeBotRequestAuthorizer(
+        {
+          authenticateHttpRequest: (request) =>
+            request.headers.authorization === "Bearer reader"
+              ? Effect.succeed({
+                  sessionId: AuthSessionId.make("session-reader"),
+                  subject: "reader",
+                  method: "bearer-access-token",
+                  scopes: ["orchestration:read"],
+                })
+              : Effect.fail(new ServerAuthMissingCredentialError({})),
+        },
+        { awaitInvalidation: () => Effect.never },
+      );
       const request = (headers: Record<string, string>) =>
         HttpServerRequest.fromWeb(new Request("http://localhost/api/bots/list", { headers }));
       const statusOf = (access: ReturnType<typeof authorize>) =>

@@ -41,7 +41,7 @@ const isCommandInput = Schema.is(Schema.Struct({ command: Schema.String }));
 const isSkillName = Schema.is(SkillNameSchema);
 
 export const BOT_HOME_MCP_EXPOSURE = "bot-home";
-export const BOT_HOME_CLAUDE_TOOLS = [
+const BOT_HOME_CLAUDE_TOOLS = [
   "Read",
   "Edit",
   "Write",
@@ -61,20 +61,21 @@ export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
   "delete_scheduled_task",
 ]);
 
-export function claudeHomeResumeHook(instructions: string | undefined) {
-  if (!instructions) return undefined;
-  // Claude retains the original system prompt on resume. Supply Home rules on the first prompt.
-  let pending = true;
-  return async () => {
-    if (!pending) return {};
-    pending = false;
-    return {
-      hookSpecificOutput: {
-        hookEventName: "UserPromptSubmit" as const,
-        additionalContext: instructions,
-      },
-    };
-  };
+export function claudeHomeTools<T>(instructions: string, defaultTools: T) {
+  return instructions ? BOT_HOME_CLAUDE_TOOLS : defaultTools;
+}
+
+export function claudeHomeMcp(
+  enabled: boolean | undefined,
+  authorization: string,
+  exposureHeader: string,
+) {
+  return enabled
+    ? {
+        alwaysLoad: true,
+        headers: { Authorization: authorization, [exposureHeader]: BOT_HOME_MCP_EXPOSURE },
+      }
+    : {};
 }
 
 export function makeHomeToolPolicy(

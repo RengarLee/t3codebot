@@ -21,6 +21,7 @@ import { ingestHandback } from "./handback.ts";
 import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import type { BanPolicy } from "./banPolicy.ts";
 import type { BotHomeDeps } from "./home.ts";
+import { sendHomeWake } from "./homeContext.ts";
 import { deliverReceipt, type HomeNoticeDelivery } from "./homeNotices.ts";
 import type { BotActivityHistoryRow, BotHostThreadLifecycleEvent } from "./host.ts";
 import { resolveBotSession, writeOpenSessionLedger } from "./openSessions.ts";
@@ -283,7 +284,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
           ),
         ),
       );
-      yield* deps.orchestration.sendMessage({
+      yield* sendHomeWake(deps.orchestration, {
         threadId: session.homeThreadId,
         text: applied.text,
         notification: {
@@ -316,7 +317,7 @@ export const applyThreadLifecycleEvent = Effect.fn("bot.eventSync.applyEvent")(f
         }),
       ),
     );
-    yield* deps.orchestration.sendMessage({
+    yield* sendHomeWake(deps.orchestration, {
       threadId: session.homeThreadId,
       text: updated.text,
       notification: {

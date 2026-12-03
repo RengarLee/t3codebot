@@ -124,10 +124,7 @@ export function BotSessionChipActions({
   readonly children: ReactNode;
 }) {
   const shell = useThreadShell(threadRef);
-  const receipts = useBotReceipts(
-    useEnvironmentHttpBaseUrl(threadRef.environmentId),
-    shell !== null,
-  );
+  const receipts = useBotReceipts(useEnvironmentHttpBaseUrl(threadRef.environmentId));
   if (shell === null) return children;
   const { status } = resolveBotTicket(shell, receipts.get(threadRef.threadId));
   if (status !== "done" && status !== "settled") return children;

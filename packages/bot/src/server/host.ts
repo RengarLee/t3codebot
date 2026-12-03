@@ -137,11 +137,18 @@ export interface BotHostThreadRunResult {
 /** One message of a thread's conversation, in the order the thread shows them. */
 export interface BotHostThreadMessage {
   readonly id: string;
+  readonly runId?: string;
   readonly createdAt?: string;
   readonly role: "user" | "assistant";
   readonly text: string;
   /** Who wrote it: the person, an agent (a dispatched task, say), or unknown. */
   readonly createdBy: "user" | "agent" | null;
+}
+
+export interface BotHostHomeContext {
+  readonly lastActiveAt: string;
+  readonly turns: number;
+  readonly usage: { readonly usedTokens: number; readonly maxTokens: number } | null;
 }
 
 export interface BotDeliveryMemoryContext {
@@ -216,6 +223,10 @@ export type BotHostThreadLifecycleEvent =
  */
 export interface BotHostOrchestrationShape {
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
+  /** Context for a Home conversation that can be replaced at a turn boundary. */
+  readonly readHomeContext?: (
+    threadId: string,
+  ) => Effect.Effect<BotHostHomeContext | null, BotHostError>;
   readonly readSessions: (
     input: BotSessionsRequest & {
       readonly projectIds: ReadonlyArray<string>;
@@ -343,7 +354,7 @@ export interface BotServerHostShape {
   readonly authorize: (
     request: HttpServerRequest.HttpServerRequest,
     access: BotRequestAccess,
-  ) => Effect.Effect<void, BotHostAuthError>;
+  ) => Effect.Effect<{ readonly awaitInvalidation: Effect.Effect<void> }, BotHostAuthError>;
   /** Reads verified Home input after a committed host cursor, or the visible history on first use. */
   readonly readHomeBanEvidence: (
     threadId: string,
