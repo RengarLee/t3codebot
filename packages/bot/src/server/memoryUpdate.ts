@@ -3,11 +3,18 @@ import * as Effect from "effect/Effect";
 
 import type { BotMemoryChange, BotMemoryUpdate } from "../contracts.ts";
 import type { BotStoreShape } from "./db.ts";
-import { findQuotedMessage, toTempItem } from "./handback.ts";
+import { findQuote, toTempItem } from "./handback.ts";
 import type { BotHostOrchestrationShape } from "./host.ts";
 import { lastMemoryBanOrder } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
-import { banLiftMessageKey, formatShortId, parseShortId, type MemoryItem } from "./memoryStore.ts";
+import { isPendingRule } from "./memoryRender.ts";
+import {
+  banLiftMessageKey,
+  formatShortId,
+  parseShortId,
+  type MemoryItem,
+  type MemoryQuoteRange,
+} from "./memoryStore.ts";
 
 export interface MemoryUpdateDeps {
   readonly stateDir: string;
@@ -17,10 +24,6 @@ export interface MemoryUpdateDeps {
 
 const asItem = (change: BotMemoryChange) => ({ ...change, source: "user" as const });
 
-/**
- * Applies what the user asked for in Home at once. Only active rows appear in the exported files,
- * so only the files that showed a changed active row are rewritten. Returns one line per change.
- */
 export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
   deps: MemoryUpdateDeps,
   homeThreadId: string,
@@ -37,26 +40,36 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
     Effect.gen(function* () {
       const domains = new Set<string>();
       let top = false;
-      const affects = (row: MemoryItem) => {
+      const affects = (row: MemoryItem | null) => {
+        if (row === null) return;
+        if (isPendingRule(row)) top = true;
         if (row.status !== "active") return;
         if (row.domains.length === 0) top = true;
         for (const domain of row.domains) domains.add(domain);
       };
+      const preferHomeQuote = Effect.fn("bot.memory.preferHomeQuote")(function* (
+        quote: MemoryQuoteRange,
+      ) {
+        for (const voided of yield* deps.store.memory.preferHomeQuote(quote, now)) affects(voided);
+      });
       const report: Array<string> = [];
 
       for (const change of update.changes) {
-        const messageId = findQuotedMessage(userMessages, change.quote);
-        if (messageId === null) {
+        const quoted = findQuote(userMessages, change.quote);
+        if (quoted === null) {
           report.push(`${change.id || "memory"} not changed (no matching user quote)`);
           continue;
         }
+        const { messageId } = quoted;
+        const quote = { ...quoted, threadId: homeThreadId };
         if (change.op === "remember") {
           const item = toTempItem(asItem(change), homeThreadId, messageId);
+          if (item !== null) yield* preferHomeQuote(quote);
           const [stored] = item === null ? [] : yield* deps.store.memory.insert([item], now);
           if (!stored && item) {
             const existing = yield* deps.store.memory.matchingInference(item);
             if (existing) {
-              yield* deps.store.memory.update(
+              const confirmed = yield* deps.store.memory.update(
                 existing.kind,
                 existing.id,
                 {
@@ -68,10 +81,12 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
                 now,
               );
               affects(existing);
+              affects(confirmed);
               report.push(`confirmed ${formatShortId({ table: existing.kind, id: existing.id })}`);
               continue;
             }
           }
+          if (stored !== undefined) affects(stored);
           report.push(
             stored === undefined
               ? `not remembered (empty, secret, too long, or already known): ${change.text}`
@@ -160,6 +175,7 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
             if (next !== null) {
               affects(old);
               affects(next);
+              yield* preferHomeQuote(quote);
             }
             break;
           }
@@ -170,20 +186,20 @@ export const applyMemoryUpdate = Effect.fn("bot.memory.applyUpdate")(function* (
             break;
           case "pin":
           case "unpin":
-            if (change.op === "pin" && old.source === "inferred") {
-              yield* deps.store.memory.update(
-                old.kind,
-                old.id,
-                { pinned: true, source: "user", threadId: homeThreadId, messageId },
-                now,
-              );
-            } else {
-              yield* deps.store.memory.setPinned(old.kind, old.id, change.op === "pin", now);
-            }
+            affects(old);
+            affects(
+              change.op === "pin" && old.source === "inferred"
+                ? yield* deps.store.memory.update(
+                    old.kind,
+                    old.id,
+                    { pinned: true, source: "user", threadId: homeThreadId, messageId },
+                    now,
+                  )
+                : yield* deps.store.memory.setPinned(old.kind, old.id, change.op === "pin", now),
+            );
             report.push(
               `${id} ${change.op === "pin" ? "now holds from now on" : "no longer pinned"}`,
             );
-            affects(old);
             break;
         }
       }

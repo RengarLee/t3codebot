@@ -20,7 +20,7 @@ import {
   type SkillScope,
 } from "../contracts.ts";
 import type { BotStoreError, SkillReviewRecord } from "./db.ts";
-import { findQuotedMessage, toTempItem } from "./handback.ts";
+import { findQuote, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type {
   BotHostOrchestrationShape,
@@ -376,13 +376,15 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
           item.sourceMessageId === undefined
             ? sources
             : sources.filter((message) => message.id === item.sourceMessageId);
-        const messageId = findQuotedMessage(candidates, item.quote);
-        return messageId === null
-          ? []
-          : (toTempItem({ ...item, source: "user" }, row.reviewedThreadId, messageId) ?? []);
+        const quoted = findQuote(candidates, item.quote);
+        const memory =
+          quoted && toTempItem({ ...item, source: "user" }, row.reviewedThreadId, quoted.messageId);
+        return memory
+          ? [{ item: memory, quote: { ...quoted, threadId: row.reviewedThreadId } }]
+          : [];
       });
       yield* store.memory
-        .insert(rows, DateTime.formatIso(yield* DateTime.now))
+        .insertReviewed(rows, DateTime.formatIso(yield* DateTime.now))
         .pipe(Effect.catchCause(warn("bot skill review memory skipped")));
     }
     yield* store.advanceSkillReviewCursor(row.reviewedThreadId, row.botId, row.uptoMessageId);
