@@ -40,6 +40,16 @@ export interface BotHome {
   readonly homeThreadId: string | null;
 }
 
+export interface HomeMessageKey {
+  readonly threadId: string;
+  readonly messageId: string;
+  readonly commandId: string;
+}
+
+export interface HomeHandoffCandidate extends HomeMessageKey {
+  readonly runId: string | null;
+}
+
 /**
  * One row of a skill's history. `scopeKey` is `shared` or `bot:<id>`; `content` is null when the
  * skill was deleted at this revision (a tombstone, which has an empty `contentHash`).
@@ -149,6 +159,34 @@ export interface BotStoreShape {
   readonly memory: MemoryStoreShape;
   readonly getHome: (botId: string) => Effect.Effect<BotHomeRecord | null, BotStoreError>;
   readonly getHomesByBot: () => Effect.Effect<ReadonlyMap<string, BotHome>, BotStoreError>;
+  readonly isHomeThread: (threadId: string) => Effect.Effect<boolean, BotStoreError>;
+  readonly homeHandoffKeys: (
+    threadId: string,
+  ) => Effect.Effect<
+    ReadonlyArray<HomeHandoffCandidate & { readonly slot: "current" | "previous" }>,
+    BotStoreError
+  >;
+  readonly stageHomeHandoff: (
+    key: HomeMessageKey,
+    text: string,
+    keep: HomeHandoffCandidate | null,
+  ) => Effect.Effect<boolean, BotStoreError>;
+  readonly bindHomeHandoffRun: (
+    key: HomeMessageKey,
+    runId: string,
+  ) => Effect.Effect<void, BotStoreError>;
+  readonly readHomeHandoffs: (
+    threadId: string,
+    messageId: string,
+    runId: string,
+  ) => Effect.Effect<
+    ReadonlyArray<{
+      readonly commandId: string;
+      readonly runId: string | null;
+      readonly text: string;
+    }>,
+    BotStoreError
+  >;
   readonly upsertHome: (
     botId: string,
     input: { readonly homeThreadId: string | null; readonly projectId: string | null },
@@ -650,6 +688,16 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
   },
   { version: 18, name: "session_activity", sql: ACTIVITY_MIGRATION },
   { version: 19, name: "activity_day_indexes", sql: ACTIVITY_DAY_MIGRATION },
+  {
+    version: 20,
+    name: "home_message_handoff",
+    sql: `CREATE TABLE bot_home_handoffs (
+      bot_id TEXT NOT NULL REFERENCES bot_homes(bot_id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL, message_id TEXT NOT NULL, command_id TEXT NOT NULL,
+      run_id TEXT, text TEXT NOT NULL, slot TEXT NOT NULL CHECK(slot IN ('current', 'previous')),
+      PRIMARY KEY (bot_id, slot), UNIQUE (bot_id, command_id)
+    )`,
+  },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
@@ -944,6 +992,76 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
 
     getHome: (botId) => tryOp("getHome", () => selectHome(botId)),
 
+    isHomeThread: (threadId) =>
+      tryOp(
+        "isHomeThread",
+        () =>
+          db
+            .prepare("SELECT 1 FROM bot_homes WHERE home_thread_id = ? AND project_id IS NOT NULL")
+            .get(threadId) !== undefined,
+      ),
+
+    homeHandoffKeys: (threadId) =>
+      tryOp(
+        "homeHandoffKeys",
+        () =>
+          db
+            .prepare(`
+        SELECT thread_id AS threadId, message_id AS messageId, command_id AS commandId, run_id AS runId, slot
+        FROM bot_home_handoffs WHERE thread_id = ?
+      `)
+            .all(threadId) as unknown as ReadonlyArray<
+            HomeHandoffCandidate & { slot: "current" | "previous" }
+          >,
+      ),
+
+    stageHomeHandoff: (key, text, keep) =>
+      tryOp("stageHomeHandoff", () => {
+        if (keep !== null) {
+          db.prepare(`
+            UPDATE OR REPLACE bot_home_handoffs SET slot = 'previous', run_id = COALESCE(run_id, ?)
+            WHERE thread_id = ? AND command_id = ? AND slot = 'current'
+          `).run(keep.runId, key.threadId, keep.commandId);
+        }
+        const result = db
+          .prepare(`
+            INSERT OR REPLACE INTO bot_home_handoffs (bot_id, thread_id, message_id, command_id, text, slot)
+            SELECT bot_id, home_thread_id, ?, ?, ?, 'current' FROM bot_homes
+            WHERE home_thread_id = ? AND project_id IS NOT NULL
+          `)
+          .run(key.messageId, key.commandId, text, key.threadId);
+        return result.changes > 0;
+      }),
+
+    bindHomeHandoffRun: (key, runId) =>
+      tryOp("bindHomeHandoffRun", () => {
+        db.prepare(`UPDATE bot_home_handoffs SET run_id = ?
+        WHERE thread_id = ? AND message_id = ? AND command_id = ?`).run(
+          runId,
+          key.threadId,
+          key.messageId,
+          key.commandId,
+        );
+      }),
+
+    readHomeHandoffs: (threadId, messageId, runId) =>
+      tryOp(
+        "readHomeHandoffs",
+        () =>
+          db
+            .prepare(`
+            SELECT s.command_id AS commandId, s.run_id AS runId, s.text
+            FROM bot_homes h JOIN bot_home_handoffs s ON s.bot_id = h.bot_id AND s.thread_id = h.home_thread_id
+            WHERE h.home_thread_id = ? AND s.message_id = ? AND (s.run_id = ? OR s.run_id IS NULL)
+            ORDER BY s.run_id IS NULL
+          `)
+            .all(threadId, messageId, runId) as unknown as ReadonlyArray<{
+            commandId: string;
+            runId: string | null;
+            text: string;
+          }>,
+      ),
+
     getHomesByBot: () =>
       tryOp("getHomesByBot", () => {
         const rows = db
@@ -974,6 +1092,10 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
              project_id = excluded.project_id,
              updated_at = excluded.updated_at`,
         ).run(botId, input.homeThreadId, input.projectId, now);
+        db.prepare("DELETE FROM bot_home_handoffs WHERE bot_id = ? AND thread_id IS NOT ?").run(
+          botId,
+          input.homeThreadId,
+        );
         return {
           botId,
           homeThreadId: input.homeThreadId,

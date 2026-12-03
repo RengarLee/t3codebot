@@ -1,29 +1,85 @@
 import {
   AuthSessionId,
+  ChatAttachmentId,
   ClaudeSettings,
+  CommandId,
+  ComposerContextId,
   EnvironmentId,
   EventId,
+  GuestMessageId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2Run,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { BotStore, openBotStore } from "@t3tools/bot/server/db";
+import { BotServerHost } from "@t3tools/bot/server/host";
+import { sendHomeWake } from "@t3tools/bot/server/homeContext";
+import type {
+  ProviderAdapterV2,
+  ProviderAdapterV2TurnInput,
+} from "@t3tools/provider-core/server/ProviderAdapter";
+import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
+import * as Path from "effect/Path";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 
 import { ServerAuthMissingCredentialError } from "./auth/EnvironmentAuth.ts";
 import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
 import {
   claudeMcpQueryOverrides,
+  ClaudeProviderCapabilitiesV2,
   makeClaudeQueryOptions,
 } from "./orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { OrchestrationEffectWorkerV2 } from "./orchestration-v2/EffectWorker.ts";
+import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
+import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
+import { layerFromAdapters } from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import { layerWithRegistry } from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
+import {
+  ThreadManagementService,
+  layer as layerThreadManagement,
+} from "./orchestration-v2/ThreadManagementService.ts";
+import * as Receipts from "./orchestration-v2/CommandReceiptStore.ts";
+import * as Projections from "./orchestration-v2/ProjectionStore.ts";
+import { ProjectStoreV2 } from "./orchestration-v2/ProjectStore.ts";
+import { ThreadLaunchService } from "./orchestration-v2/ThreadLaunchService.ts";
+import { EnvironmentAuth } from "./auth/EnvironmentAuth.ts";
+import { SessionStore } from "./auth/SessionStore.ts";
+import { ProjectService } from "./project/ProjectService.ts";
+import { ProviderRegistry } from "./provider/ProviderRegistry.ts";
+import { ScheduledTaskService } from "./scheduledTasks/ScheduledTaskService.ts";
+import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
+import * as ServerConfig from "./config.ts";
+import { createPendingAttachmentId } from "./attachmentStore.ts";
+import * as DocumentText from "./provider/DocumentText.ts";
+import * as ServerSettings from "./serverSettings.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
+  layerBotServerHostLive,
+  layerHomeThreadManagement,
   makeBotRequestAuthorizer,
   makeReadActivityDayEvidence,
   makeReadHomeBanEvidence,
@@ -45,7 +101,342 @@ const message = (fields: Record<string, unknown>) =>
     ...fields,
   }) as unknown as OrchestrationV2ConversationMessage;
 
+function makeHomeDispatchFixture(name: "codex" | "claudeAgent") {
+  const driver = ProviderDriverKind.make(name);
+  const instanceId = ProviderInstanceId.make(name);
+  const capabilities =
+    name === "codex" ? CodexProviderCapabilitiesV2 : ClaudeProviderCapabilitiesV2;
+  const requests: ProviderAdapterV2TurnInput[] = [];
+  let nativeThreads = 0;
+  const adapter: ProviderAdapterV2["Service"] = {
+    driver,
+    instanceId,
+    getCapabilities: () => Effect.succeed(capabilities),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: ({ providerSessionId, runtimePolicy }) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        return {
+          driver,
+          instanceId,
+          providerSessionId,
+          providerSession: {
+            id: providerSessionId,
+            driver,
+            providerInstanceId: instanceId,
+            capabilities,
+            status: "ready",
+            createdAt: now,
+            updatedAt: now,
+            cwd: runtimePolicy.cwd ?? "",
+            model: "test",
+            lastError: null,
+          },
+          events: Stream.never,
+          ensureThread: ({ existingProviderThread }) =>
+            Effect.succeed({
+              ...existingProviderThread!,
+              nativeThreadRef: {
+                driver,
+                nativeId: `native-${++nativeThreads}`,
+                strength: "strong",
+              },
+            }),
+          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+          startTurn: (request) =>
+            Effect.sync(() => {
+              requests.push(request);
+            }),
+          steerTurn: () => Effect.die("unexpected steer"),
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.die("unexpected request"),
+          readThreadSnapshot: () => Effect.die("unexpected snapshot"),
+          forkThread: () => Effect.die("unexpected fork"),
+          rollbackThread: () => Effect.die("unexpected rollback"),
+        };
+      }),
+  };
+  const layer = layerHomeThreadManagement.pipe(
+    Layer.provideMerge(layerBotServerHostLive),
+    Layer.provide(layerThreadManagement),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(EnvironmentAuth)({}),
+        Layer.mock(SessionStore)({
+          cookieName: "home-test",
+          legacyCookieName: undefined,
+        }),
+        Layer.mock(ScheduledTaskService)({}),
+        Layer.mock(ProviderRegistry)({}),
+        Layer.mock(ThreadLaunchService)({}),
+        Layer.mock(ProjectService)({}),
+        Layer.mock(ProjectStoreV2)({}),
+        Projections.layer,
+        Receipts.layer,
+      ),
+    ),
+    Layer.provideMerge(
+      layerWithRegistry({ name: `home-direct-${name}` }, layerFromAdapters([adapter]), {
+        runEffectWorker: false,
+      }),
+    ),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provideMerge(Layer.effect(BotStore, openBotStore(":memory:"))),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "home-direct-" }),
+        DocumentText.layer,
+        ServerSettings.layerTest(),
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+    Layer.provide(NodeCrypto.layer),
+  );
+  return { instanceId, requests, layer };
+}
+
 describe("bot host adapter", () => {
+  it.effect.each(["claudeAgent", "codex"] as const)(
+    "direct Home dispatch starts a fresh %s conversation with the original message and provider-only history",
+    (name) => {
+      const { instanceId, requests, layer } = makeHomeDispatchFixture(name);
+      return Effect.gen(function* () {
+        const store = yield* BotStore;
+        const projectId = ProjectId.make("bot-project");
+        const threadId = ThreadId.make("bound-home");
+        yield* store.upsertHome("fixture-bot", { homeThreadId: threadId, projectId });
+        const orchestrator = yield* OrchestratorV2;
+        const worker = yield* OrchestrationEffectWorkerV2;
+        const sink = yield* EventSinkV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId,
+          title: "A renamed Home",
+          createdBy: "user",
+          creationSource: "web",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          modelSelection: { instanceId, model: "test" },
+        });
+        const intake = (command: OrchestrationV2Command) =>
+          ThreadMessageIntake.dispatchCommand(command, { managesProviders: true });
+        const before = {
+          type: "message.dispatch",
+          threadId,
+          commandId: CommandId.make("first-send"),
+          messageId: MessageId.make("first-words"),
+          createdBy: "user",
+          creationSource: "web",
+          deliveryIntent: "auto",
+          dispatchMode: { type: "start_immediately" },
+          attachments: [],
+          text: "Bonjour, gardez mes mots.",
+        } as const;
+        yield* intake(before);
+        yield* worker.drain();
+        expect(requests).toHaveLength(1);
+        const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const complete = (run: OrchestrationV2Run) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                {
+                  type: "run.updated",
+                  id: EventId.make(`${run.id}-completed`),
+                  threadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: { ...run, status: "completed", completedAt: now },
+                },
+              ],
+            });
+          });
+        yield* complete(first);
+        yield* TestClock.adjust("31 minutes");
+        const overrides = [
+          { createdBy: "agent", creationSource: "mcp", senderThreadId: ThreadId.make("agent") },
+          { scheduledTaskId: ScheduledTaskId.make("daily") },
+          { guestMessageId: GuestMessageId.make("guest") },
+          { freshContext: true },
+          { text: "/compact" },
+          { text: "$review this change" },
+          { manualContinuationOfRunId: first.id },
+          { dispatchMode: { type: "steer_active", targetRunId: first.id } },
+          { threadId: ThreadId.make("unbound-work-thread") },
+        ] as const;
+        const excluded = overrides.map((fields, index) => ({
+          ...before,
+          commandId: CommandId.make(`other-${index}`),
+          messageId: MessageId.make(`other-${index}`),
+          ...fields,
+        }));
+        const forwarded: OrchestrationV2ServerCommand[] = [];
+        yield* Effect.forEach(excluded, (command) =>
+          ThreadManagementService.use((threads) => threads.dispatch(command)),
+        ).pipe(
+          Effect.provide(
+            Layer.fresh(layerHomeThreadManagement).pipe(
+              Layer.provide(
+                Layer.mock(ThreadManagementService)({
+                  dispatch: (command) =>
+                    Effect.sync(() => {
+                      forwarded.push(command);
+                      return { sequence: 0, storedEvents: [] };
+                    }),
+                  hasReceipt: () => Effect.succeed(false),
+                }),
+              ),
+            ),
+          ),
+        );
+        expect(forwarded).toEqual(excluded);
+        const record = {
+          version: 1,
+          contextId: ComposerContextId.make("terminal-result"),
+          kind: "terminal",
+          label: "Terminal",
+          terminalId: "main",
+          terminalLabel: "Terminal",
+          lineStart: 1,
+          lineEnd: 1,
+          text: "check completed",
+        } as const;
+        const uploadId = ChatAttachmentId.make(createPendingAttachmentId());
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const path = yield* Path.Path;
+        yield* (yield* FileSystem.FileSystem).writeFile(
+          path.join(attachmentsDir, `${uploadId}.png`),
+          new Uint8Array([1, 2, 3]),
+        );
+        const after = {
+          ...before,
+          commandId: CommandId.make("direct-send"),
+          messageId: MessageId.make("direct-words"),
+          creationSource: name === "codex" ? "mobile" : "web",
+          text: `What did I say? ${formatComposerContextReference(record)}`,
+          context: { version: 1, records: [record] },
+          attachments: [
+            {
+              id: uploadId,
+              type: "image",
+              name: "note.png",
+              mimeType: "image/png",
+              sizeBytes: 3,
+            },
+          ],
+        } as const;
+        const atCommit = yield* Deferred.make<void>();
+        const releaseCommit = yield* Deferred.make<void>();
+        const commit = orchestrator.dispatch;
+        const capture = vi.spyOn(orchestrator, "dispatch").mockImplementationOnce((command) =>
+          Deferred.succeed(atCommit, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseCommit)),
+            Effect.andThen(() => commit(command)),
+          ),
+        );
+        const direct = yield* intake(after).pipe(Effect.forkScoped);
+        yield* Deferred.await(atCommit);
+        const { orchestration } = yield* BotServerHost;
+        const wake = yield* sendHomeWake(orchestration!, {
+          threadId,
+          clientRequestId: "task-completed",
+          text: "Your open ticket is ready.",
+          notification: { summary: "Task completed", outcome: "completed" },
+        }).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* Deferred.succeed(releaseCommit, undefined);
+        const accepted = yield* Fiber.join(direct);
+        const receipt = yield* Fiber.join(wake);
+        capture.mockRestore();
+        const acceptedMessage = accepted.storedEvents.find(
+          ({ event }) => event.type === "message.updated" && event.payload.id === after.messageId,
+        );
+        expect(acceptedMessage?.commandId).toBe(after.commandId);
+        const claimed =
+          acceptedMessage?.event.type === "message.updated"
+            ? acceptedMessage.event.payload.attachments
+            : [];
+        expect(claimed).toMatchObject([
+          { name: "note.png", type: "image", mimeType: "image/png", sizeBytes: 3 },
+        ]);
+        expect(claimed[0]?.id).not.toBe(uploadId);
+        expect((yield* intake(after)).replayed).toBe(true);
+        yield* worker.drain();
+        expect(requests).toHaveLength(2);
+        const [oldTurn, newTurn] = requests as [
+          ProviderAdapterV2TurnInput,
+          ProviderAdapterV2TurnInput,
+        ];
+        expect(newTurn.threadId).toBe(threadId);
+        expect(newTurn.providerThread.id).not.toBe(oldTurn.providerThread.id);
+        expect(newTurn.providerThread.nativeThreadRef?.nativeId).toBe("native-2");
+        if (name === "claudeAgent")
+          expect(newTurn.providerThread.providerSessionId).not.toBe(
+            oldTurn.providerThread.providerSessionId,
+          );
+        expect(newTurn.message).toMatchObject({
+          messageId: after.messageId,
+          createdBy: after.createdBy,
+          creationSource: after.creationSource,
+          attachments: claimed,
+        });
+        expect(newTurn.inlineContextLength).toBeGreaterThan(0);
+        expect(newTurn.message.text.slice(0, newTurn.inlineContextLength)).toContain(
+          JSON.stringify({ role: "user", text: before.text }),
+        );
+        expect(newTurn.message.text.slice(newTurn.inlineContextLength)).toContain(
+          "What did I say?",
+        );
+        expect(newTurn.message.text).toContain(record.text);
+        const { messages, runs } = yield* orchestrator.getThreadProjection(threadId);
+        expect(runs.filter((run) => run.freshContext).map((run) => run.userMessageId)).toEqual([
+          after.messageId,
+        ]);
+        expect(runs.map((run) => run.userMessageId)).toEqual([
+          before.messageId,
+          after.messageId,
+          receipt.messageId,
+        ]);
+        expect(messages.filter(({ id }) => id === after.messageId)).toMatchObject([
+          {
+            id: after.messageId,
+            text: after.text,
+            attachments: claimed,
+            context: after.context,
+            createdBy: after.createdBy,
+            creationSource: after.creationSource,
+          },
+        ]);
+        yield* complete(runs[1]!);
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+        expect(requests.map((turn) => turn.message.messageId)).toEqual([
+          before.messageId,
+          after.messageId,
+          receipt.messageId,
+        ]);
+        expect(requests[2]!.providerThread.id).toBe(newTurn.providerThread.id);
+        expect(requests[2]!.message.text).toContain("Your open ticket is ready.");
+        yield* complete((yield* orchestrator.getThreadProjection(threadId)).runs[2]!);
+        yield* TestClock.adjust("31 minutes");
+        const manual = {
+          ...before,
+          commandId: CommandId.make("manual-clear"),
+          messageId: MessageId.make("clean-turn"),
+          text: "Start with an empty conversation.",
+          freshContext: true,
+        };
+        yield* intake(manual);
+        yield* worker.drain();
+        expect(requests).toHaveLength(4);
+        expect(requests[3]!.providerThread.id).not.toBe(newTurn.providerThread.id);
+        expect(requests[3]!.message.text).toBe(manual.text);
+      }).pipe(Effect.provide(layer));
+    },
+  );
   it("loads the scoped T3 tool list before the first Bot Home prompt", () => {
     const input = {
       mcpSession: {
