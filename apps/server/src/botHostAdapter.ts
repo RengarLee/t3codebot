@@ -10,7 +10,7 @@ import {
 } from "@t3tools/bot/server/host";
 export { botStoreLayer } from "@t3tools/bot/server/db";
 import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
-import { BotStore, getRetiredBotProjectIds, resolveBotAnswerSchema } from "@t3tools/bot/server/db";
+import { getRetiredBotProjectIds } from "@t3tools/bot/server/db";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
 import {
   AuthOrchestrationOperateScope,
@@ -58,8 +58,6 @@ import * as ProjectStoreV2 from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
-import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
-import { isProviderCommand } from "./orchestration-v2/runOutput.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 
 function toHostError(operation: string, cause: unknown): BotHostError {
@@ -1139,42 +1137,4 @@ export const botServerRoutesLayer = botHttpRoutesLayer.pipe(
   Layer.provide(layerEventSink),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(ProjectStoreV2.layer),
-);
-
-export const botMcpThreadsLayer = Layer.effect(
-  ThreadManagement.ThreadManagementService,
-  Effect.gen(function* () {
-    const threads = yield* ThreadManagement.ThreadManagementService;
-    const store = yield* BotStore;
-
-    const readPreviousRun = Effect.fn("botHostAdapter.readPreviousRun")(function* (
-      input: ThreadManagement.ThreadManagementSendInput,
-    ) {
-      if (input.mode === "steer" || input.mode === "restart") return undefined;
-      const { runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
-        latestRunLimit: 1,
-      });
-      const schemaChangesDelivery =
-        isProviderCommand(input) || (input.mode === "auto" && runs[0]?.status === "running");
-      return input.outputSchema === undefined && schemaChangesDelivery ? undefined : runs[0];
-    });
-
-    return ThreadManagement.ThreadManagementService.of({
-      ...threads,
-      sendToThread: Effect.fn("botHostAdapter.sendToThread")(function* (input) {
-        const outputSchema = yield* resolveBotAnswerSchema(input, readPreviousRun(input)).pipe(
-          Effect.provideService(BotStore, store),
-          Effect.catch((cause) =>
-            Effect.logWarning("bot answer schema lookup failed", {
-              threadId: input.threadId,
-              cause,
-            }).pipe(Effect.as(input.outputSchema)),
-          ),
-        );
-        return yield* threads.sendToThread(
-          outputSchema === undefined ? input : { ...input, outputSchema },
-        );
-      }),
-    });
-  }),
 );

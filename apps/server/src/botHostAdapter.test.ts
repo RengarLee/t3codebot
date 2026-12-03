@@ -1,30 +1,21 @@
 import {
   AuthSessionId,
-  CommandId,
   EventId,
-  MessageId,
-  ProjectId,
   RunId,
   ThreadId,
   type OrchestrationV2ConversationMessage,
-  type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 
 import { ServerAuthMissingCredentialError } from "./auth/EnvironmentAuth.ts";
-import { BOT_SESSION_RECEIPT_JSON_SCHEMA, BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
-import { BotStore, openBotStore } from "@t3tools/bot/server/db";
-import { OrchestratorProjectionError } from "./orchestration-v2/Orchestrator.ts";
-import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
+import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
-  botMcpThreadsLayer,
   makeBotRequestAuthorizer,
   makeReadHomeBanEvidence,
   mapDomainEvent,
@@ -562,137 +553,6 @@ describe("bot host adapter", () => {
       const reader = request({ authorization: "Bearer reader" });
       expect(yield* statusOf(authorize(reader, "read"))).toBe(200);
       expect(yield* statusOf(authorize(reader, "operate"))).toBe(403);
-    }),
-  );
-});
-
-describe("Home answers to a ticket's open decision", () => {
-  const home = ThreadId.make("home");
-  const ticket = ThreadId.make("ticket");
-  const decisionRun = { id: RunId.make("decision"), status: "completed" as const };
-  const { description: _description, ...outcomeRules } =
-    BOT_SESSION_RECEIPT_JSON_SCHEMA.properties.outcome;
-  const decisionSchema = {
-    ...BOT_SESSION_RECEIPT_JSON_SCHEMA,
-    required: BOT_SESSION_RECEIPT_JSON_SCHEMA.required.toReversed(),
-    properties: {
-      ...BOT_SESSION_RECEIPT_JSON_SCHEMA.properties,
-      outcome: { ...outcomeRules, description: "Earlier wording." },
-    },
-  };
-  const customSchema = {
-    ...decisionSchema,
-    properties: { ...decisionSchema.properties, description: { type: "string" } },
-  };
-
-  const sentSchema = Effect.fn("sentSchema")(function* (
-    input: Partial<ThreadManagement.ThreadManagementSendInput>,
-    ticketState: {
-      readonly receipt?: "done" | "blocked" | "needs_decision" | "waiting_user";
-      readonly latestRun?: Partial<OrchestrationV2Run>;
-      readonly unreadable?: boolean;
-    } = {},
-  ) {
-    const store = yield* openBotStore(":memory:");
-    yield* store.upsertHome("main", { homeThreadId: home, projectId: "bot-project" });
-    yield* store.upsertSessionReceipt(
-      "main",
-      ticket,
-      { status: ticketState.receipt ?? "needs_decision", outcome: "Which one?", artifacts: [] },
-      decisionRun.id,
-    );
-    const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
-    const layerThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadRecords: (threadId) =>
-        ticketState.unreadable
-          ? Effect.fail(new OrchestratorProjectionError({ threadId, cause: "unreadable" }))
-          : Effect.succeed({
-              runs: [{ ...decisionRun, outputSchema: decisionSchema, ...ticketState.latestRun }],
-            } as never),
-      sendToThread: (message) =>
-        Effect.sync(() => {
-          sent.push(message);
-          return {} as ThreadManagement.ThreadManagementSendResult;
-        }),
-    });
-    yield* Effect.gen(function* () {
-      const threads = yield* ThreadManagement.ThreadManagementService;
-      yield* threads.sendToThread({
-        projectId: ProjectId.make("other-project"),
-        commandId: CommandId.make("answer"),
-        messageId: MessageId.make("answer"),
-        threadId: ticket,
-        senderThreadId: home,
-        text: "The first one",
-        attachments: [],
-        mode: "auto",
-        createdBy: "agent",
-        creationSource: "mcp",
-        ...input,
-      });
-    }).pipe(
-      Effect.provide(
-        botMcpThreadsLayer.pipe(
-          Layer.provide(layerThreads),
-          Layer.provide(Layer.succeed(BotStore, store)),
-        ),
-      ),
-    );
-    expect(sent).toHaveLength(1);
-    return sent[0]!.outputSchema;
-  }, Effect.scoped);
-
-  it.effect("run under the exact schema the decision ran under", () =>
-    Effect.gen(function* () {
-      const original = JSON.stringify(decisionSchema);
-      expect(JSON.stringify(yield* sentSchema({}))).toBe(original);
-      const reworded = { outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA };
-      expect(JSON.stringify(yield* sentSchema(reworded))).toBe(original);
-      const { memories } = BOT_SESSION_RECEIPT_JSON_SCHEMA.properties;
-      const { entity } = memories.items.properties;
-      const nestedRewording = {
-        outputSchema: {
-          ...decisionSchema,
-          properties: {
-            ...decisionSchema.properties,
-            memories: {
-              type: memories.type,
-              items: {
-                ...memories.items,
-                properties: { ...memories.items.properties, entity: { type: entity.type } },
-              },
-            },
-          },
-        },
-      };
-      expect(JSON.stringify(yield* sentSchema(nestedRewording))).toBe(original);
-      const stillRunning = { latestRun: { status: "running" as const } };
-      expect(JSON.stringify(yield* sentSchema(reworded, stillRunning))).toBe(original);
-      expect(JSON.stringify(yield* sentSchema({ mode: "queue" }, stillRunning))).toBe(original);
-    }),
-  );
-
-  it.effect("leave every other message's schema as it was sent", () =>
-    Effect.gen(function* () {
-      const outputSchema = BOT_SESSION_RECEIPT_JSON_SCHEMA;
-      expect(yield* sentSchema({ outputSchema: customSchema })).toBe(customSchema);
-      for (const [input, ticketState] of [
-        [{ senderThreadId: ThreadId.make("someone-else") }],
-        [{ threadId: ThreadId.make("not-a-ticket") }],
-        [{ mode: "steer" }],
-        [{ mode: "restart" }],
-        [{}, { receipt: "done" }],
-        [{}, { receipt: "blocked" }],
-        [{}, { receipt: "waiting_user" }],
-        [{}, { latestRun: { id: RunId.make("newer") } }],
-        [{}, { latestRun: { outputSchema: undefined } }],
-        [{}, { unreadable: true }],
-      ] satisfies ReadonlyArray<Parameters<typeof sentSchema>>) {
-        expect(yield* sentSchema({ ...input, outputSchema }, ticketState)).toBe(outputSchema);
-        expect(yield* sentSchema(input, ticketState)).toBeUndefined();
-      }
-      expect(yield* sentSchema({}, { latestRun: { status: "running" } })).toBeUndefined();
-      expect(yield* sentSchema({ text: "/compact" })).toBeUndefined();
     }),
   );
 });

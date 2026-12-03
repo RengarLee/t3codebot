@@ -6,7 +6,6 @@ import * as NodeSqlite from "node:sqlite";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -324,55 +323,6 @@ export const prepareBotLaunch = Effect.fn("bot.prepareLaunch")(function* (
       : `[Bot session] ${input.message}`,
     outputSchema: input.outputSchema ?? BOT_SESSION_RECEIPT_JSON_SCHEMA,
   };
-});
-
-type OutputSchema = Readonly<Record<string, Schema.Json>>;
-
-const isJsonObject = (value: Schema.Json | undefined): value is OutputSchema =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const validationRules = (schema: Schema.Json): Schema.Json => {
-  if (!isJsonObject(schema)) return schema;
-  const { description: _description, ...rules } = schema;
-  return {
-    ...rules,
-    ...(Array.isArray(rules.required) ? { required: rules.required.toSorted() } : {}),
-    ...(rules.items === undefined ? {} : { items: validationRules(rules.items) }),
-    ...(isJsonObject(rules.properties)
-      ? {
-          properties: Object.fromEntries(
-            Object.entries(rules.properties).map(([name, rule]) => [name, validationRules(rule)]),
-          ),
-        }
-      : {}),
-  };
-};
-
-export const resolveBotAnswerSchema = Effect.fn("bot.resolveAnswerSchema")(function* <E, R>(
-  input: {
-    readonly senderThreadId?: string;
-    readonly threadId: string;
-    readonly outputSchema?: OutputSchema;
-  },
-  readPreviousRun: Effect.Effect<
-    { readonly id: string; readonly outputSchema?: OutputSchema | undefined } | undefined,
-    E,
-    R
-  >,
-) {
-  const requested = input.outputSchema;
-  if (input.senderThreadId === undefined) return requested;
-  const store = yield* BotStore;
-  const home = yield* store.getHome(MAIN_BOT_ID);
-  if (home?.homeThreadId !== input.senderThreadId) return requested;
-  const [receipt] = yield* store.listSessionReceipts(MAIN_BOT_ID, [input.threadId]);
-  if (receipt?.status !== "needs_decision") return requested;
-  const run = yield* readPreviousRun;
-  if (run?.outputSchema === undefined || run.id !== receipt.runId) return requested;
-  return requested === undefined ||
-    Equal.equals(validationRules(requested), validationRules(run.outputSchema))
-    ? run.outputSchema
-    : requested;
 });
 
 interface Migration {
