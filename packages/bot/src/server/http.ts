@@ -207,7 +207,12 @@ export const botHttpRoutesLayer = Layer.unwrap(
               if (home?.homeThreadId === input.threadId) {
                 const denial =
                   checkHomeTool(input.toolName, input.toolInput) ??
-                  (yield* checkHomeChoice(homeDeps, input.threadId, input.toolName));
+                  (yield* checkHomeChoice(
+                    homeDeps,
+                    input.threadId,
+                    input.toolName,
+                    input.toolInput,
+                  ));
                 if (denial !== null) return denial;
               }
             }

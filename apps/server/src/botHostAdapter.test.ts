@@ -27,7 +27,7 @@ import {
   makeBotRequestAuthorizer,
   makeReadHomeBanEvidence,
   mapDomainEvent,
-  readActiveUserText,
+  readHomeChoiceTurn,
   readBotSessionRows,
   readDeliveryMemoryContext,
   readRunStopSource,
@@ -257,7 +257,7 @@ describe("bot host adapter", () => {
         expect((yield* Effect.flip(readHomeBanEvidence("home", 9)))._tag).toBe("BotHostError");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
-  it.effect("reads the latest direct user text from only the active run", () =>
+  it.effect("reads the active Home reply and its immediately preceding clarification", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const [ordinal, status] of ["completed", "running", "queued"].entries()) {
@@ -285,25 +285,44 @@ describe("bot host adapter", () => {
         };
         return sql`INSERT INTO orchestration_v2_projection_messages
           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
-          VALUES (${createdAt},'home',${runId},'user',0,${createdAt},${createdAt},${JSON.stringify(payload)})`;
+          VALUES (${createdAt},'home',${runId},${payload.role},0,${createdAt},${createdAt},${JSON.stringify(payload)})`;
       };
-      yield* save("completed", "earlier");
-      yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
+      yield* save("completed", "选第二个", { createdBy: "agent", creationSource: "mcp" });
+      yield* save("completed", "Which ticket?", { role: "assistant", createdBy: "agent" });
       yield* save("queued", "later");
-      expect(yield* readActiveUserText("home")).toBeNull();
+      expect(yield* readHomeChoiceTurn("home")).toBeNull();
+      yield* save("running", "第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({ text: "第一个", clarification: null });
+      yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json =
+        json_set(payload_json, '$.createdBy', 'user', '$.creationSource', 'web')
+        WHERE run_id = 'completed' AND role = 'user'`;
+      expect(yield* readHomeChoiceTurn("home")).toEqual({
+        text: "第一个",
+        clarification: {
+          answer: "选第二个",
+          question: "Which ticket?",
+          askedAt: "2026-12-03T07:11:00.000Z",
+        },
+      });
+      yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE run_id = 'running'`;
+      yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
+      expect(yield* readHomeChoiceTurn("home")).toBeNull();
       yield* save("running", "选第一个");
       yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
-      expect(yield* readActiveUserText("home")).toBe("选第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({ text: "选第一个", clarification: null });
       yield* save("running", "旅行选第一个");
-      expect(yield* readActiveUserText("home")).toBe("旅行选第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({
+        text: "旅行选第一个",
+        clarification: null,
+      });
       yield* save("running", "选第一个", {
         attachments: [
           { type: "image", id: "image", name: "a.png", mimeType: "image/png", sizeBytes: 1 },
         ],
       });
-      expect(yield* readActiveUserText("home")).toBeNull();
+      expect(yield* readHomeChoiceTurn("home")).toBeNull();
       yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'`;
-      expect(yield* readActiveUserText("home")).toBeNull();
+      expect(yield* readHomeChoiceTurn("home")).toBeNull();
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
   it.effect(

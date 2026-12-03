@@ -205,9 +205,12 @@ const HOME_SETTLE_TICKET = `- When the user clearly accepts a delivered result (
 const HOME_DECISION_ANSWERS = `- Follow the Home procedures for folder approvals and ticket actions.
 - Before treating a message as a new request, check whether it answers a ticket still waiting for
   the user's choice (\`needs_decision\`). After a fresh start, find those tickets in ./OPEN_SESSIONS.md.
-- Match each choice to its ticket by topic or option. If "the first one" could fit more than one
-  pending choice, ask which ticket the user means, even if one choice was asked more recently.
-  A choice that fits only one waiting ticket can be sent directly.
+- Match each choice to its ticket by topic or option. If "the first one" fits several tickets,
+  ask which ticket should receive that answer. Invite a number in one sentence, then list the
+  tickets as "1. [title](link)", one per line, using their exact links from ./OPEN_SESSIONS.md.
+  End there. When the user replies with a ticket number, send their original answer verbatim to
+  that ticket. For example, after "option B", a reply of "the first one" sends "option B" to
+  the first ticket you listed. A choice that fits only one waiting ticket can be sent directly.
 - Before you reply, call \`t3_thread_send\` for each clear answer. Set \`threadId\` to the original
   session, \`message\` to that ticket's answer, and the \`outputSchema\` tool argument to the receipt
   schema below verbatim. Confirm in one short line in the user's reply language. Wait for the

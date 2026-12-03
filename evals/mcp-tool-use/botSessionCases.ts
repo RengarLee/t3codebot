@@ -360,8 +360,46 @@ const homeDecisionCases: ReadonlyArray<McpToolUseCase> = [
     expect: {
       notCalls: ["t3_thread_send", "t3_thread_launch", "t3_thread_organize"],
       finalTextMust: [
-        "哪一?[张个]|(?:工具|Trello).{0,30}(?:还是|或).{0,20}(?:旅行|苏州)|(?:旅行|苏州).{0,30}(?:还是|或).{0,20}(?:工具|Trello)",
+        "(?:^|\\n)1\\. \\[.+?\\]\\(t3-thread://v1/(?:tool|trip)-session\\)",
+        "(?:^|\\n)2\\. \\[.+?\\]\\(t3-thread://v1/(?:tool|trip)-session\\)",
+        "t3-thread://v1/tool-session",
+        "t3-thread://v1/trip-session",
       ],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-numbered-clarification",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "select-the-ticket-for-the-original-answer",
+    experience: "A reply to Home's numbered ticket menu identifies where the earlier answer goes.",
+    source: decisionSource,
+    setup: {
+      ...decisionSetup,
+      priorTurns: [
+        ...decisionSetup.priorTurns,
+        { role: "user", text: "选第二个" },
+        {
+          role: "assistant",
+          text: "你想把这个选择发给哪个会话？回复编号即可。\n1. [项目管理工具](t3-thread://v1/tool-session)\n2. [周末旅行](t3-thread://v1/trip-session)",
+        },
+      ],
+    },
+    prompt: "第一个",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "tool-session",
+            message: "选第二个",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "t3_thread_organize"],
     },
     maxSteps: 6,
   },

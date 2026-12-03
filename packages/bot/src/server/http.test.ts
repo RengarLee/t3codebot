@@ -210,7 +210,7 @@ describe("bot server module", () => {
 
       const pending = ["tool-ticket", "trip-ticket"].map((id) => ({
         threadId: id,
-        title: id,
+        title: id === "trip-ticket" ? "旅行" : "工具",
         projectId,
         updatedAt: "2026-12-03T07:46:00.000Z",
         snoozedUntil: null,
@@ -220,9 +220,13 @@ describe("bot server module", () => {
       }));
       let open = pending;
       let activeUserText: string | null = null;
+      let clarification: { answer: string; question: string; askedAt: string } | null = null;
       const homeReads = {
         readOpenSessions: () => Effect.sync(() => open),
-        readActiveUserText: () => Effect.sync(() => activeUserText),
+        readHomeChoiceTurn: () =>
+          Effect.sync(() =>
+            activeUserText === null ? null : { text: activeUserText, clarification },
+          ),
       };
       for (const ticket of pending) {
         yield* store.upsertSessionReceipt(
@@ -301,6 +305,53 @@ describe("bot server module", () => {
       }
       expect(yield* hook("Read", { file_path: ledger })).toEqual({});
       expect(yield* hook("mcp__t3-code__t3_thread_send", send, "work-thread")).toEqual({});
+      activeUserText = "第一个";
+      clarification = {
+        answer: "选第二个",
+        question:
+          "你想把这个选择发给哪个会话？回复编号即可。\n1. [旅行](t3-thread://v1/trip-ticket)\n2. [工具](t3-thread://v1/tool-ticket)",
+        askedAt: "2099-01-01T00:00:00.000Z",
+      };
+      const chosen = { threadId: "trip-ticket", message: "选第二个" };
+      expect(yield* hook("mcp__t3-code__t3_thread_send", chosen)).toEqual({});
+      for (const input of [
+        { ...chosen, threadId: "tool-ticket" },
+        { ...chosen, message: "第一个" },
+        { ...chosen, environmentId: "another-environment" },
+      ]) {
+        expect(yield* hook("mcp__t3-code__t3_thread_send", input)).toMatchObject({
+          hookSpecificOutput: { permissionDecision: "deny" },
+        });
+      }
+      expect(yield* hook("mcp__t3-code__t3_thread_organize", chosen)).toMatchObject({
+        hookSpecificOutput: { permissionDecision: "deny" },
+      });
+      open = [pending[0]!];
+      expect(
+        yield* hook("mcp__t3-code__t3_thread_send", { ...chosen, threadId: "tool-ticket" }),
+      ).toMatchObject({
+        hookSpecificOutput: { permissionDecision: "deny" },
+      });
+      open = pending;
+      clarification.answer = "选第一个";
+      clarification.question =
+        '两个工单都在等你选，"第一个"可能指哪个，请告诉我编号：\n\n1. [旅行](t3-thread://v1/trip-ticket)（选杭州）\n2. [工具](t3-thread://v1/tool-ticket)（选 Trello）';
+      const annotated = { threadId: "trip-ticket", message: "选第一个" };
+      expect(yield* hook("mcp__t3-code__t3_thread_send", annotated)).toEqual({});
+      for (const ambiguous of [
+        clarification.question.replace("2. [工具]", "1. [工具]"),
+        clarification.question.replace("（选杭州）", "（或 [工具](t3-thread://v1/tool-ticket)）"),
+      ]) {
+        clarification.question = ambiguous;
+        expect(yield* hook("mcp__t3-code__t3_thread_send", annotated)).toMatchObject({
+          hookSpecificOutput: { permissionDecision: "deny" },
+        });
+      }
+      clarification.question = "工具和旅行都有第一个选项。你要哪个？旅行的话就是厦门。";
+      expect(yield* hook("mcp__t3-code__t3_thread_send", chosen)).toMatchObject({
+        hookSpecificOutput: { permissionDecision: "deny" },
+      });
+      clarification = null;
       activeUserText = "工具选第二个，旅行去苏州";
       expect(yield* hook("mcp__t3-code__t3_thread_send", send)).toEqual({});
       activeUserText = "选第一个";
