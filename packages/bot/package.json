@@ -28,6 +28,10 @@
       "types": "./src/server/eventSync.ts",
       "import": "./src/server/eventSync.ts"
     },
+    "./server/homePrompt": {
+      "types": "./src/server/homePrompt.ts",
+      "import": "./src/server/homePrompt.ts"
+    },
     "./server/host": {
       "types": "./src/server/host.ts",
       "import": "./src/server/host.ts"

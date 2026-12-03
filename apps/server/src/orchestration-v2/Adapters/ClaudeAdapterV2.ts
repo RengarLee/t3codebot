@@ -147,6 +147,7 @@ import * as Cause from "effect/Cause";
 import * as Predicate from "effect/Predicate";
 import * as Clock from "effect/Clock";
 import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
+import { claudeHomePromptHooks } from "@t3tools/bot/server/homePrompt";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -2553,6 +2554,7 @@ export function makeClaudeQueryOptions(input: {
   readonly onStop?: HookCallback;
   readonly onPreToolUse?: HookCallback;
   readonly botThreadInstructions?: string;
+  readonly clock?: Clock.Clock;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -2650,21 +2652,7 @@ export function makeClaudeQueryOptions(input: {
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const botInstructions = input.botThreadInstructions;
-  // Claude keeps the original system prompt when it resumes an existing session.
-  let botInstructionsPending = true;
-  const onBotPrompt: HookCallback | undefined =
-    input.resume && botInstructions
-      ? async () => {
-          if (!botInstructionsPending) return {};
-          botInstructionsPending = false;
-          return {
-            hookSpecificOutput: {
-              hookEventName: "UserPromptSubmit",
-              additionalContext: botInstructions,
-            },
-          };
-        }
-      : undefined;
+  const homePromptHooks = claudeHomePromptHooks(botInstructions, input.resume, input.clock);
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -2737,14 +2725,18 @@ export function makeClaudeQueryOptions(input: {
         .filter(Boolean)
         .join("\n\n"),
     },
-    ...(deviceInstructions || input.onStop || input.onPreToolUse || onBotPrompt
+    ...(deviceInstructions || input.onStop || input.onPreToolUse || homePromptHooks.length > 0
       ? {
           hooks: {
             ...(deviceInstructions
               ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
-            ...(onBotPrompt === undefined ? {} : { UserPromptSubmit: [{ hooks: [onBotPrompt] }] }),
+            ...(homePromptHooks.length > 0
+              ? {
+                  UserPromptSubmit: [{ hooks: homePromptHooks }],
+                }
+              : {}),
             // PreToolUse runs before permission checks, so a deny holds in bypassPermissions too.
             ...(input.onPreToolUse === undefined
               ? {}
@@ -13853,6 +13845,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             canUseTool,
             onUserDialog,
             onElicitation,
+            clock: yield* Clock.Clock,
             onStop,
             onPreToolUse,
             botThreadInstructions: yield* botToolGuards.threadInstructions(turnInput.threadId),
