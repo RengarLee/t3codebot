@@ -1,6 +1,7 @@
 import { ThreadId, withMessageSenderNote } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { homeCancelCases } from "../../packages/bot/evals/homeCancelCases.ts";
 import {
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
@@ -494,6 +495,7 @@ const pothosProgress = {
 } as const;
 
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
+  ...homeCancelCases(mainInstructions),
   {
     id: "bot-active-site-ban",
     area: "bot-session",
