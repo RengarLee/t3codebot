@@ -1188,8 +1188,8 @@ describe("automatic memory", () => {
       yield* fixture.answer("review-1", {
         skill: null,
         memory: [
-          reviewed(EMAIL_PARAPHRASE, EMAIL_QUOTE),
-          reviewed("周报 is written in Chinese.", "周报用中文写"),
+          reviewed(EMAIL_PARAPHRASE, `${EMAIL_QUOTE}。`),
+          reviewed("周报 is written in Chinese.", "感叹号。周报用中文写"),
         ],
       });
       yield* fixture.review.idle;
