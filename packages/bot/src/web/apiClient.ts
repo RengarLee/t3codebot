@@ -6,6 +6,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Sse from "effect/encoding/Sse";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import {
@@ -21,7 +23,9 @@ import {
   BOT_MEMORY_ROUTE,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
+  BOT_TICKETS_STREAM_ROUTE,
   BotTicketsSnapshotSchema,
+  type BotTicketsSnapshot,
   BotSessionReceiptsResponseSchema,
   BotSessionsResponseSchema,
   type BotSessionsRequest,
@@ -170,6 +174,41 @@ export function fetchBotReceipts(httpBaseUrl: string | null | undefined, signal:
       ),
       Effect.provide(botHttpLayer(httpBaseUrl)),
     ),
+    { signal },
+  );
+}
+
+const decodeTicketsEvent = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(BotTicketsSnapshotSchema),
+);
+
+export function streamBotTickets(
+  httpBaseUrl: string | null | undefined,
+  signal: AbortSignal,
+  onSnapshot: (snapshot: BotTicketsSnapshot) => void,
+) {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const response = yield* HttpClient.get(buildBotUrl(BOT_TICKETS_STREAM_ROUTE, httpBaseUrl));
+      if (
+        response.status === 404 ||
+        (response.status === 200 &&
+          !response.headers["content-type"]?.startsWith("text/event-stream"))
+      ) {
+        return "unsupported" as const;
+      }
+      yield* HttpClientResponse.filterStatusOk(response).pipe(
+        Effect.flatMap((ok) =>
+          ok.stream.pipe(
+            Stream.decodeText(),
+            Stream.pipeThroughChannel(Sse.decode()),
+            Stream.mapEffect((event) => decodeTicketsEvent(event.data)),
+            Stream.runForEach((snapshot) => Effect.sync(() => onSnapshot(snapshot))),
+          ),
+        ),
+      );
+      return "ended" as const;
+    }).pipe(Effect.provide(botHttpLayer(httpBaseUrl))),
     { signal },
   );
 }

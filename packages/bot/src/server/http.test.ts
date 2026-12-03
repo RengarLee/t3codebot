@@ -1,11 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -20,13 +22,19 @@ import {
   BOT_MEMORY_TALLY_ROUTE,
   BOT_PROFILE_ROUTE_PREFIX,
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
+  BOT_TICKETS_STREAM_ROUTE,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
   BotHealthResponseSchema,
   MAIN_BOT_ID,
 } from "../contracts.ts";
 import { makeBotToolGuardRegistry } from "./banGuard.ts";
 import { getRetiredBotProjectIds, openBotStore } from "./db.ts";
-import { BotHostAuthError, BotServerHost, type BotServerHostShape } from "./host.ts";
+import {
+  BotHostAuthError,
+  BotServerHost,
+  type BotHostThreadLifecycleEvent,
+  type BotServerHostShape,
+} from "./host.ts";
 import { botHttpRoutesLayer, createBotHealthPayload } from "./http.ts";
 import {
   createBotInStateDir,
@@ -38,6 +46,7 @@ import { resolveBotStoragePaths } from "./storage.ts";
 
 const decodeHealthResponse = Schema.decodeSync(BotHealthResponseSchema);
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
+const allowBotRequest = () => Effect.succeed({ awaitInvalidation: Effect.never });
 
 describe("bot server module", () => {
   it("builds a schema-valid health payload on /api/bots/health", () => {
@@ -204,7 +213,7 @@ describe("bot server module", () => {
         Layer.provide(
           Layer.succeed(BotServerHost, {
             stateDir,
-            authorize: () => Effect.void,
+            authorize: allowBotRequest,
             readHomeBanEvidence: () => Effect.succeed({ cursor: 0, messages: [] }),
             registerToolGuard: registry.register,
             postNotice: () => Effect.void,
@@ -286,7 +295,7 @@ describe("bot server module", () => {
         }
         return access === "operate" && credential !== "Bearer operator"
           ? Effect.fail(new BotHostAuthError({ status: 403, detail: "Read-only session." }))
-          : Effect.void;
+          : allowBotRequest();
       };
       const routes = botHttpRoutesLayer.pipe(
         Layer.provide(
@@ -395,7 +404,7 @@ describe("bot server module", () => {
         Layer.provide(
           Layer.succeed(BotServerHost, {
             stateDir,
-            authorize: () => Effect.void,
+            authorize: allowBotRequest,
             readHomeBanEvidence: () => Effect.die("unused"),
             registerToolGuard: () => Effect.void,
             postNotice: () => Effect.void,
@@ -465,7 +474,7 @@ describe("bot server module", () => {
           Layer.provide(
             Layer.succeed(BotServerHost, {
               stateDir,
-              authorize: () => Effect.void,
+              authorize: allowBotRequest,
               readHomeBanEvidence: () => Effect.die("unused"),
               registerToolGuard: () => Effect.void,
               postNotice: () => Effect.void,
@@ -519,5 +528,121 @@ describe("bot server module", () => {
         ).toEqual([legacyId, "orphan"]);
         expect(yield* fs.exists(path.join(legacy.path, "bot.yaml"))).toBe(true);
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("streams committed receipts until the requesting session ends", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore((yield* resolveBotStoragePaths(stateDir)).sqlitePath);
+      const projectId = "bot-project";
+      yield* store.upsertHome(MAIN_BOT_ID, { projectId, homeThreadId: "home" });
+      const events = yield* Queue.unbounded<BotHostThreadLifecycleEvent>();
+      const invalidation = yield* Deferred.make<void>();
+      const receipt = { status: "done", outcome: "Shipped the parser fix.", artifacts: [] };
+      const routes = botHttpRoutesLayer.pipe(
+        Layer.provide(
+          Layer.succeed(BotServerHost, {
+            stateDir,
+            authorize: () => Effect.succeed({ awaitInvalidation: Deferred.await(invalidation) }),
+            readHomeBanEvidence: () => Effect.succeed({ cursor: 0, messages: [] }),
+            registerToolGuard: () => Effect.void,
+            postNotice: () => Effect.void,
+            orchestration: {
+              isThreadBusy: () => Effect.succeed(false),
+              readOpenSessions: () =>
+                Effect.succeed([
+                  {
+                    threadId: "ticket",
+                    title: "Fix the parser",
+                    projectId,
+                    updatedAt: "2026-12-01T00:00:00Z",
+                    snoozedUntil: null,
+                    runId: "run-1",
+                    requestedAt: "2026-12-01T00:00:00Z",
+                    runStatus: "completed",
+                  },
+                ]),
+              readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
+              ensureProject: () => Effect.succeed({ projectId }),
+              syncProjectFolders: () => Effect.void,
+              updateProjectTitle: () => Effect.void,
+              getThread: (threadId) =>
+                Effect.succeed({
+                  threadId,
+                  projectId,
+                  title: threadId === "home" ? "Home" : "Fix the parser",
+                }),
+              launchThread: () => Effect.die("unused"),
+              sendMessage: (input) =>
+                Effect.succeed({ threadId: input.threadId, messageId: "wake", sequence: 1 }),
+              settleThread: () => Effect.void,
+              findSilentRuns: () => Effect.succeed([]),
+              interruptRun: () => Effect.die("unused"),
+              readRunResult: (threadId, runId) =>
+                Effect.succeed({
+                  threadId,
+                  runId,
+                  isLatestRun: true,
+                  status: "completed",
+                  createdBy: "agent",
+                  outputSchema: { type: "object" },
+                  assistantText: receipt.outcome,
+                  output: receipt,
+                }),
+              readThreadMessages: () => Effect.succeed(null),
+              readDeliveryMemoryContext: () => Effect.succeed(null),
+              subscribeThreadEvents: () => Stream.fromQueue(events),
+            },
+          }),
+        ),
+        Layer.provide(nodeLayer),
+      );
+      const services = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
+        (web) =>
+          Effect.promise(async () => {
+            const response = await web.handler(
+              new Request(`http://localhost${BOT_TICKETS_STREAM_ROUTE}`),
+              services,
+            );
+            expect(response.headers.get("content-type")).toContain("text/event-stream");
+            const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+            let buffered = "";
+            const nextSnapshot = async (): Promise<unknown> => {
+              for (;;) {
+                const end = buffered.indexOf("\n\n");
+                if (end !== -1) {
+                  const frame = buffered.slice(0, end);
+                  buffered = buffered.slice(end + 2);
+                  if (frame.startsWith("data: ")) return JSON.parse(frame.slice(6));
+                  continue;
+                }
+                const { value, done } = await reader.read();
+                if (done) throw new Error("The ticket stream ended.");
+                buffered += value;
+              }
+            };
+            expect(await nextSnapshot()).toEqual({
+              tickets: [{ threadId: "ticket", projectId }],
+              receipts: [],
+            });
+            Queue.offerUnsafe(events, {
+              type: "run_output",
+              threadId: "ticket",
+              runId: "run-1",
+              output: receipt,
+            });
+            expect(await nextSnapshot()).toMatchObject({
+              tickets: [{ threadId: "ticket", projectId }],
+              receipts: [{ threadId: "ticket", runId: "run-1", outcome: receipt.outcome }],
+            });
+            Deferred.doneUnsafe(invalidation, Effect.void);
+            expect(await reader.read()).toEqual({ done: true, value: undefined });
+          }),
+        ({ dispose }) => Effect.promise(() => dispose()),
+      );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });

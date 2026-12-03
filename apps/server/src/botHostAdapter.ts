@@ -49,6 +49,7 @@ import {
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import { SessionStore } from "./auth/SessionStore.ts";
 import * as ServerConfig from "./config.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
 import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
@@ -468,6 +469,7 @@ function isThreadBusy(shell: OrchestrationV2ThreadShell) {
 /** Bot routes take the same credentials and scopes as the server's own orchestration routes. */
 export const makeBotRequestAuthorizer = (
   auth: Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">,
+  sessions: Pick<SessionStore["Service"], "awaitInvalidation">,
 ) =>
   Effect.fn("botHostAdapter.authorize")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -484,6 +486,11 @@ export const makeBotRequestAuthorizer = (
         detail: `This client's session lacks the ${scope} scope.`,
       });
     }
+    return {
+      awaitInvalidation: sessions
+        .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
+        .pipe(Effect.ignore),
+    };
   });
 
 const layerBotServerHostLive = Layer.effect(
@@ -501,6 +508,7 @@ const layerBotServerHostLive = Layer.effect(
     const random = yield* SecureRandom.SecureRandom;
     const sql = yield* SqlClient.SqlClient;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const sessions = yield* SessionStore;
     const toolGuards = yield* BotToolGuardRegistry;
 
     const resolveFallbackModelSelection = Effect.gen(function* () {
@@ -1028,7 +1036,7 @@ const layerBotServerHostLive = Layer.effect(
         }),
       },
       orchestration,
-      authorize: makeBotRequestAuthorizer(auth),
+      authorize: makeBotRequestAuthorizer(auth, sessions),
       readHomeBanEvidence: makeReadHomeBanEvidence(sql),
       registerToolGuard: toolGuards.register,
       postNotice: Effect.fn("botHostAdapter.postNotice")(function* (input) {
