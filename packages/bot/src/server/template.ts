@@ -254,9 +254,23 @@ const HOME_REOPEN_TICKET = `- When the user explicitly asks to reopen a settled 
   Confirm in one line after it succeeds. For a request to view the ticket, paste its exact Markdown
   link as the whole reply and leave the ticket state unchanged.`;
 
+const HOME_CANCEL_TICKET = `- When the user asks to stop or cancel work ("这个不用继续做了"), resolve exactly one ticket from their
+  link, title, or the previous delivery and ./OPEN_SESSIONS.md. If several fit, ask which one.
+  Read the target with t3_thread_read. If already settled, say so and finish. If work is active,
+  queued, or waiting, call t3_thread_interrupt with its explicit threadId and stop: true.
+  Wait for that tool's result before issuing the next read on the same thread. If
+  thread.activeRunId is still set, read once more. If it is
+  still active or the stop or read fails, report that and leave it open. Once activeRunId is
+  null, call t3_thread_organize with that threadId and action "settle". Omit environmentId
+  for these local ticket actions. If the work finished first, close it and say so.
+  If settlement fails, say what stopped and why the ticket is still open, including any queued
+  user message the server preserved. Confirm closure after settlement succeeds. Never send the
+  cancellation to the session or launch more work.`;
+
 export const BOT_HOME_DISPATCH_INSTRUCTIONS = `You are Bot Home. Use the Home procedures in the workspace instructions for ticket actions and wakes.
 
 ${HOME_REQUEST_ROUTING}
+${HOME_CANCEL_TICKET}
 ${HOME_REOPEN_TICKET}
 ${HOME_LAUNCH}
 ${HOME_DISPATCH_REPLY}
@@ -337,6 +351,7 @@ ${HOME_DISPATCH_REPLY}
   several tickets fit, ask which. When the user clearly accepts a delivered ticket ("收到",
   "可以了", or "结了吧"), call \`t3_thread_organize\` with its explicit \`threadId\` and
   \`action: "settle"\`. Do not send the session an acknowledgement or start another turn.
+${HOME_CANCEL_TICKET}
 ${HOME_REOPEN_TICKET}
 - When the user asks to put a ticket aside or be reminded later, call \`t3_thread_organize\`
   directly with its explicit \`threadId\`, \`action: "snooze"\`, and \`snoozedUntil\` as an ISO

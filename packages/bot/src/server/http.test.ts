@@ -218,6 +218,12 @@ describe("bot server module", () => {
         { threadId, projectId, title: "Home" },
         { threadId: "work-thread", projectId, title: "Write the draft" },
         { threadId: "external-ticket", projectId: "code", title: "Review the parser" },
+        {
+          threadId: "settled-ticket",
+          projectId,
+          title: "Delivered",
+          settledAt: "2026-12-01T00:00:00Z",
+        },
         { threadId: "other-bot-ticket", projectId, title: "Other work" },
         { threadId: "memory-update", projectId, title: "Update memory" },
         { threadId: "unrelated", projectId: "code", title: "Unrelated work" },
@@ -238,7 +244,9 @@ describe("bot server module", () => {
                 Effect.succeed(
                   tickets
                     .filter(
-                      (t) => projects.includes(t.projectId) || dispatches.includes(t.threadId),
+                      (t) =>
+                        !t.settledAt &&
+                        (projects.includes(t.projectId) || dispatches.includes(t.threadId)),
                     )
                     .map((t) => ({
                       ...t,
@@ -306,6 +314,7 @@ describe("bot server module", () => {
         { threadId: "unrelated", stop: true },
         { threadId: "memory-update", stop: true },
         { threadId: "missing", stop: true },
+        { threadId: "settled-ticket", stop: true },
         { threadId: "work-thread", stop: true, environmentId: "remote" },
         { threadId: "work-thread", stop: true, runId: "some-run" },
         { threadId: "work-thread", stop: false },
@@ -313,6 +322,24 @@ describe("bot server module", () => {
         { stop: true },
       ]) {
         expect(yield* stop(args)).toMatchObject({
+          hookSpecificOutput: { permissionDecision: "deny" },
+        });
+      }
+      const settle = (args: Record<string, unknown>) =>
+        hook("mcp__t3-code__t3_thread_organize", { action: "settle", ...args });
+      for (const id of ["work-thread", "external-ticket", "settled-ticket"]) {
+        expect(yield* settle({ threadId: id })).toEqual({});
+      }
+      for (const args of [
+        { threadId: "other-bot-ticket" },
+        { threadId: "unrelated" },
+        { threadId: "memory-update" },
+        { threadId: "missing" },
+        { threadId },
+        { threadId: "work-thread", environmentId: "remote" },
+        {},
+      ]) {
+        expect(yield* settle(args)).toMatchObject({
           hookSpecificOutput: { permissionDecision: "deny" },
         });
       }
@@ -331,6 +358,21 @@ describe("bot server module", () => {
           },
         });
       }
+      yield* store.addBan({
+        action: "open_url",
+        target: "example.com",
+        rule: "Never open example.com",
+        threadId,
+        messageId: "home-ban",
+      });
+      expect(yield* stop({ threadId: "external-ticket", stop: true })).toEqual({});
+      expect(
+        yield* hook(
+          "mcp__t3-code__t3_thread_interrupt",
+          { threadId: "external-ticket", stop: true },
+          "work-thread",
+        ),
+      ).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 

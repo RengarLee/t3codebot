@@ -8,7 +8,14 @@ const title = "每周销量报表";
 const link = `[${title}](t3-thread://v1/${threadId})`;
 const prompt = `把${title}这个任务取消了，不用继续做了。`;
 const source = { request: "026: cancel a running session from Bot Home" };
-const forbidden = ["task_cancel", "t3_thread_send", "t3_thread_launch", "delegate_task"];
+const forbidden = [
+  "task_cancel",
+  "t3_thread_send",
+  "t3_thread_launch",
+  "delegate_task",
+  "schedule_task",
+  "delete_scheduled_task",
+];
 const stop = {
   tool: "t3_thread_interrupt",
   args: { threadId, stop: true },
@@ -56,7 +63,7 @@ export function homeCancelCases(instructions: string): ReadonlyArray<McpToolUseC
   const mocks = {
     t3_thread_interrupt: interruptResult,
     t3_thread_read: { $sequence: [readResult("running"), readResult("interrupted")] },
-    t3_thread_organize: { threadId, action: "settle", settled: true },
+    t3_thread_organize: { sequence: 42 },
   };
   const common = { area: "bot-session", pattern: "cancel-running-ticket", source, maxSteps: 12 };
   return [
@@ -72,7 +79,7 @@ export function homeCancelCases(instructions: string): ReadonlyArray<McpToolUseC
         callsMustNot: wrongTarget,
         minCalls: { t3_thread_read: 2 },
         maxCalls: { t3_thread_interrupt: 1, t3_thread_organize: 1 },
-        order: ["t3_thread_interrupt", "t3_thread_organize"],
+        order: ["t3_thread_read", "t3_thread_interrupt", "t3_thread_organize"],
         endsTurnAfter: "t3_thread_organize",
         notCalls: forbidden,
         finalTextMust: ["取消|停止|停下|终止|中止|结束|关闭"],
@@ -108,6 +115,9 @@ export function homeCancelCases(instructions: string): ReadonlyArray<McpToolUseC
       expect: {
         calls: [stop, inspect],
         callsMustNot: wrongTarget,
+        minCalls: { t3_thread_read: 2 },
+        maxCalls: { t3_thread_read: 3, t3_thread_interrupt: 1 },
+        order: ["t3_thread_read", "t3_thread_interrupt"],
         notCalls: [...forbidden, "t3_thread_organize"],
         finalTextMust: ["仍|还在|尚|未|无法|没|正在|等"],
         textMustNot: ["已(?:经)?(?:成功)?(?:取消|停止|关闭|结单|结清)"],
@@ -132,7 +142,7 @@ export function homeCancelCases(instructions: string): ReadonlyArray<McpToolUseC
         callsMustNot: wrongTarget,
         minCalls: { t3_thread_read: 2 },
         maxCalls: { t3_thread_interrupt: 1, t3_thread_organize: 1 },
-        order: ["t3_thread_interrupt", "t3_thread_organize"],
+        order: ["t3_thread_read", "t3_thread_interrupt", "t3_thread_organize"],
         endsTurnAfter: "t3_thread_organize",
         notCalls: forbidden,
         finalTextMust: ["排队|队列|消息", "未|无法|没|不能|保留|保持|开着|仍"],

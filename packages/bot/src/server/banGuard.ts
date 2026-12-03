@@ -41,6 +41,20 @@ const HOME_TOOL_DENIAL =
 const isFileInput = Schema.is(Schema.Struct({ file_path: Schema.String }));
 const isCommandInput = Schema.is(Schema.Struct({ command: Schema.String }));
 const isSkillName = Schema.is(SkillNameSchema);
+const HOME_TICKET_DENIAL =
+  "Use the explicit threadId of a work ticket owned by this Home. Omit environmentId for this environment. Stopping requires an open ticket and stop: true.";
+const isSettleAction = Schema.is(Schema.Struct({ action: Schema.Literal("settle") }));
+const isThreadTarget = Schema.is(Schema.Struct({ threadId: Schema.NonEmptyString }));
+export const HOME_INTERRUPT_TOOL = "mcp__t3-code__t3_thread_interrupt";
+export const decodeHomeStop = Schema.decodeUnknownOption(
+  Schema.Struct({
+    threadId: Schema.NonEmptyString,
+    stop: Schema.Literal(true),
+    reason: Schema.optional(Schema.String),
+    clientRequestId: Schema.optional(Schema.String),
+  }),
+  { onExcessProperty: "error" },
+);
 
 export const BOT_HOME_MCP_EXPOSURE = "bot-home";
 const BOT_HOME_CLAUDE_TOOLS = ["Read", "Edit", "Write", "Bash", "PowerShell"] as const;
@@ -49,6 +63,7 @@ export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
   "t3_project_read",
   "t3_thread_launch",
   "t3_thread_read",
+  "t3_thread_interrupt",
   "t3_thread_send",
   "t3_thread_organize",
   "schedule_task",
@@ -115,11 +130,12 @@ export function claudeHomeMcp(
     : {};
 }
 
-export function makeHomeToolPolicy(
+export function makeHomeToolPolicy<E>(
   path: Path.Path,
   workspace: string,
   skills: BotSkillRoots,
   memoryCliPath: string,
+  canControlTicket: (threadId: string, action: "stop" | "settle") => Effect.Effect<boolean, E>,
 ) {
   const skillRoots = [skills.sharedDir, skills.ownDir];
   const ledger = path.join(workspace, "OPEN_SESSIONS.md");
@@ -173,9 +189,25 @@ export function makeHomeToolPolicy(
     ["PowerShell", allowMemoryLookup],
   ]);
 
-  return (toolName: string, input: unknown): string | null => {
+  const checkTicket = (threadId: string, action: "stop" | "settle") =>
+    canControlTicket(threadId, action).pipe(
+      Effect.map((allowed) => (allowed ? null : HOME_TICKET_DENIAL)),
+    );
+
+  return (toolName: string, input: unknown): Effect.Effect<string | null, E> => {
+    if (toolName === HOME_INTERRUPT_TOOL) {
+      const stop = decodeHomeStop(input);
+      return Option.isNone(stop)
+        ? Effect.succeed(HOME_TICKET_DENIAL)
+        : checkTicket(stop.value.threadId, "stop");
+    }
+    if (toolName === "mcp__t3-code__t3_thread_organize" && isSettleAction(input)) {
+      return isThreadTarget(input) && !("environmentId" in input)
+        ? checkTicket(input.threadId, "settle")
+        : Effect.succeed(HOME_TICKET_DENIAL);
+    }
     const rule = allowed.get(toolName);
-    return rule === true || rule?.(input) === true ? null : HOME_TOOL_DENIAL;
+    return Effect.succeed(rule === true || rule?.(input) === true ? null : HOME_TOOL_DENIAL);
   };
 }
 

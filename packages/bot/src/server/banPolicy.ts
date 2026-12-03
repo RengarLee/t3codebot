@@ -183,7 +183,11 @@ export function makeBanPolicy(deps: BanPolicyDeps) {
         ? { ban: first, reason: "provider" as const }
         : checkBannedAction(
             bans,
-            { toolName: input.toolName, input: input.toolInput },
+            {
+              toolName: input.toolName,
+              input: input.toolInput,
+              inHome: input.threadId === main.homeThreadId,
+            },
             input.projectId,
           );
     return decision === null
