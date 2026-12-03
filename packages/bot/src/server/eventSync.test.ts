@@ -25,6 +25,7 @@ import {
   type BotHostThreadRunResult,
   type BotHostThreadLifecycleEvent,
 } from "./host.ts";
+import { withHomeReceiptReply } from "./template.ts";
 
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
 
@@ -469,7 +470,9 @@ describe("bot session receipts", () => {
         expect(sent).toEqual([
           {
             threadId: "home",
-            text: "Session finished (done): [Title of fix](t3-thread://v1/fix)\nFixed the parser.\nArtifacts: src/p.ts",
+            text: withHomeReceiptReply(
+              "Session finished (done): [Title of fix](t3-thread://v1/fix)\nFixed the parser.\nArtifacts: src/p.ts",
+            ),
             notification: {
               summary: "Title of fix",
               outcome: "completed",
@@ -479,7 +482,9 @@ describe("bot session receipts", () => {
           },
           {
             threadId: "home",
-            text: "Session finished (needs_decision): [Title of survey](t3-thread://v1/survey)\nChoose between option A and B.",
+            text: withHomeReceiptReply(
+              "Session finished (needs_decision): [Title of survey](t3-thread://v1/survey)\nChoose between option A and B.",
+            ),
             notification: {
               summary: "Title of survey",
               outcome: "completed",
@@ -788,7 +793,9 @@ describe("bot session receipts", () => {
         );
         // Fallback completed run wakes Home without auto-settling.
         expect(sent[1]?.text).toBe(
-          "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
+          withHomeReceiptReply(
+            "Session finished (done): [forgot-receipt](t3-thread://v1/forgot-receipt)\nFinished checking upstream PRs without calling submit output.",
+          ),
         );
         expect(sent[2]).toMatchObject({ threadId: "crashed", text: BOT_SESSION_RETRY_TEXT });
       }).pipe(Effect.scoped, Effect.provide(nodeLayer)),

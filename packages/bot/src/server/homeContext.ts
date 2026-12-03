@@ -4,12 +4,14 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { readBotWakeDeliveries } from "../contracts.ts";
 import type {
   BotHostHomeContext,
   BotHostOrchestrationShape,
   BotHostSendMessageInput,
   BotHostThreadMessage,
 } from "./host.ts";
+import { withHomeReceiptReply } from "./template.ts";
 
 const HOME_CONTEXT_LIMITS = {
   idleMs: 30 * 60_000,
@@ -113,13 +115,18 @@ export const sendHomeWake = Effect.fn("bot.home.sendWake")(function* (
       Effect.logWarning("bot Home context read failed", { error }).pipe(Effect.as(null)),
     ),
   );
+  const isReceipt = readBotWakeDeliveries(input.notification?.detail).length > 0;
+  const text = isReceipt ? withHomeReceiptReply(input.text) : input.text;
+  const refreshReceiptContext = isReceipt
+    ? `\nBefore reporting this receipt, use t3_thread_read with threadId "${input.threadId}" to read the latest Home messages. A reply to the user may have arrived after the handoff below was captured.`
+    : "";
   return yield* orchestration.sendMessage(
     handoff === null
-      ? input
+      ? { ...input, text }
       : {
           ...input,
           freshContext: true,
-          text: `${input.text}\n\n${HANDOFF_INSTRUCTIONS}\n${handoff}`,
+          text: `${text}\n\n${HANDOFF_INSTRUCTIONS}${refreshReceiptContext}\n${handoff}`,
         },
   );
 });

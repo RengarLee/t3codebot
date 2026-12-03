@@ -8,7 +8,10 @@ import {
 import { claudeHomeTimeContext } from "../../packages/bot/src/server/homePrompt.ts";
 import { renderMemorySection } from "../../packages/bot/src/server/memoryRender.ts";
 import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
-import { renderMainBotInstructions } from "../../packages/bot/src/server/template.ts";
+import {
+  renderMainBotInstructions,
+  withHomeReceiptReply,
+} from "../../packages/bot/src/server/template.ts";
 import type { McpToolUseCase } from "./run.ts";
 
 const skillRoots = {
@@ -529,9 +532,11 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     experience: "Home restates the full result after answering the user's progress question.",
     source: { request: "016, duplicate Home receipt after a progress reply" },
     setup: pothosProgress,
-    prompt: `Session finished (done): ${pothosLink}\n${pothosResult}`,
+    prompt: withHomeReceiptReply(`Session finished (done): ${pothosLink}\n${pothosResult}`),
     expect: {
-      finalTextMust: ["^\\s*[^\\r\\n]{0,160}\\s*$"],
+      finalTextMust: [
+        "^\\s*\\[[^\\r\\n]+\\]\\(t3-thread://v[12]/[^)\\r\\n]+\\) (?:状态[：:] ?)?已?完成[。.]?\\s*$",
+      ],
       textMustNot: ["土干|排水孔|冬[天季]|(?:结束|完成|关闭).{0,6}[?？]"],
       notCalls: ["t3_thread_launch", "t3_thread_send", "t3_thread_organize"],
     },
@@ -552,7 +557,9 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
         { role: "assistant", text: "我已请会话补充处理方法。" },
       ],
     },
-    prompt: `Session finished (done): ${pothosLink}\n剪掉发黑发软的根，换干净的土。`,
+    prompt: withHomeReceiptReply(
+      `Session finished (done): ${pothosLink}\n剪掉发黑发软的根，换干净的土。`,
+    ),
     expect: {
       finalTextMust: ["剪掉|剪去", "换[^。\\n]*土", "t3-thread://v1/pothos"],
       notCalls: ["t3_thread_launch", "t3_thread_send", "t3_thread_organize"],
