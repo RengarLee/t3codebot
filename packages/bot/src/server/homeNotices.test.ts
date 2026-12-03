@@ -20,6 +20,7 @@ import {
   type BotHostSendMessageInput,
   type BotHostThreadMessage,
 } from "./host.ts";
+import { withHomeReceiptReply } from "./template.ts";
 
 const now = Date.parse("2026-11-30T10:00:00Z");
 const nodeLayer = Layer.mergeAll(NodeFileSystem.layer, NodePath.layer);
@@ -162,7 +163,7 @@ it.effect.each([
     yield* delivery.publish(receipt("report", "report", "urgent"));
     expect(sent).toHaveLength(1);
     expect(sent[0]?.freshContext).toBe(resets ? true : undefined);
-    if (!resets) expect(sent[0]?.text).toBe("Result for report");
+    if (!resets) expect(sent[0]?.text).toBe(withHomeReceiptReply("Result for report"));
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -204,6 +205,7 @@ it.effect("hands off six rounds and only older questions still awaiting a reply"
     const text = sent[0]!.text;
     expect(text).toContain("Result for report");
     expect(text).toContain("OPEN_SESSIONS.md");
+    expect(text).toContain('t3_thread_read with threadId "home"');
     expect(text).not.toMatch(/Old input|Old question|New topic|Internal wake|TAIL/);
     expect(text.match(/Which language\?/g)).toHaveLength(1);
     expect(text.match(/还有别的问题吗？/g)).toHaveLength(1);
@@ -272,7 +274,9 @@ it.effect("groups parallel receipts after Home is idle and only reports a new re
     expect(sent).toHaveLength(0);
     state.busy = false;
     yield* delivery.flush;
-    expect(sent.map((notice) => notice.text)).toEqual(["Result for report\n\nResult for audit"]);
+    expect(sent.map((notice) => notice.text)).toEqual([
+      withHomeReceiptReply("Result for report\n\nResult for audit"),
+    ]);
     expect(readBotWakeDeliveries(sent[0]?.notification?.detail)).toEqual([
       "bot:receipt:r1",
       "bot:receipt:r2",
@@ -284,7 +288,7 @@ it.effect("groups parallel receipts after Home is idle and only reports a new re
     expect(sent).toHaveLength(1);
 
     yield* delivery.publish(receipt("decision", "decision-run", "urgent"));
-    expect(sent[1]?.text).toBe("Result for decision");
+    expect(sent[1]?.text).toBe(withHomeReceiptReply("Result for decision"));
   }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
 );
 
@@ -312,7 +316,7 @@ it.effect(
       yield* TestClock.adjust(1_000);
       yield* delivery.flush;
       expect(sent).toHaveLength(1);
-      expect(sent[0]?.text).toBe(failed.text);
+      expect(sent[0]?.text).toBe(withHomeReceiptReply(failed.text));
       expect(sent[0]?.notification?.outcome).toBe("failed");
       expect(readBotWakeDeliveries(sent[0]?.notification?.detail)).toEqual([failed.id]);
 
@@ -326,7 +330,7 @@ it.effect(
       state.busy = false;
       state.interrupt = true;
       yield* delivery.flush.pipe(Effect.ignore);
-      expect(sent[1]?.text).toBe("Audit complete");
+      expect(sent[1]?.text).toBe(withHomeReceiptReply("Audit complete"));
       expect(sent[1]?.notification?.outcome).toBe("updated");
       expect(readBotWakeDeliveries(sent[1]?.notification?.detail)).toEqual(["bot:receipt:audit"]);
       state.interrupt = false;
