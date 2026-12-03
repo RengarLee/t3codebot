@@ -923,9 +923,8 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer,
+    botServerRoutesLayer(Ws.layer),
     speechStreamRouteLayer,
-    botServerRoutesLayer,
   ),
   botMcpServerLayer.pipe(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),

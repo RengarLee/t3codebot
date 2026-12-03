@@ -11,6 +11,7 @@ import type {
   BotSessionsResponse,
 } from "../contracts.ts";
 import type { BotToolGuardRegistryShape } from "./banGuard.ts";
+import type { HomeHandoffCandidate } from "./db.ts";
 
 export class BotHostError extends Schema.TaggedError<
   BotHostError,
@@ -232,6 +233,13 @@ export type BotHostThreadLifecycleEvent =
  */
 export interface BotHostOrchestrationShape {
   readonly localEnvironmentId?: string;
+  readonly readExecutedHomeHandoff?: (
+    candidate: HomeHandoffCandidate,
+  ) => Effect.Effect<string | null, BotHostError>;
+  readonly withHomeLock?: <A, E, R>(
+    threadId: string,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readHomeChoiceTurn?: (threadId: string) => Effect.Effect<
     {

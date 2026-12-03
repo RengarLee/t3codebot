@@ -14,7 +14,8 @@ import {
   BOT_HOME_MCP_TOOLS,
   BotToolGuardRegistry,
 } from "@t3tools/bot/server/banGuard";
-import { getRetiredBotProjectIds } from "@t3tools/bot/server/db";
+import { BotStore, getRetiredBotProjectIds } from "@t3tools/bot/server/db";
+import { dispatchHomeMessage, readHomeHandoffRun } from "@t3tools/bot/server/homeContext";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
 import {
   AuthOrchestrationOperateScope,
@@ -30,9 +31,13 @@ import {
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 // oxlint-disable-next-line t3code/no-raw-mcp-registration -- Adds visibility to existing MCP registrations.
 import * as McpServer from "effect/ai/McpServer";
@@ -45,7 +50,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { HttpServerRequest } from "effect/http";
+import { HttpRouter, type HttpServerRequest } from "effect/http";
 import {
   BOT_ACTIVITY_DAY_WAIT_LIMIT,
   BotActivityDayWaitSchema,
@@ -63,13 +68,16 @@ import * as ServerConfig from "./config.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
+import { isSlashCommandMessage } from "./orchestration-v2/ContextHandoffDelivery.ts";
 import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
 import { layerEventSink } from "./orchestration-v2/runtimeLayer.ts";
 import * as ProjectStoreV2 from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import type * as Ws from "./ws.ts";
 
 function toHostError(operation: string, cause: unknown): BotHostError {
   return new BotHostError({
@@ -85,20 +93,46 @@ const EvidenceMessage = OrchestrationV2ConversationMessageJson.mapFields((fields
 }));
 const decodeEvidenceMessage = Schema.decodeUnknownEffect(Schema.fromJsonString(EvidenceMessage));
 
-function isDirectUserMessage(message: typeof EvidenceMessage.Type) {
+type MessageDispatch = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
+
+function isDirectUserInput(message: typeof EvidenceMessage.Type | MessageDispatch) {
   return (
-    message.role === "user" &&
     message.createdBy === "user" &&
     (message.creationSource === "web" || message.creationSource === "mobile") &&
-    !message.streaming &&
     message.scheduledTaskId === undefined &&
     message.notification === undefined &&
     message.senderThreadId === undefined &&
     message.linkedSender === undefined &&
     message.idleCompaction === undefined &&
-    !message.workflowScript &&
     message.delegatedCompletion === undefined &&
     message.context?.guest === undefined
+  );
+}
+
+function isDirectUserMessage(message: typeof EvidenceMessage.Type) {
+  return (
+    message.role === "user" &&
+    !message.streaming &&
+    !message.workflowScript &&
+    isDirectUserInput(message)
+  );
+}
+
+function canResetHome(command: MessageDispatch) {
+  return (
+    isDirectUserInput(command) &&
+    !command.freshContext &&
+    command.guestMessageId === undefined &&
+    command.manualContinuationOfRunId === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined &&
+    command.steerFollowUpOfRunId === undefined &&
+    command.steerFollowUpAfterRunOrdinal === undefined &&
+    command.usageLimitRecoveryRequestId === undefined &&
+    (command.dispatchMode.type === "start_immediately" ||
+      command.dispatchMode.type === "queue_after_active") &&
+    !isSlashCommandMessage({ role: "user", text: command.text }) &&
+    command.text.trimStart().search(SKILL_MENTION_PATTERN) !== 0
   );
 }
 
@@ -614,7 +648,7 @@ export const makeBotRequestAuthorizer = (
     };
   });
 
-const layerBotServerHostLive = Layer.effect(
+export const layerBotServerHostLive = Layer.effect(
   BotServerHost,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -632,6 +666,7 @@ const layerBotServerHostLive = Layer.effect(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore;
     const toolGuards = yield* BotToolGuardRegistry;
+    const homeLock = yield* KeyedLock.make<string>();
 
     const resolveFallbackModelSelection = Effect.gen(function* () {
       const providers = yield* providerRegistry.getProviders;
@@ -653,6 +688,22 @@ const layerBotServerHostLive = Layer.effect(
 
     const orchestration: BotHostOrchestrationShape = {
       localEnvironmentId: yield* environment.getEnvironmentId,
+      withHomeLock: homeLock.withLock,
+      readExecutedHomeHandoff: Effect.fn("botHostAdapter.readExecutedHomeHandoff")(
+        function* (candidate) {
+          const runId =
+            candidate.runId ?? (yield* readHomeHandoffRun(events.readByCommandId, candidate));
+          if (runId === null) return null;
+          const run = yield* projections.getRun(
+            ThreadId.make(candidate.threadId),
+            RunId.make(runId),
+          );
+          return run?.userMessageId === candidate.messageId
+            ? (latestExecutedRun([run])?.id ?? null)
+            : null;
+        },
+        Effect.mapError((cause) => toHostError("readExecutedHomeHandoff", cause)),
+      ),
       isThreadBusy: Effect.fn("botHostAdapter.isThreadBusy")(function* (threadId) {
         const shell = yield* projections
           .getThreadShell(ThreadId.make(threadId))
@@ -1230,16 +1281,40 @@ export const readHiddenBotProjectIds = Effect.fn("botHost.readHiddenProjectIds")
   return hiddenProjectIds.length === 0 ? {} : { hiddenProjectIds };
 });
 
-/**
- * Single server mount point wired in `apps/server/src/server.ts`.
- * Provides T3 Code's orchestration primitives through the narrow `BotServerHost` adapter.
- */
-export const botServerRoutesLayer = botHttpRoutesLayer.pipe(
-  Layer.provide(layerBotServerHostLive),
-  Layer.provide(layerEventSink),
-  Layer.provide(ProjectionStoreV2.layer),
-  Layer.provide(ProjectStoreV2.layer),
+export const layerHomeThreadManagement = Layer.effect(
+  ThreadManagement.ThreadManagementService,
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { orchestration } = yield* BotServerHost;
+    if (orchestration === undefined) return threads;
+    const store = yield* BotStore;
+    return ThreadManagement.ThreadManagementService.of({
+      ...threads,
+      dispatch: Effect.fn("botHostAdapter.dispatch")((command: OrchestrationV2ServerCommand) => {
+        if (command.type !== "message.dispatch" || !canResetHome(command))
+          return threads.dispatch(command);
+        return dispatchHomeMessage(
+          orchestration,
+          store,
+          command,
+          threads.hasReceipt(command.commandId),
+          (fresh) => threads.dispatch(fresh ? { ...command, freshContext: true } : command),
+        );
+      }),
+    });
+  }),
 );
+
+export const botServerRoutesLayer = (ws: typeof Ws.layer) =>
+  Layer.merge(
+    botHttpRoutesLayer,
+    ws.pipe(HttpRouter.provideRequest(layerHomeThreadManagement)),
+  ).pipe(
+    Layer.provide(layerBotServerHostLive),
+    Layer.provide(layerEventSink),
+    Layer.provide(ProjectionStoreV2.layer),
+    Layer.provide(ProjectStoreV2.layer),
+  );
 
 export const botMcpServerLayer = McpHttpServer.layer.pipe(
   Layer.provide(
