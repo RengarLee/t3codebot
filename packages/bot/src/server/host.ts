@@ -354,7 +354,7 @@ export interface BotServerHostShape {
   readonly authorize: (
     request: HttpServerRequest.HttpServerRequest,
     access: BotRequestAccess,
-  ) => Effect.Effect<void, BotHostAuthError>;
+  ) => Effect.Effect<{ readonly awaitInvalidation: Effect.Effect<void> }, BotHostAuthError>;
   /** Reads verified Home input after a committed host cursor, or the visible history on first use. */
   readonly readHomeBanEvidence: (
     threadId: string,

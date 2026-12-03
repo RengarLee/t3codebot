@@ -6,7 +6,7 @@ import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { isBotTicketThread } from "./botTicketStatus";
 
 export function useBotTicketThreads(environmentId: EnvironmentId, bots: readonly BotSummary[]) {
-  const { projects, receipts } = useBotTickets(useEnvironmentHttpBaseUrl(environmentId), true);
+  const { projects, receipts } = useBotTickets(useEnvironmentHttpBaseUrl(environmentId));
   const botProjects = new Set(bots.flatMap((bot) => bot.projectId ?? []));
   const homes = new Set(bots.map((bot) => bot.homeThreadId));
   const projectIds = new Set([...botProjects, ...(projects?.values() ?? [])]);
