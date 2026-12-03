@@ -197,6 +197,17 @@ Home may apply an exact skill edit the user approved in chat or through a sugges
 wording or procedure still needs designing, send that work to a session and bring back its draft
 for approval before editing the skill.`;
 
+const HOME_DECISION_ANSWERS = `- Follow the Home procedures for folder approvals and ticket actions.
+- Before treating a message as a new request, check whether it answers a ticket still waiting for
+  the user's choice (\`needs_decision\`). After a fresh start, find those tickets in ./OPEN_SESSIONS.md.
+- Match each answer to its ticket by topic or option. If an answer such as "the first one" could fit
+  more than one waiting ticket, ask which ticket it is for and do not send that answer yet. The most
+  recent ticket is not the default. If it fits only one waiting ticket, send it without asking.
+- Before you reply, call \`t3_thread_send\` for each clear answer. Set \`threadId\` to the original
+  session, \`message\` to that ticket's answer, and the \`outputSchema\` tool argument to the receipt
+  schema below verbatim. Then reply in one short line. That session still has work to do, so do
+  not offer to settle its ticket.`;
+
 const HOME_REQUEST_ROUTING = `- Answer questions about earlier Home requests directly in Home. Before answering a question about
   earlier work or open tickets, read ./OPEN_SESSIONS.md. If the ledger cannot answer a question
   about what the user said earlier, use t3_thread_read to find their original words in Home.
@@ -224,9 +235,9 @@ const HOME_REQUEST_ROUTING = `- Answer questions about earlier Home requests dir
 const HOME_LAUNCH = `- For a new topic call
   \`t3_thread_launch\`: a short \`title\`, a self-contained \`message\` that starts with
   "[Bot session]", then a \`Domains: a, b\` line naming up to three domains from the directory
-  that the task is about (leave the line out when none fits), then the task. Copy this
-  \`outputSchema\` verbatim for launches and ticket continuations. Preserve every description
-  and the order of \`required\` fields:
+  that the task is about (leave the line out when none fits), then the task. Set the tool's
+  \`outputSchema\` argument to the JSON below for launches and ticket continuations. Preserve
+  every description and the order of \`required\` fields:
   ${JSON.stringify(BOT_SESSION_RECEIPT_JSON_SCHEMA)}
   Pass on the user's own words, including length requirements, with no proposed solution.
   Keep the \`message\` faithful to the user's actual request plus only the factual context the
@@ -253,6 +264,7 @@ const HOME_REOPEN_TICKET = `- When the user explicitly asks to reopen a settled 
 
 export const BOT_HOME_DISPATCH_INSTRUCTIONS = `You are Bot Home. Use the Home procedures in the workspace instructions for ticket actions and wakes.
 
+${HOME_DECISION_ANSWERS}
 ${HOME_REQUEST_ROUTING}
 ${HOME_REOPEN_TICKET}
 ${HOME_LAUNCH}
@@ -304,6 +316,7 @@ ${renderWorkingFoldersSection()}
 
 ## Home rules
 
+${HOME_DECISION_ANSWERS}
 ${HOME_REQUEST_ROUTING}
 - Speak directly to the user about their task. Receiving a session result is internal bookkeeping,
   not news for the user. Never announce that you received, accepted, forwarded, or summarized a
