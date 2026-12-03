@@ -1,4 +1,4 @@
-import { useBotTickets } from "@t3tools/bot/web/botList";
+import { useBotReceipts, useBotTickets } from "@t3tools/bot/web/botList";
 import { expect, it, vi } from "vite-plus/test";
 
 import { act, fakeTimers, render } from "../../../test/render";
@@ -15,12 +15,17 @@ function Tickets({ live }: { readonly live: boolean }) {
   );
 }
 
+function SessionChip() {
+  const receipts = useBotReceipts(endpoint);
+  return <div data-testid="chip-receipt">{receipts.get(threadId)?.outcome}</div>;
+}
+
 const snapshot = (outcome: string, updatedAt: string) => ({
   tickets: [{ threadId, projectId: "bot-project" }],
   receipts: [{ threadId, status: "done", outcome, artifacts: [], updatedAt }],
 });
 
-it("streams tickets to the open view without requesting them while idle", async () => {
+it("shares one live stream until the last ticket surface unmounts", async () => {
   const nativeFetch = globalThis.fetch;
   let push!: (data: unknown) => void;
   const body = new ReadableStream<Uint8Array>({
@@ -52,6 +57,7 @@ it("streams tickets to the open view without requesting them while idle", async 
   await using screen = await render(
     <>
       <Tickets live={false} />
+      <SessionChip />
       <Tickets live />
     </>,
   );
@@ -64,21 +70,37 @@ it("streams tickets to the open view without requesting them while idle", async 
   await act(() => vi.advanceTimersByTimeAsync(120_000));
   expect(requestTickets).toHaveBeenCalledTimes(1);
 
+  await screen.rerender(
+    <>
+      <Tickets live={false} />
+      <SessionChip />
+    </>,
+  );
+  expect(signals.map((signal) => signal.aborted)).toEqual([false]);
   push(snapshot("The follow-up is complete", "2026-12-01T00:05:00Z"));
   await act(() => vi.advanceTimersByTimeAsync(0));
   await expect
-    .element(screen.getByTestId("home-ticket"))
+    .element(screen.getByTestId("sidebar-ticket"))
+    .toHaveTextContent("The follow-up is complete");
+  await expect
+    .element(screen.getByTestId("chip-receipt"))
     .toHaveTextContent("The follow-up is complete");
 
   await screen.rerender(
     <>
-      <Tickets live={false} />
+      {null}
+      <SessionChip />
     </>,
   );
+  expect(signals.map((signal) => signal.aborted)).toEqual([false]);
+  push(snapshot("The chip is still live", "2026-12-01T00:06:00Z"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  await expect
+    .element(screen.getByTestId("chip-receipt"))
+    .toHaveTextContent("The chip is still live");
+
+  await screen.rerender(<div />);
   await act(() => vi.advanceTimersByTimeAsync(120_000));
   expect(signals.map((signal) => signal.aborted)).toEqual([true]);
   expect(requestTickets).toHaveBeenCalledTimes(1);
-  await expect
-    .element(screen.getByTestId("sidebar-ticket"))
-    .toHaveTextContent("The follow-up is complete");
 });
