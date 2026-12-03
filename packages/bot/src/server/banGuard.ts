@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
@@ -9,6 +10,7 @@ import type * as Scope from "effect/Scope";
 
 import { SkillNameSchema } from "../contracts.ts";
 import { guardUnavailableMessage } from "./banMessages.ts";
+import { claudeHomePromptHooks } from "./homePrompt.ts";
 import type { BotSkillRoots } from "./skillRoots.ts";
 
 export interface BotToolGuardInput {
@@ -54,7 +56,12 @@ export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
   "delete_scheduled_task",
 ]);
 
-export function claudeHomeTools<T>(instructions: string | undefined, defaultTools: T) {
+type ClaudeTools = string[] | { type: "preset"; preset: "claude_code" };
+
+export function claudeHomeTools<T extends ClaudeTools>(
+  instructions: string | undefined,
+  defaultTools: T,
+) {
   if (!instructions) return defaultTools;
   const tools: ReadonlyArray<string> = Array.isArray(defaultTools)
     ? defaultTools
@@ -62,24 +69,37 @@ export function claudeHomeTools<T>(instructions: string | undefined, defaultTool
   return tools.filter((tool) => tool !== "ToolSearch");
 }
 
-export function claudeOptions<T>(instructions: string | undefined, tools: T) {
-  return {
-    tools: claudeHomeTools(instructions, tools),
-    // Claude loads every connected MCP schema up front when ToolSearch is omitted.
-    ...(instructions ? { strictMcpConfig: true } : {}),
-  };
-}
-
-export function claudeLaunchArgs(
-  instructions: string | undefined,
+export function claudeOptions<Hook extends (...args: never[]) => Promise<unknown>>(
+  base: { readonly tools: ClaudeTools; readonly hooks?: Record<string, { hooks: Hook[] }[]> },
+  thread: {
+    readonly resume: boolean;
+    readonly botThreadInstructions?: string;
+    readonly clock?: Clock.Clock;
+    readonly onPreToolUse?: Hook;
+  },
   args: Record<string, string | null>,
 ) {
+  const { botThreadInstructions: instructions, onPreToolUse } = thread;
+  const promptHooks = claudeHomePromptHooks(instructions, thread.resume, thread.clock);
   const extraArgs = instructions
     ? Object.fromEntries(
         Object.entries(args).filter(([key]) => key !== "tools" && key !== "mcp-config"),
       )
     : args;
-  return Object.keys(extraArgs).length === 0 ? {} : { extraArgs };
+  return {
+    tools: claudeHomeTools(instructions, base.tools),
+    ...(instructions ? { strictMcpConfig: true } : {}),
+    ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
+    ...(promptHooks.length > 0 || onPreToolUse !== undefined
+      ? {
+          hooks: {
+            ...base.hooks,
+            ...(promptHooks.length > 0 ? { UserPromptSubmit: [{ hooks: promptHooks }] } : {}),
+            ...(onPreToolUse === undefined ? {} : { PreToolUse: [{ hooks: [onPreToolUse] }] }),
+          },
+        }
+      : {}),
+  };
 }
 
 export function claudeHomeMcp(
@@ -273,6 +293,24 @@ export function makeBotToolGuardRegistry(
       INTERCEPTED_PROVIDERS.has(input.provider) ? Effect.succeed(null) : check(input),
   };
 }
+
+export const claudeThread = Effect.fnUntraced(function* (
+  guards: BotToolGuardRegistryShape,
+  turn: { readonly threadId: string; readonly appThread: { readonly projectId: string } },
+  runPromise: <A>(effect: Effect.Effect<A>) => Promise<A>,
+) {
+  const thread = {
+    threadId: turn.threadId,
+    projectId: turn.appThread.projectId,
+    provider: "claudeAgent",
+  };
+  return {
+    botThreadInstructions: yield* guards.threadInstructions(turn.threadId),
+    clock: yield* Clock.Clock,
+    onPreToolUse: (hookInput: ClaudeHookInput) =>
+      runPromise(guards.claudePreToolUse(hookInput, thread)),
+  };
+});
 
 /** Pass-through unless a host that mounts the bot module provides `layerStrict` above it. */
 export const BotToolGuardRegistry = Context.Reference<BotToolGuardRegistryShape>(
