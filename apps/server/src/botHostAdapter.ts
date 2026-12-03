@@ -3,6 +3,7 @@ import {
   BotHostError,
   BotServerHost,
   type BotRequestAccess,
+  type BotHostHomeDispatch,
   type BotHostOrchestrationShape,
   type BotHostThreadInfo,
   type BotHostThreadLifecycleEvent,
@@ -28,6 +29,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
@@ -38,6 +40,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 // oxlint-disable-next-line t3code/no-raw-mcp-registration -- Adds visibility to existing MCP registrations.
 import * as McpServer from "effect/ai/McpServer";
@@ -92,6 +95,80 @@ const EvidenceMessage = OrchestrationV2ConversationMessageJson.mapFields((fields
   creationSource: Schema.optional(fields.creationSource),
 }));
 const decodeEvidenceMessage = Schema.decodeUnknownEffect(Schema.fromJsonString(EvidenceMessage));
+
+export const makeReadHomeRoutingSource = (sql: SqlClient.SqlClient) =>
+  Effect.fn("botHostAdapter.readHomeRoutingSource")(
+    function* (threadId: string, messageId: string) {
+      const [row] = yield* sql<{
+        payload_json: string;
+        restartContinuationOfRunId: string | null;
+        sourceMessageId: string | null;
+      }>`
+        SELECT m.payload_json, json_extract(r.payload_json, '$.restartContinuationOfRunId') AS restartContinuationOfRunId,
+          json_extract(source.payload_json, '$.userMessageId') AS sourceMessageId
+        FROM orchestration_v2_projection_messages m
+        LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id = m.thread_id AND r.run_id = m.run_id
+          AND json_extract(r.payload_json, '$.userMessageId') = m.message_id
+        LEFT JOIN orchestration_v2_projection_runs source ON source.thread_id = r.thread_id
+          AND source.run_id = json_extract(r.payload_json, '$.restartContinuationOfRunId')
+        WHERE m.thread_id = ${threadId} AND m.message_id = ${messageId} AND m.role = 'user' AND m.streaming = 0
+      `;
+      if (!row) return null;
+      const message = yield* decodeEvidenceMessage(row.payload_json);
+      return {
+        messageId: message.id,
+        text: message.text,
+        hasAttachments: message.attachments.length > 0,
+        isDirectUser: isDirectUserMessage(message),
+        senderThreadId: message.senderThreadId ?? null,
+        createdBy: message.createdBy ?? null,
+        creationSource: message.creationSource ?? null,
+        notification: message.notification ?? null,
+        scheduledTaskId: message.scheduledTaskId ?? null,
+        restartContinuationOfRunId: row.restartContinuationOfRunId,
+        sourceMessageId: row.sourceMessageId,
+      };
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError((cause) => toHostError("readHomeRoutingSource", cause)),
+  );
+
+export const makeReadHomeDispatch = (sql: SqlClient.SqlClient, environmentId: EnvironmentId) =>
+  Effect.fn("botHostAdapter.readHomeDispatch")(
+    function* (nativeThreadId: string) {
+      const [row] = yield* sql<
+        Omit<BotHostHomeDispatch, "link" | "environmentId"> & { title: string }
+      >`
+        SELECT t.thread_id AS threadId, t.project_id AS projectId, t.title,
+          json_extract(t.payload_json, '$.settledAt') AS settledAt,
+          json_extract(t.payload_json, '$.snoozedUntil') AS snoozedUntil,
+          json_extract(m.payload_json, '$.senderThreadId') AS senderThreadId,
+          m.message_id AS firstMessageId, json_extract(m.payload_json, '$.text') AS firstMessageText,
+          r.run_id AS initialRunId
+        FROM orchestration_v2_projection_threads t
+        JOIN orchestration_v2_projection_messages m ON m.thread_id = t.thread_id AND m.message_id = t.thread_id
+        JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.ordinal = 1
+          AND r.run_id = m.run_id AND json_extract(r.payload_json, '$.userMessageId') = m.message_id
+        WHERE t.thread_id = ${nativeThreadId} AND t.deleted_at IS NULL
+          AND json_extract(t.payload_json, '$.creationSource') = 'mcp' AND json_extract(t.payload_json, '$.createdBy') = 'agent'
+          AND m.role = 'user' AND m.streaming = 0 AND json_extract(m.payload_json, '$.creationSource') = 'mcp'
+          AND json_extract(m.payload_json, '$.createdBy') = 'agent' AND json_type(m.payload_json, '$.senderThreadId') = 'text'
+          AND json_type(m.payload_json, '$.text') = 'text'
+      `;
+      if (!row) return null;
+      const { title, ...dispatch } = row;
+      return {
+        ...dispatch,
+        environmentId,
+        link: formatThreadLink(
+          { environmentId, threadId: ThreadId.make(dispatch.threadId) },
+          title,
+        ),
+      };
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError((cause) => toHostError("readHomeDispatch", cause)),
+  );
 
 type MessageDispatch = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
 
@@ -652,7 +729,8 @@ export const layerBotServerHostLive = Layer.effect(
   BotServerHost,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
+    const environmentId = yield* (yield* ServerEnvironment.ServerEnvironmentIdentity)
+      .getEnvironmentId;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
     const events = yield* EventSinkV2;
@@ -687,7 +765,7 @@ export const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
-      localEnvironmentId: yield* environment.getEnvironmentId,
+      localEnvironmentId: environmentId,
       withHomeLock: homeLock.withLock,
       readExecutedHomeHandoff: Effect.fn("botHostAdapter.readExecutedHomeHandoff")(
         function* (candidate) {
@@ -1086,6 +1164,9 @@ export const layerBotServerHostLive = Layer.effect(
         if (records._tag === "None" || records.value.thread.deletedAt !== null) return null;
         return toHostThreadMessages(records.value.messages);
       }),
+
+      readHomeRoutingSource: makeReadHomeRoutingSource(sql),
+      readHomeDispatch: makeReadHomeDispatch(sql, environmentId),
 
       historicalLaunches: Effect.fn("botHostAdapter.historicalLaunches")(function* (homeIds) {
         // A local MCP launch gives its thread and initial message the same command ID.

@@ -11,7 +11,10 @@ import type * as Scope from "effect/Scope";
 import { SkillNameSchema } from "../contracts.ts";
 import { guardUnavailableMessage } from "./banMessages.ts";
 import { claudeHomePromptHooks } from "./homePrompt.ts";
+import { makeClaudeHomeSession, makeHomeRoutingTurn, type OpenHomeRouting } from "./homeRouting.ts";
 import type { BotSkillRoots } from "./skillRoots.ts";
+
+export { makeHomeRoutingTurn };
 
 export interface BotToolGuardInput {
   readonly threadId: string;
@@ -91,11 +94,20 @@ export function claudeOptions<Hook extends (...args: never[]) => Promise<unknown
     readonly botThreadInstructions?: string;
     readonly clock?: Clock.Clock;
     readonly onPreToolUse?: Hook;
+    readonly bindHomePrompt?: (input: ClaudeHookInput) => void;
   },
   args: Record<string, string | null>,
 ) {
   const { botThreadInstructions: instructions, onPreToolUse } = thread;
-  const promptHooks = claudeHomePromptHooks(instructions, thread.resume, thread.clock);
+  const promptHooks = claudeHomePromptHooks(instructions, thread.resume, thread.clock).map(
+    (hook, index) =>
+      index === 0 && thread.bindHomePrompt
+        ? (input: ClaudeHookInput) => {
+            thread.bindHomePrompt?.(input);
+            return hook();
+          }
+        : hook,
+  );
   const extraArgs = instructions
     ? Object.fromEntries(
         Object.entries(args).filter(([key]) => key !== "tools" && key !== "mcp-config"),
@@ -215,6 +227,8 @@ const REGISTRATION_WAIT = "30 seconds";
 
 interface ClaudeHookInput {
   readonly hook_event_name: string;
+  readonly prompt_id?: string | undefined;
+  readonly agent_id?: string | undefined;
   readonly tool_name?: unknown;
   readonly tool_input?: unknown;
 }
@@ -234,7 +248,9 @@ export interface BotToolGuardRegistryShape {
   readonly register: (
     guard: BotToolGuard,
     instructions?: BotThreadInstructions,
+    openHomeRouting?: OpenHomeRouting,
   ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly openHomeRouting: OpenHomeRouting;
   readonly threadInstructions: BotThreadInstructions;
   /** Asks the guard about one tool call. Any failure of the guard refuses the call. */
   readonly checkToolCall: (
@@ -258,7 +274,13 @@ export interface BotToolGuardRegistryShape {
 export function makeBotToolGuardRegistry(
   mode: "strict" | "pass-through",
 ): BotToolGuardRegistryShape {
-  let current: { guard: BotToolGuard; instructions: BotThreadInstructions | undefined } | undefined;
+  let current:
+    | {
+        guard: BotToolGuard;
+        instructions: BotThreadInstructions | undefined;
+        openHomeRouting: OpenHomeRouting | undefined;
+      }
+    | undefined;
   const registered = Latch.makeUnsafe(false);
   const unguarded = () => mode === "pass-through" && current === undefined;
 
@@ -284,10 +306,10 @@ export function makeBotToolGuardRegistry(
         );
 
   return {
-    register: (guard, instructions) =>
+    register: (guard, instructions, openHomeRouting) =>
       Effect.acquireRelease(
         Effect.sync(() => {
-          const registration = { guard, instructions };
+          const registration = { guard, instructions, openHomeRouting };
           current = registration;
           registered.openUnsafe();
           return registration;
@@ -299,6 +321,19 @@ export function makeBotToolGuardRegistry(
             registered.closeUnsafe();
           }),
       ).pipe(Effect.asVoid),
+    openHomeRouting: Effect.fn("bot.openRegisteredHomeRouting")(function* (turn) {
+      if (unguarded()) return null;
+      const ready = yield* registered.await.pipe(Effect.timeoutOption(REGISTRATION_WAIT));
+      if (Option.isSome(ready) && current !== undefined) {
+        return yield* current.openHomeRouting?.(turn) ?? Effect.succeed(null);
+      }
+      return makeHomeRoutingTurn({
+        turn,
+        source: null,
+        readDispatch: () => Effect.succeed(null),
+        decideDirect: () => Effect.succeed({ kind: "unresolved" }),
+      });
+    }),
     threadInstructions: (threadId) =>
       Effect.suspend(() => current?.instructions?.(threadId) ?? Effect.succeed("")),
     checkToolCall: check,
@@ -330,6 +365,7 @@ export const claudeThread = Effect.fnUntraced(function* (
   guards: BotToolGuardRegistryShape,
   turn: { readonly threadId: string; readonly appThread: { readonly projectId: string } },
   runPromise: <A>(effect: Effect.Effect<A>) => Promise<A>,
+  homeRouting?: Pick<ReturnType<typeof makeClaudeHomeSession>, "preTool" | "bindPrompt">,
 ) {
   const thread = {
     threadId: turn.threadId,
@@ -339,10 +375,43 @@ export const claudeThread = Effect.fnUntraced(function* (
   return {
     botThreadInstructions: yield* guards.threadInstructions(turn.threadId),
     clock: yield* Clock.Clock,
-    onPreToolUse: (hookInput: ClaudeHookInput) =>
-      runPromise(guards.claudePreToolUse(hookInput, thread)),
+    ...(homeRouting ? { bindHomePrompt: homeRouting.bindPrompt } : {}),
+    onPreToolUse: (hookInput: ClaudeHookInput, toolUseId?: string) => {
+      const bound = homeRouting?.preTool(hookInput, toolUseId);
+      return runPromise(
+        Effect.gen(function* () {
+          const result = yield* guards.claudePreToolUse(hookInput, thread);
+          if (result.hookSpecificOutput || !bound) return result;
+          return yield* bound;
+        }),
+      );
+    },
   };
 });
+
+export function claudeSession(
+  guards: BotToolGuardRegistryShape,
+  runPromise: <A>(effect: Effect.Effect<A>) => Promise<A>,
+) {
+  const routing = makeClaudeHomeSession(guards.openHomeRouting);
+  return {
+    ...routing,
+    thread: (turn: Parameters<typeof claudeThread>[1]) =>
+      claudeThread(guards, turn, runPromise, routing),
+    replaceDraft(
+      assistant: {
+        emittedNativeItemIds: Set<string>;
+        earlierFallbackText: string;
+        fallbackText: string;
+      },
+      text: string,
+    ) {
+      assistant.emittedNativeItemIds.clear();
+      assistant.earlierFallbackText = "";
+      assistant.fallbackText = text;
+    },
+  };
+}
 
 /** Pass-through unless a host that mounts the bot module provides `layerStrict` above it. */
 export const BotToolGuardRegistry = Context.Reference<BotToolGuardRegistryShape>(

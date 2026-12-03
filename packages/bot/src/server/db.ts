@@ -32,6 +32,7 @@ import {
 } from "./memoryStore.ts";
 import { ACTIVITY_MIGRATION, makeActivityStore } from "./activityStore.ts";
 import { ACTIVITY_DAY_MIGRATION } from "./activityDay.ts";
+import { HOME_DISPATCH_MIGRATION, makeHomeDispatchStore } from "./homeDispatchStore.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
@@ -155,6 +156,7 @@ export class BotStoreError extends Schema.TaggedError<
 
 export interface BotStoreShape {
   readonly activity: ReturnType<typeof makeActivityStore>;
+  readonly homeDispatches: ReturnType<typeof makeHomeDispatchStore>;
   readonly sqlitePath: string;
   readonly memory: MemoryStoreShape;
   readonly getHome: (botId: string) => Effect.Effect<BotHomeRecord | null, BotStoreError>;
@@ -229,6 +231,9 @@ export interface BotStoreShape {
   readonly queueHomeNotice: (
     notice: Omit<BotHomeNotice, "batchId">,
   ) => Effect.Effect<void, BotStoreError>;
+  readonly hasHomeDeliveryNotices: (
+    ids: readonly string[],
+  ) => Effect.Effect<boolean, BotStoreError>;
   readonly readyHomeNotices: (
     now: number,
   ) => Effect.Effect<readonly BotHomeNotice[], BotStoreError>;
@@ -343,6 +348,7 @@ export const prepareBotLaunch = Effect.fn("bot.prepareLaunch")(function* (
   threadId: string,
   projectId: string,
   input: {
+    readonly clientRequestId?: string | undefined;
     readonly message?: string | undefined;
     readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
   },
@@ -352,6 +358,9 @@ export const prepareBotLaunch = Effect.fn("bot.prepareLaunch")(function* (
   if (store._tag === "None") return input;
   const home = yield* store.value.getHome(MAIN_BOT_ID);
   if (home?.homeThreadId !== callerId) return input;
+  if (input.clientRequestId !== undefined) {
+    yield* store.value.homeDispatches.reserve(callerId, input.clientRequestId, threadId, projectId);
+  }
   if (home.projectId !== projectId) {
     yield* store.value.activity.registerDispatch(threadId, MAIN_BOT_ID, projectId, callerId);
   }
@@ -698,6 +707,7 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       PRIMARY KEY (bot_id, slot), UNIQUE (bot_id, command_id)
     )`,
   },
+  { version: 21, name: "home_dispatch_requests", sql: HOME_DISPATCH_MIGRATION },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
@@ -988,6 +998,7 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
   return {
     sqlitePath,
     activity: makeActivityStore(db, tryOp),
+    homeDispatches: makeHomeDispatchStore(db, tryOp),
     memory,
 
     getHome: (botId) => tryOp("getHome", () => selectHome(botId)),
@@ -1317,6 +1328,20 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           notice.threadId,
         );
       }),
+
+    hasHomeDeliveryNotices: (ids) =>
+      tryOp(
+        "hasHomeDeliveryNotices",
+        () =>
+          ids.length > 0 &&
+          db
+            .prepare(`
+          SELECT COUNT(*) AS matched FROM json_each(?) requested
+          JOIN bot_home_notices n ON n.id = requested.value
+          WHERE n.kind IN ('delivery', 'urgent')
+        `)
+            .get(JSON.stringify(ids))?.matched === ids.length,
+      ),
 
     readyHomeNotices: (now) =>
       tryOp("readyHomeNotices", () =>
