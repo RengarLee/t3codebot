@@ -1031,40 +1031,90 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
   });
 });
 
-describe("ClaudeAdapterV2 Bot Home instructions", () => {
-  it("adds the instructions only to the first prompt of a resumed session", async () => {
-    const botThreadInstructions = "Test Bot Home instructions";
-    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
-      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-      nativeThreadId: "native-thread-bot-home",
-      resume: true,
-      cwd: "/workspace",
-      botThreadInstructions,
-    });
-    const contexts: string[] = [];
-    for (const prompt of ["first prompt", "second prompt"]) {
-      for (const { hooks } of options.hooks?.UserPromptSubmit ?? []) {
-        for (const hook of hooks) {
-          const result = await hook(
-            {
-              hook_event_name: "UserPromptSubmit",
-              session_id: "native-thread-bot-home",
-              transcript_path: "/transcript.jsonl",
-              cwd: "/workspace",
-              prompt,
-            },
-            undefined,
-            { signal: new AbortController().signal },
-          );
-          const output = "hookSpecificOutput" in result ? result.hookSpecificOutput : undefined;
-          if (output?.hookEventName === "UserPromptSubmit" && output.additionalContext) {
-            contexts.push(output.additionalContext);
-          }
-        }
+const promptSubmitContext = async (
+  options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+  prompt: string,
+) => {
+  const contexts: string[] = [];
+  for (const { hooks } of options.hooks?.UserPromptSubmit ?? []) {
+    for (const hook of hooks) {
+      const result = await hook(
+        {
+          hook_event_name: "UserPromptSubmit",
+          session_id: "native-thread-bot-home",
+          transcript_path: "/transcript.jsonl",
+          cwd: "/workspace",
+          prompt,
+        },
+        undefined,
+        { signal: new AbortController().signal },
+      );
+      const output = "hookSpecificOutput" in result ? result.hookSpecificOutput : undefined;
+      if (output?.hookEventName === "UserPromptSubmit" && output.additionalContext) {
+        contexts.push(output.additionalContext);
       }
     }
-    assert.deepEqual(contexts, [botThreadInstructions]);
-  });
+  }
+  return contexts.join("\n");
+};
+
+const assertServerLocalTime = (context: string, at: number) => {
+  const stamp = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?([+-]\d{2}:\d{2})/.exec(context);
+  assert.isNotNull(stamp, context);
+  assert.equal(Date.parse(stamp![0]), at);
+  const gmt = Intl.DateTimeFormat("en-US", { timeZoneName: "longOffset" })
+    .formatToParts(at)
+    .find((part) => part.type === "timeZoneName")!.value;
+  assert.equal(stamp![1], gmt === "GMT" ? "+00:00" : gmt.slice(3));
+  assert.include(context, Intl.DateTimeFormat().resolvedOptions().timeZone);
+};
+
+describe("ClaudeAdapterV2 Bot Home instructions", () => {
+  const botThreadInstructions = "Test Bot Home instructions";
+
+  it.effect("gives every Home prompt the server's local time and the rules exactly once", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-03T06:05:00Z"));
+      for (const resume of [false, true]) {
+        const input = {
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          nativeThreadId: "native-thread-bot-home",
+          resume,
+          cwd: "/workspace",
+          botThreadInstructions,
+          clock: yield* Clock.Clock,
+        };
+        const options = ClaudeAdapterV2.makeClaudeQueryOptions(input);
+        const append = (options.systemPrompt as { readonly append?: string }).append ?? "";
+        assert.equal(append.includes(botThreadInstructions), !resume);
+        for (const [index, prompt] of [
+          "这个 3 分钟后再提醒我",
+          "明天上午 10 点再提醒我",
+        ].entries()) {
+          const at = yield* Clock.currentTimeMillis;
+          const context = yield* Effect.promise(() => promptSubmitContext(options, prompt));
+          assert.equal(context.includes(botThreadInstructions), resume && index === 0);
+          assertServerLocalTime(context, at);
+          yield* TestClock.adjust("3 minutes");
+        }
+      }
+    }),
+  );
+
+  it.effect("adds no prompt context outside Home", () =>
+    Effect.gen(function* () {
+      const input = {
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "native-thread-work",
+        resume: true,
+        cwd: "/workspace",
+        botThreadInstructions: "",
+        clock: yield* Clock.Clock,
+      };
+      const options = ClaudeAdapterV2.makeClaudeQueryOptions(input);
+      assert.isUndefined(options.hooks?.UserPromptSubmit);
+    }),
+  );
 });
 
 const decodeProviderTurnTokenUsage = Schema.decodeSync(OrchestrationV2ProviderTurnTokenUsage);
