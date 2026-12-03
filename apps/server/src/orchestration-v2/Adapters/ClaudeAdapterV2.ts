@@ -146,7 +146,7 @@ import * as NodeCrypto from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Predicate from "effect/Predicate";
 import * as Clock from "effect/Clock";
-import { BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
+import * as BotToolGuard from "@t3tools/bot/server/banGuard";
 import { claudeHomePromptHooks } from "@t3tools/bot/server/homePrompt";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -2657,7 +2657,7 @@ export function makeClaudeQueryOptions(input: {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
-    tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
+    ...BotToolGuard.claudeOptions(botInstructions, claudeAgentSdkQueryToolsForSdk(selectedTools)),
     permissionMode:
       (launchArgPermissionMode as PermissionMode | null | undefined) ??
       (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
@@ -2711,7 +2711,7 @@ export function makeClaudeQueryOptions(input: {
           agentFeedback,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
-          (input.mcpServers === undefined
+          (input.mcpServers === undefined || botInstructions
             ? ""
             : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
@@ -2732,12 +2732,7 @@ export function makeClaudeQueryOptions(input: {
               ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
-            ...(homePromptHooks.length > 0
-              ? {
-                  UserPromptSubmit: [{ hooks: homePromptHooks }],
-                }
-              : {}),
-            // PreToolUse runs before permission checks, so a deny holds in bypassPermissions too.
+            ...(homePromptHooks.length ? { UserPromptSubmit: [{ hooks: homePromptHooks }] } : {}),
             ...(input.onPreToolUse === undefined
               ? {}
               : { PreToolUse: [{ hooks: [input.onPreToolUse] }] }),
@@ -2747,7 +2742,7 @@ export function makeClaudeQueryOptions(input: {
     ...(pluginDirectories.length === 0
       ? {}
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
-    ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
+    ...BotToolGuard.claudeLaunchArgs(botInstructions, extraArgs),
   };
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
@@ -2877,6 +2872,7 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
+  readonly botHome?: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
@@ -2889,6 +2885,7 @@ export function claudeMcpQueryOverrides(input: {
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
+  const exposureHeader = McpProviderSession.MCP_TOOL_EXPOSURE_HEADER;
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
@@ -2898,6 +2895,7 @@ export function claudeMcpQueryOverrides(input: {
         headers: {
           Authorization: session.authorizationHeader,
         },
+        ...BotToolGuard.claudeHomeMcp(input.botHome, session.authorizationHeader, exposureHeader),
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
     },
@@ -6055,7 +6053,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
-  const botToolGuards = yield* BotToolGuardRegistry;
+  const botToolGuards = yield* BotToolGuard.BotToolGuardRegistry;
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
@@ -13618,8 +13616,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 provider: CLAUDE_PROVIDER,
               }),
             );
+          const botThreadInstructions = yield* botToolGuards.threadInstructions(turnInput.threadId);
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
+            botHome: botThreadInstructions !== "",
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
             ...(queryPolicy.allowedTools === undefined
@@ -13848,7 +13848,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             clock: yield* Clock.Clock,
             onStop,
             onPreToolUse,
-            botThreadInstructions: yield* botToolGuards.threadInstructions(turnInput.threadId),
+            botThreadInstructions,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),

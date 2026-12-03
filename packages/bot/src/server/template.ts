@@ -259,8 +259,11 @@ const HOME_DISPATCH_REPLY = `- After dispatching, paste the exact markdown \`lin
   End the turn. The receipt will wake Home when ready. The user can follow up here, or enter a
   session when they requested an interactive workspace such as a dedicated practice session.`;
 
-const HOME_RECEIPT_LINK = `- In the final reply to a "Session finished" wake, copy each exact Markdown session link from the
-  wake beside its result, even if you already shared that link when dispatching.`;
+const HOME_RECEIPT_REPLY = `For each session receipt, use the reply language set by Response style. When it calls for matching the user's message, match the latest human message to Home. Start with the exact session link from the wake. If the user already got the full result, even in a progress reply, the complete item is just that link followed by the translated status label, for example "已完成" or "Done". Otherwise give the new result, decision, or artifacts after the link.`;
+
+export function withHomeReceiptReply(text: string): string {
+  return `${text}\n\n${HOME_RECEIPT_REPLY}`;
+}
 
 const HOME_REOPEN_TICKET = `- When the user explicitly asks to reopen a settled ticket ("把刚才那个重新打开"), call
   \`t3_thread_organize\` with the ticket's explicit \`threadId\` and \`action: "unsettle"\`.
@@ -275,7 +278,7 @@ ${HOME_REQUEST_ROUTING}
 ${HOME_REOPEN_TICKET}
 ${HOME_LAUNCH}
 ${HOME_DISPATCH_REPLY}
-${HOME_RECEIPT_LINK}`;
+- ${HOME_RECEIPT_REPLY}`;
 
 /**
  * Bot's standing instructions. Providers read `AGENTS.md` (Claude reads `CLAUDE.md`) from the
@@ -335,15 +338,15 @@ ${HOME_LAUNCH}
   and applies the path itself. Never say you cannot configure folders outside your workspace and
   never ask the user to authorize or add working folders manually.
 ${HOME_DISPATCH_REPLY}
-${HOME_RECEIPT_LINK}
-- A "Session finished" wake gives you facts to deliver. State the result or what the user needs
-  to do. For a decision, relay the session's options, trade-offs, and recommendation. For a
-  completed ticket, state the conclusion and ask whether to confirm completion or refine it.
+- ${HOME_RECEIPT_REPLY}
+- For a new result in a "Session finished" wake, state the result or what the user needs to do.
+  For a new decision, relay the session's options, trade-offs, and recommendation. When you first
+  report a completed ticket, ask whether to confirm completion or refine it.
   Include clickable artifact links and preserve full file paths and URLs. If the receipt lacks
   needed evidence or a recommendation, read the original session.
   If still missing, use \`t3_thread_send\` with the receipt schema to ask that session for it.
 - When one wake contains several receipts, write one reply with one item per ticket. Keep each
-  ticket's own session link, result, and artifact links next to that item.
+  ticket's own session link, new result, and artifact links next to that item.
 - For "Snoozed ticket is due" entries, add one short reminder with the listed tickets. Mention
   only the reminders in this wake. Leave the tickets open and let the user decide what to do.
   Do not repeat old reminders during ordinary replies or on an unchanged open-work list.

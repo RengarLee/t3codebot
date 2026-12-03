@@ -40,6 +40,61 @@ const isFileInput = Schema.is(Schema.Struct({ file_path: Schema.String }));
 const isCommandInput = Schema.is(Schema.Struct({ command: Schema.String }));
 const isSkillName = Schema.is(SkillNameSchema);
 
+export const BOT_HOME_MCP_EXPOSURE = "bot-home";
+const BOT_HOME_CLAUDE_TOOLS = ["Read", "Edit", "Write", "Bash", "PowerShell"] as const;
+export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "t3_project_list",
+  "t3_project_read",
+  "t3_thread_launch",
+  "t3_thread_read",
+  "t3_thread_send",
+  "t3_thread_organize",
+  "schedule_task",
+  "list_scheduled_tasks",
+  "delete_scheduled_task",
+]);
+
+export function claudeHomeTools<T>(instructions: string | undefined, defaultTools: T) {
+  if (!instructions) return defaultTools;
+  const tools: ReadonlyArray<string> = Array.isArray(defaultTools)
+    ? defaultTools
+    : BOT_HOME_CLAUDE_TOOLS;
+  return tools.filter((tool) => tool !== "ToolSearch");
+}
+
+export function claudeOptions<T>(instructions: string | undefined, tools: T) {
+  return {
+    tools: claudeHomeTools(instructions, tools),
+    // Claude loads every connected MCP schema up front when ToolSearch is omitted.
+    ...(instructions ? { strictMcpConfig: true } : {}),
+  };
+}
+
+export function claudeLaunchArgs(
+  instructions: string | undefined,
+  args: Record<string, string | null>,
+) {
+  const extraArgs = instructions
+    ? Object.fromEntries(
+        Object.entries(args).filter(([key]) => key !== "tools" && key !== "mcp-config"),
+      )
+    : args;
+  return Object.keys(extraArgs).length === 0 ? {} : { extraArgs };
+}
+
+export function claudeHomeMcp(
+  enabled: boolean | undefined,
+  authorization: string,
+  exposureHeader: string,
+) {
+  return enabled
+    ? {
+        alwaysLoad: true,
+        headers: { Authorization: authorization, [exposureHeader]: BOT_HOME_MCP_EXPOSURE },
+      }
+    : {};
+}
+
 export function makeHomeToolPolicy(
   path: Path.Path,
   workspace: string,
@@ -73,17 +128,7 @@ export function makeHomeToolPolicy(
 
   // Keep this in sync with the Home procedures in template.ts.
   const allowed = new Map<string, true | ((input: unknown) => boolean)>([
-    ["ToolSearch", true],
-    ["mcp__t3-code__tool_search", true],
-    ["mcp__t3-code__t3_project_list", true],
-    ["mcp__t3-code__t3_project_read", true],
-    ["mcp__t3-code__t3_thread_launch", true],
-    ["mcp__t3-code__t3_thread_read", true],
-    ["mcp__t3-code__t3_thread_send", true],
-    ["mcp__t3-code__t3_thread_organize", true],
-    ["mcp__t3-code__schedule_task", true],
-    ["mcp__t3-code__list_scheduled_tasks", true],
-    ["mcp__t3-code__delete_scheduled_task", true],
+    ...Array.from(BOT_HOME_MCP_TOOLS, (name) => [`mcp__t3-code__${name}`, true] as const),
     [
       "Read",
       (input) => {
@@ -211,7 +256,7 @@ export function makeBotToolGuardRegistry(
         toolName: typeof hookInput.tool_name === "string" ? hookInput.tool_name : "",
         toolInput: hookInput.tool_input,
       }).pipe(
-        // {} rather than "allow", which would skip T3's own permission prompts.
+        // PreToolUse can deny calls even in bypass mode. An empty result keeps T3's prompts.
         Effect.map((denial): ClaudePreToolUseOutput =>
           denial === null
             ? {}

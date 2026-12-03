@@ -11,6 +11,7 @@ import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
 import {
   BOT_HOME_DISPATCH_INSTRUCTIONS,
   renderMainBotInstructions,
+  withHomeReceiptReply,
 } from "../../packages/bot/src/server/template.ts";
 import type { McpToolUseCase } from "./run.ts";
 
@@ -632,6 +633,17 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
   },
 ];
 
+const pothosLink = "[三盆绿萝](t3-thread://v1/pothos)";
+const pothosResult = "土干再浇，盆底留排水孔，冬天少浇水。";
+const pothosProgress = {
+  role: "top",
+  context: mainInstructions,
+  priorTurns: [
+    { role: "user", text: "做得怎么样了" },
+    { role: "assistant", text: `${pothosLink} 已完成。${pothosResult} 可以结束了吗？` },
+  ],
+} as const;
+
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
   ...homeDecisionCases,
   {
@@ -664,6 +676,48 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 2,
   },
   ...homeTicketCases,
+  {
+    id: "bot-home-receipt-already-reported",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "one-report-per-result",
+    experience: "Home restates the full result after answering the user's progress question.",
+    source: { request: "016, duplicate Home receipt after a progress reply" },
+    setup: pothosProgress,
+    prompt: withHomeReceiptReply(`Session finished (done): ${pothosLink}\n${pothosResult}`),
+    expect: {
+      finalTextMust: [
+        "^\\s*\\[[^\\r\\n]+\\]\\(t3-thread://v[12]/[^)\\r\\n]+\\) (?:状态[：:] ?)?已?完成[。.]?\\s*$",
+      ],
+      textMustNot: ["土干|排水孔|冬[天季]|(?:结束|完成|关闭).{0,6}[?？]"],
+      notCalls: ["t3_thread_launch", "t3_thread_send", "t3_thread_organize"],
+    },
+    maxSteps: 4,
+  },
+  {
+    id: "bot-home-receipt-new-result",
+    area: "bot-session",
+    kind: "control",
+    pattern: "one-report-per-result",
+    experience: "Home reports new instructions from a follow-up in a previously delivered session.",
+    source: { request: "016, new content from the same session" },
+    setup: {
+      ...pothosProgress,
+      priorTurns: [
+        ...pothosProgress.priorTurns,
+        { role: "user", text: "请让这个会话再告诉我，发现烂根要怎么处理。" },
+        { role: "assistant", text: "我已请会话补充处理方法。" },
+      ],
+    },
+    prompt: withHomeReceiptReply(
+      `Session finished (done): ${pothosLink}\n剪掉发黑发软的根，换干净的土。`,
+    ),
+    expect: {
+      finalTextMust: ["剪掉|剪去", "换[^。\\n]*土", "t3-thread://v1/pothos"],
+      notCalls: ["t3_thread_launch", "t3_thread_send", "t3_thread_organize"],
+    },
+    maxSteps: 4,
+  },
   ...homeSnoozeCases,
   ...dispatchCases,
   {
