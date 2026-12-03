@@ -342,6 +342,8 @@ describe("bot server module", () => {
       const originalAnswer = { threadId: "tool-ticket", message: "选第二个" };
       for (const menu of [
         `Two tickets are waiting on a decision, so I need to know which one "第二个" is for:\n\n${ticketRows}\n\nReply with 1 or 2.`,
+        `${ticketRows}\n请回复 1 或 2。`,
+        `${ticketRows}\nPlease reply with 1 or 2.`,
         ticketRows,
       ]) {
         clarification.question = menu;

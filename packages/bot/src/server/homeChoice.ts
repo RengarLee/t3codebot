@@ -44,6 +44,8 @@ const isTicketSend = Schema.is(
   }),
 );
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
+const replyWithNumbers =
+  /^(?:(?:please\s+)?reply with\s+|请?回复\s*)\d+(?:\s*(?:or|或|[,、])\s*\d+)+[.。!！]?$/iu;
 
 function numberedTicketLinks(question: string) {
   const rows = question
@@ -52,7 +54,7 @@ function numberedTicketLinks(question: string) {
     .filter(Boolean);
   if (rows[0] && !/^\d+[.)、]|\]\(|t3-thread:\/\//iu.test(rows[0])) rows.shift();
   const footer = rows.at(-1) ?? "";
-  if (/^(?:reply with\s+|回复\s*)\d+(?:\s*(?:or|或|[,、])\s*\d+)+[.。!！]?$/iu.test(footer)) {
+  if (replyWithNumbers.test(footer)) {
     rows.pop();
     const numbers = footer.match(/\d+/gu)!;
     if (numbers.length !== rows.length || numbers.some((n, i) => n !== String(i + 1))) return null;
