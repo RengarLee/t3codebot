@@ -65,6 +65,7 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { SessionStore } from "./auth/SessionStore.ts";
 import * as ServerConfig from "./config.ts";
+import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
 import { isSlashCommandMessage } from "./orchestration-v2/ContextHandoffDelivery.ts";
@@ -196,6 +197,61 @@ export const makeReadHomeBanEvidence = (sql: SqlClient.SqlClient) =>
       cause._tag === "BotHostError" ? cause : toHostError("readHomeBanEvidence", cause),
     ),
   );
+
+export const readHomeChoiceTurn = Effect.fn("botHostAdapter.readHomeChoiceTurn")(function* (
+  threadId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_messages
+    WHERE thread_id = ${threadId} AND role = 'user' AND streaming = 0 AND run_id = (
+      SELECT run_id FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND status IN ('preparing', 'starting', 'running', 'waiting')
+      ORDER BY ordinal DESC LIMIT 1
+    )
+    ORDER BY created_at DESC, rowid DESC
+  `;
+  const messages = yield* Effect.forEach(rows, (row) => decodeEvidenceMessage(row.payload_json));
+  const latest = messages.find(isDirectUserMessage);
+  if (
+    latest === undefined ||
+    latest.attachments.length > 0 ||
+    (latest.context?.records.length ?? 0) > 0
+  )
+    return null;
+  const current = { text: latest.text, clarification: null };
+  if (rows.length !== 1) return current;
+  const [prior] = yield* sql<{ prompt: string | null; reply: string | null }>`
+    SELECT
+      (SELECT payload_json FROM orchestration_v2_projection_messages
+       WHERE thread_id = p.thread_id AND run_id = p.run_id AND role = 'user'
+       ORDER BY created_at DESC, rowid DESC LIMIT 1) AS prompt,
+      (SELECT payload_json FROM orchestration_v2_projection_messages
+       WHERE thread_id = p.thread_id AND run_id = p.run_id
+       ORDER BY created_at DESC, rowid DESC LIMIT 1) AS reply
+    FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_runs p
+      ON p.thread_id = r.thread_id AND p.ordinal = r.ordinal - 1
+    WHERE r.run_id = ${latest.runId} AND p.status = 'completed'`;
+  if (!prior?.prompt || !prior.reply) return current;
+  const prompt = yield* decodeEvidenceMessage(prior.prompt);
+  const reply = yield* decodeEvidenceMessage(prior.reply);
+  if (
+    !isDirectUserMessage(prompt) ||
+    prompt.attachments.length ||
+    prompt.context?.records.length ||
+    reply.role !== "assistant" ||
+    reply.streaming
+  )
+    return current;
+  return {
+    text: latest.text,
+    clarification: {
+      answer: prompt.text,
+      question: reply.text,
+      askedAt: DateTime.formatIso(reply.createdAt),
+    },
+  };
+});
 
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeDispatches = Schema.encodeSync(
@@ -596,6 +652,7 @@ export const layerBotServerHostLive = Layer.effect(
   BotServerHost,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
     const events = yield* EventSinkV2;
@@ -630,6 +687,7 @@ export const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
+      localEnvironmentId: yield* environment.getEnvironmentId,
       withHomeLock: homeLock.withLock,
       readExecutedHomeHandoff: Effect.fn("botHostAdapter.readExecutedHomeHandoff")(
         function* (candidate) {
@@ -652,6 +710,11 @@ export const layerBotServerHostLive = Layer.effect(
           .pipe(Effect.mapError((cause) => toHostError("isThreadBusy", cause)));
         return shell !== null && isThreadBusy(shell);
       }),
+      readHomeChoiceTurn: (threadId) =>
+        readHomeChoiceTurn(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => toHostError("readHomeChoiceTurn", cause)),
+        ),
       readHomeContext: Effect.fn("botHostAdapter.readHomeContext")(
         function* (id: string) {
           const threadId = ThreadId.make(id);

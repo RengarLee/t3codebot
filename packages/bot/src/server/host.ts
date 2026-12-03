@@ -232,6 +232,7 @@ export type BotHostThreadLifecycleEvent =
  * T3's native plugin host only swaps `apps/server/src/botHostAdapter.ts`.
  */
 export interface BotHostOrchestrationShape {
+  readonly localEnvironmentId?: string;
   readonly readExecutedHomeHandoff?: (
     candidate: HomeHandoffCandidate,
   ) => Effect.Effect<string | null, BotHostError>;
@@ -240,6 +241,13 @@ export interface BotHostOrchestrationShape {
     effect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E, R>;
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
+  readonly readHomeChoiceTurn?: (threadId: string) => Effect.Effect<
+    {
+      readonly text: string;
+      readonly clarification: { answer: string; question: string; askedAt: string } | null;
+    } | null,
+    BotHostError
+  >;
   /** Context for a Home conversation that can be replaced at a turn boundary. */
   readonly readHomeContext?: (
     threadId: string,

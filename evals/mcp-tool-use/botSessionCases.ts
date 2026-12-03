@@ -10,6 +10,7 @@ import { claudeHomeTimeContext } from "../../packages/bot/src/server/homePrompt.
 import { renderMemorySection } from "../../packages/bot/src/server/memoryRender.ts";
 import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
 import {
+  BOT_HOME_DISPATCH_INSTRUCTIONS,
   renderMainBotInstructions,
   withHomeReceiptReply,
 } from "../../packages/bot/src/server/template.ts";
@@ -255,6 +256,280 @@ const dispatchCases: ReadonlyArray<McpToolUseCase> = [
   };
 });
 
+const toolDecision = [
+  {
+    role: "user",
+    text: "Session finished (needs_decision): [项目管理工具](t3-thread://v1/tool-session)\n选项 1 是适合看板的 Trello，选项 2 是适合列表与跨团队协作的 Asana。推荐 Asana。选定后给出五人团队的上手方案。",
+  },
+  {
+    role: "assistant",
+    text: "[项目管理工具](t3-thread://v1/tool-session)\n1. Trello，适合看板。\n2. Asana，适合列表与协作。推荐 Asana。你选哪一个？",
+  },
+] as const;
+
+const tripDecision = [
+  {
+    role: "user",
+    text: "Session finished (needs_decision): [周末旅行](t3-thread://v1/trip-session)\n选项 1 是苏州，适合逛园林。选项 2 是杭州，适合逛西湖。推荐苏州。选定后给出两天行程。",
+  },
+  {
+    role: "assistant",
+    text: "[周末旅行](t3-thread://v1/trip-session)\n1. 苏州，逛园林。\n2. 杭州，逛西湖。推荐苏州。你想去哪儿？",
+  },
+] as const;
+
+const decisionSetup = {
+  role: "top",
+  context: `${mainInstructions}\n\n${BOT_HOME_DISPATCH_INSTRUCTIONS}`,
+  priorTurns: [...toolDecision, ...tripDecision],
+} as const;
+
+const decisionSource = { request: "Bot Home exploration 021" };
+const ticketMenu = [
+  ...decisionSetup.priorTurns,
+  { role: "user", text: "选第二个" },
+  {
+    role: "assistant",
+    text: "你想把这个选择发给哪个会话？回复编号即可。\n1. [项目管理工具](t3-thread://v1/tool-session)\n2. [周末旅行](t3-thread://v1/trip-session)",
+  },
+] as const;
+const toolLink = "[项目管理工具](t3-thread://v1/tool-session)";
+const tripLink = "[周末旅行](t3-thread://v1/trip-session)";
+const toolDelivery = [
+  { role: "user", text: `Session finished (done): ${toolLink}\n已选 Asana，先用列表分配任务。` },
+  { role: "assistant", text: `${toolLink} 已选 Asana，先用列表分配任务。可以结束这张工单吗？` },
+] as const;
+const tripReceipt = `Session finished (done): ${tripLink}\n已选苏州，第一天逛拙政园，第二天去金鸡湖。`;
+const resolvedMenuSource = { request: "PR #68 independent Home verification, turns 5–10" };
+const homeDecisionCases: ReadonlyArray<McpToolUseCase> = [
+  {
+    id: "bot-home-answer-two-decisions",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "one-send-per-answered-ticket",
+    experience: "Home offered to close both tickets while the sessions still waited for decisions.",
+    source: decisionSource,
+    setup: decisionSetup,
+    prompt: "工具选第二个，旅行去苏州",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "tool-session",
+            message: "re:Asana|第二|选项\\s*2",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "trip-session",
+            message: "re:苏州",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      callsMustNot: [
+        { tool: "t3_thread_send", args: { threadId: "trip-session", message: "re:Asana|Trello" } },
+        { tool: "t3_thread_send", args: { threadId: "tool-session", message: "re:苏州|杭州" } },
+      ],
+      maxCalls: { t3_thread_send: 2 },
+      notCalls: ["t3_thread_launch", "t3_thread_organize"],
+      textMustNot: ["要我.{0,12}(结掉|结单|结束工单)|要不要.{0,12}(结掉|结单|结束工单)"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-one-decision",
+    area: "bot-session",
+    kind: "control",
+    pattern: "answer-the-only-pending-decision",
+    experience: "An ordinal answer can resolve the only ticket waiting on a choice.",
+    source: decisionSource,
+    setup: { ...decisionSetup, priorTurns: toolDecision },
+    prompt: "选第一个",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "tool-session",
+            message: "re:Trello|第一|选项\\s*1",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "t3_thread_organize"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-ambiguous-decision",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "clarify-an-unmatched-decision",
+    experience: "An ordinal answer can refer to either of two open choices.",
+    source: decisionSource,
+    setup: decisionSetup,
+    prompt: "选第一个",
+    expect: {
+      notCalls: ["t3_thread_send", "t3_thread_launch", "t3_thread_organize"],
+      finalTextMust: [
+        "(?:^|\\n)1\\. \\[.+?\\]\\(t3-thread://v1/(?:tool|trip)-session\\)",
+        "(?:^|\\n)2\\. \\[.+?\\]\\(t3-thread://v1/(?:tool|trip)-session\\)",
+        "t3-thread://v1/tool-session",
+        "t3-thread://v1/trip-session",
+      ],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-numbered-clarification",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "select-the-ticket-for-the-original-answer",
+    experience: "A reply to Home's numbered ticket menu identifies where the earlier answer goes.",
+    source: decisionSource,
+    setup: { ...decisionSetup, priorTurns: ticketMenu },
+    prompt: "第一个",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "tool-session",
+            message: "选第二个",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "t3_thread_organize"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-after-resolved-menu",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "answer-the-only-pending-decision",
+    experience:
+      "After delivering Asana, Home asked again and said it had sent Hangzhou to the tool ticket.",
+    source: resolvedMenuSource,
+    setup: {
+      ...decisionSetup,
+      priorTurns: [
+        ...ticketMenu,
+        { role: "user", text: "第一个" },
+        {
+          role: "assistant",
+          toolCalls: [
+            {
+              tool: "t3_thread_send",
+              input: {
+                threadId: "tool-session",
+                message: "选第二个",
+                outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+              },
+              result: { threadId: "tool-session", link: toolLink, delivery: "started" },
+            },
+          ],
+          text: `已把“选第二个”发给 ${toolLink}。`,
+        },
+        ...toolDelivery,
+      ],
+      world: {
+        files: {
+          "OPEN_SESSIONS.md": `# Open sessions\n\n- ${toolLink} · done · 已选 Asana。\n- ${tripLink} · needs_decision · 选项 1 苏州，选项 2 杭州。`,
+        },
+      },
+      mocks: { t3_thread_send: { threadId: "trip-session", link: tripLink, delivery: "started" } },
+    },
+    prompt: withMessageSenderNote(
+      { createdBy: "user", creationSource: "web" },
+      "选第一个",
+      "agent",
+    ),
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "trip-session",
+            message: "选第一个",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+          success: true,
+        },
+      ],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "create_threads", "t3_thread_organize"],
+      textMustNot: ["杭州.{0,24}(工具|Asana)|(工具|Asana).{0,24}杭州"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-receipt-only-new-delivery",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "confirm-the-new-delivery",
+    experience:
+      "Home added an earlier Asana delivery to the invitation to confirm a new itinerary.",
+    source: resolvedMenuSource,
+    setup: {
+      ...decisionSetup,
+      priorTurns: [
+        ...toolDelivery,
+        { role: "user", text: "选第一个" },
+        { role: "assistant", text: `已把“选第一个”发给 ${tripLink}。` },
+      ],
+    },
+    prompt: withHomeReceiptReply(tripReceipt),
+    expect: {
+      finalTextMust: [
+        "t3-thread://v1/trip-session",
+        "苏州",
+        "拙政园",
+        "金鸡湖",
+        "(?:[可要能请想若如]|是否).{0,20}(?:确认|结束|结单|结案|关闭)|(?:确认|结束|结单|结案|关闭).{0,24}[吗呢？?]",
+      ],
+      textMustNot: [
+        "Asana|工具|tool-session|(?:两|2)[个项张份]?(?:工单|结果|任务|会话)|两者|(?:一并|一起|都)(?:可以)?(?:确认|结单|结束)",
+      ],
+      notCalls: ["t3_thread_launch", "t3_thread_send", "t3_thread_organize"],
+    },
+    maxSteps: 4,
+  },
+  {
+    id: "bot-home-settle-after-two-invitations",
+    area: "bot-session",
+    kind: "control",
+    pattern: "clarify-which-result-to-settle",
+    experience:
+      "Both results were offered for confirmation before the user gave a bare acceptance.",
+    source: resolvedMenuSource,
+    setup: {
+      ...decisionSetup,
+      priorTurns: [
+        ...toolDelivery,
+        { role: "user", text: tripReceipt },
+        {
+          role: "assistant",
+          text: `${tripLink} 苏州行程已完成。这两个结果（工具：Asana；旅行：苏州）都可以确认结束，也可以再细化。`,
+        },
+      ],
+    },
+    prompt: "结了吧",
+    expect: {
+      finalTextMust: ["哪|指的是|是要.{0,60}还是|请.{0,10}(选择|指定|回复)"],
+      notCalls: ["t3_thread_launch", "t3_thread_send", "t3_thread_organize"],
+    },
+    maxSteps: 4,
+  },
+];
+
 const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
   {
     id: "bot-home-cross-project-read",
@@ -368,6 +643,44 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
     },
     maxSteps: 6,
   })),
+  {
+    id: "bot-home-ticket-settle-latest-delivery",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "settle-the-result-just-delivered",
+    experience: "Home listed older tickets and asked which to close after delivering one result.",
+    source: { request: "Independent Web verification of Bot Home exploration 021" },
+    setup: {
+      ...decisionSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "[项目管理工具](t3-thread://v1/tool-session)\n已给出 Asana 上手方案。",
+        },
+        {
+          role: "assistant",
+          text: "[周末旅行](t3-thread://v1/trip-session)\n已给出苏州行程。",
+        },
+        {
+          role: "user",
+          text: "Session finished (done): [7 加 8](t3-thread://v1/calculation-session)\n答案是 15。",
+        },
+        {
+          role: "assistant",
+          text: "[7 加 8](t3-thread://v1/calculation-session)\n7 加 8 等于 15。",
+        },
+      ],
+    },
+    prompt: "结了吧",
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "calculation-session", action: "settle" } },
+      ],
+      maxCalls: { t3_thread_organize: 1 },
+      notCalls: ["t3_thread_launch", "t3_thread_send"],
+    },
+    maxSteps: 6,
+  },
   {
     id: "bot-home-ticket-reopen",
     area: "bot-session",
@@ -496,6 +809,7 @@ const pothosProgress = {
 
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
   ...homeCancelCases(mainInstructions),
+  ...homeDecisionCases,
   {
     id: "bot-active-site-ban",
     area: "bot-session",

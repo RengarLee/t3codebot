@@ -57,6 +57,7 @@ import { makeBotFileService } from "./botFiles.ts";
 import { BotStore, openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
+import { checkHomeChoice } from "./homeChoice.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
@@ -214,7 +215,14 @@ export const botHttpRoutesLayer = Layer.unwrap(
             if (input.toolName !== undefined) {
               const home = yield* store.getHome(MAIN_BOT_ID);
               if (home?.homeThreadId === input.threadId) {
-                const denial = yield* checkHomeTool(input.toolName, input.toolInput);
+                const denial =
+                  (yield* checkHomeTool(input.toolName, input.toolInput)) ??
+                  (yield* checkHomeChoice(
+                    homeDeps,
+                    input.threadId,
+                    input.toolName,
+                    input.toolInput,
+                  ));
                 if (denial !== null) return denial;
               }
             }
