@@ -12,6 +12,7 @@ import {
 } from "../contracts.ts";
 import type { BotHomeNotice } from "./db.ts";
 import type { BotHomeDeps } from "./home.ts";
+import { sendHomeWake } from "./homeContext.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
 import { formatSessionLink, readOpenBotSessions, writeOpenSessionLedger } from "./openSessions.ts";
 import { recordDeliveryMemory } from "./memoryTally.ts";
@@ -100,7 +101,7 @@ export const makeHomeNoticeDelivery = Effect.fn("bot.makeHomeNoticeDelivery")(fu
             : notice.text,
         )
         .join("\n\n");
-      yield* deps.orchestration.sendMessage({
+      yield* sendHomeWake(deps.orchestration, {
         threadId: home.homeThreadId,
         text,
         notification: {
@@ -252,7 +253,7 @@ export const deliverReceipt = Effect.fn("bot.deliverReceipt")(function* (
     });
     return;
   }
-  yield* deps.orchestration.sendMessage({
+  yield* sendHomeWake(deps.orchestration, {
     threadId: input.homeThreadId,
     text,
     notification: {
