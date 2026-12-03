@@ -7,7 +7,12 @@ import type {
   BotHostOrchestrationShape,
   BotHostThreadMessage,
 } from "./host.ts";
-import { parseShortId, type MemoryKind, type NewMemoryItem } from "./memoryStore.ts";
+import {
+  parseShortId,
+  type MemoryKind,
+  type NewMemoryItem,
+  type MemoryQuoteRange,
+} from "./memoryStore.ts";
 
 export const MEMORY_TEXT_MAX_LENGTH = 300;
 
@@ -20,22 +25,29 @@ export function isSensitive(text: string): boolean {
 
 const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
 
-/** The newest message whose text holds the quote; null when the quote is empty or not found. */
-export function findQuotedMessage(
+export function findQuote(
   messages: ReadonlyArray<BotHostThreadMessage>,
   quote: string,
-): string | null {
+): Omit<MemoryQuoteRange, "threadId"> | null {
   const wanted = normalize(quote);
   if (wanted.length === 0) return null;
+  const length = wanted.replace(/[.!?。！？]+$/u, "").length;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message === undefined) continue;
     const original = normalize(message.text);
-    if (original === wanted || ([...wanted].length >= 3 && original.includes(wanted)))
-      return message.id;
+    const start = original.indexOf(wanted);
+    if (start >= 0 && (original === wanted || [...wanted].length >= 3)) {
+      return { messageId: message.id, start, end: start + length };
+    }
   }
   return null;
 }
+
+export const findQuotedMessage = (
+  messages: ReadonlyArray<BotHostThreadMessage>,
+  quote: string,
+): string | null => findQuote(messages, quote)?.messageId ?? null;
 
 /** A handed-back memory as a temporary row, or null when a rule drops it. */
 export function toTempItem(
