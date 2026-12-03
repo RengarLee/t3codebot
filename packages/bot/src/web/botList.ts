@@ -38,7 +38,6 @@ const emptySnapshot: TicketSnapshot = { receipts: EMPTY_RECEIPTS, projects: null
 interface TicketEntry {
   snapshot: TicketSnapshot;
   readonly listeners: Set<() => void>;
-  live: number;
   stop: (() => void) | null;
 }
 const ticketEntries = new Map<string, TicketEntry>();
@@ -88,35 +87,28 @@ function watchTickets(httpBaseUrl: string | null | undefined, entry: TicketEntry
   };
 }
 
-function subscribeTickets(
-  httpBaseUrl: string | null | undefined,
-  live: boolean,
-  listener: () => void,
-) {
+function subscribeTickets(httpBaseUrl: string | null | undefined, listener: () => void) {
   const key = httpBaseUrl ?? "";
   let entry = ticketEntries.get(key);
   if (entry === undefined) {
-    entry = { snapshot: emptySnapshot, listeners: new Set(), live: 0, stop: null };
+    entry = { snapshot: emptySnapshot, listeners: new Set(), stop: null };
     ticketEntries.set(key, entry);
   }
   const current = entry;
   current.listeners.add(listener);
-  if (live && current.live++ === 0) current.stop = watchTickets(httpBaseUrl, current);
+  current.stop ??= watchTickets(httpBaseUrl, current);
   return () => {
     current.listeners.delete(listener);
-    if (live && --current.live === 0) {
-      current.stop?.();
-      current.stop = null;
-    }
-    if (current.listeners.size === 0) ticketEntries.delete(key);
+    if (current.listeners.size > 0) return;
+    current.stop?.();
+    ticketEntries.delete(key);
   };
 }
 
-/** Live readers keep the server's ticket stream open; the others see the last snapshot it sent. */
-export function useBotTickets(httpBaseUrl: string | null | undefined, live: boolean) {
+export function useBotTickets(httpBaseUrl: string | null | undefined) {
   const subscribe = useCallback(
-    (listener: () => void) => subscribeTickets(httpBaseUrl, live, listener),
-    [httpBaseUrl, live],
+    (listener: () => void) => subscribeTickets(httpBaseUrl, listener),
+    [httpBaseUrl],
   );
   return useSyncExternalStore(
     subscribe,
@@ -125,7 +117,7 @@ export function useBotTickets(httpBaseUrl: string | null | undefined, live: bool
 }
 
 export function useBotReceipts(httpBaseUrl: string | null | undefined) {
-  return useBotTickets(httpBaseUrl, false).receipts;
+  return useBotTickets(httpBaseUrl).receipts;
 }
 
 function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () => void) {

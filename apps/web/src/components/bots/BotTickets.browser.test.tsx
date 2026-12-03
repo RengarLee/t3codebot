@@ -6,13 +6,9 @@ import { act, fakeTimers, render } from "../../../test/render";
 const endpoint = "https://bot-tickets.test";
 const threadId = "ticket-thread";
 
-function Tickets({ live }: { readonly live: boolean }) {
-  const { receipts } = useBotTickets(endpoint, live);
-  return (
-    <div data-testid={live ? "home-ticket" : "sidebar-ticket"}>
-      {receipts.get(threadId)?.outcome}
-    </div>
-  );
+function Tickets({ testId }: { readonly testId: string }) {
+  const { receipts } = useBotTickets(endpoint);
+  return <div data-testid={testId}>{receipts.get(threadId)?.outcome}</div>;
 }
 
 function SessionChip() {
@@ -56,9 +52,9 @@ it("shares one live stream until the last ticket surface unmounts", async () => 
   });
   await using screen = await render(
     <>
-      <Tickets live={false} />
+      <Tickets testId="sidebar-ticket" />
       <SessionChip />
-      <Tickets live />
+      <Tickets testId="home-ticket" />
     </>,
   );
   using _timers = fakeTimers();
@@ -72,7 +68,7 @@ it("shares one live stream until the last ticket surface unmounts", async () => 
 
   await screen.rerender(
     <>
-      <Tickets live={false} />
+      <Tickets testId="sidebar-ticket" />
       <SessionChip />
     </>,
   );
