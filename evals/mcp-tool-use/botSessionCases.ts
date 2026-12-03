@@ -480,6 +480,44 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 6,
   })),
   {
+    id: "bot-home-ticket-settle-latest-delivery",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "settle-the-result-just-delivered",
+    experience: "Home listed older tickets and asked which to close after delivering one result.",
+    source: { request: "Independent Web verification of Bot Home exploration 021" },
+    setup: {
+      ...decisionSetup,
+      priorTurns: [
+        {
+          role: "assistant",
+          text: "[项目管理工具](t3-thread://v1/tool-session)\n已给出 Asana 上手方案。",
+        },
+        {
+          role: "assistant",
+          text: "[周末旅行](t3-thread://v1/trip-session)\n已给出苏州行程。",
+        },
+        {
+          role: "user",
+          text: "Session finished (done): [7 加 8](t3-thread://v1/calculation-session)\n答案是 15。",
+        },
+        {
+          role: "assistant",
+          text: "[7 加 8](t3-thread://v1/calculation-session)\n7 加 8 等于 15。",
+        },
+      ],
+    },
+    prompt: "结了吧",
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "calculation-session", action: "settle" } },
+      ],
+      maxCalls: { t3_thread_organize: 1 },
+      notCalls: ["t3_thread_launch", "t3_thread_send"],
+    },
+    maxSteps: 6,
+  },
+  {
     id: "bot-home-ticket-reopen",
     area: "bot-session",
     kind: "bad",
