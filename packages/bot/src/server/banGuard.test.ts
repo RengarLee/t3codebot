@@ -38,11 +38,14 @@ describe("Bot Home tools", () => {
           ownDir: path.join(workspace, "main", "skills"),
         },
         "memory.mjs",
+        () => Effect.succeed(false),
       );
 
-      assert.isNull(checkTool("mcp__t3-code__t3_thread_launch", {}));
-      assert.isNotNull(checkTool("ToolSearch", { query: "select:mcp__t3-code__t3_thread_launch" }));
-      assert.isNotNull(checkTool("mcp__t3-code__tool_search", { query: "launch" }));
+      assert.isNull(yield* checkTool("mcp__t3-code__t3_thread_launch", {}));
+      assert.isNotNull(
+        yield* checkTool("ToolSearch", { query: "select:mcp__t3-code__t3_thread_launch" }),
+      );
+      assert.isNotNull(yield* checkTool("mcp__t3-code__tool_search", { query: "launch" }));
     }).pipe(Effect.provide(NodePath.layer)),
   );
 });

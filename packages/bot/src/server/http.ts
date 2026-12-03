@@ -62,7 +62,11 @@ import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
-import { readTicketsSnapshot, writeOpenSessionLedger } from "./openSessions.ts";
+import {
+  canControlHomeTicket,
+  readTicketsSnapshot,
+  writeOpenSessionLedger,
+} from "./openSessions.ts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
 import { MEMORY_CLI_PATH, writeMemoryCli } from "./memoryCli.ts";
@@ -197,12 +201,13 @@ export const botHttpRoutesLayer = Layer.unwrap(
               Effect.provide(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),
             ),
           });
-    if (homeDeps !== null && bans !== null) {
+    if (bans !== null && homeDeps !== null) {
       const checkHomeTool = makeHomeToolPolicy(
         path,
         workspace,
         botSkillRoots(path, { id: MAIN_BOT_ID, path: mainBotPath }),
         MEMORY_CLI_PATH,
+        (threadId, action) => canControlHomeTicket(homeDeps, threadId, action),
       );
       yield* host.registerToolGuard(
         (input) =>
@@ -211,7 +216,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
               const home = yield* store.getHome(MAIN_BOT_ID);
               if (home?.homeThreadId === input.threadId) {
                 const denial =
-                  checkHomeTool(input.toolName, input.toolInput) ??
+                  (yield* checkHomeTool(input.toolName, input.toolInput)) ??
                   (yield* checkHomeChoice(
                     homeDeps,
                     input.threadId,
