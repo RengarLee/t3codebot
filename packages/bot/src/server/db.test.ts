@@ -53,6 +53,11 @@ describe("bot sqlite store (bots.sqlite)", () => {
         }),
       );
       const legacy = new NodeSqlite.DatabaseSync(sqlitePath);
+      legacy.exec(`
+        DELETE FROM bot_schema_migrations WHERE version = 19;
+        DROP INDEX bot_activity_day_start;
+        DROP INDEX bot_activity_day_carry;
+      `);
       if (source === "dev") {
         legacy.exec(`
           DELETE FROM bot_schema_migrations WHERE version = 18;
@@ -83,6 +88,13 @@ describe("bot sqlite store (bots.sqlite)", () => {
         });
       }
       expect(yield* upgraded.activity.dispatchOwner("old")).toBe("main");
+      expect(
+        (yield* upgraded.activity.day({
+          botId: "main",
+          startAt: "1970-01-01T00:00:00.000Z",
+          endAt: "1970-01-02T00:00:00.000Z",
+        })).runs,
+      ).toEqual([]);
       const reopened = yield* openBotStore(sqlitePath);
       expect(yield* reopened.activity.dispatchOwner("old")).toBe("main");
       expect(yield* reopened.bumpSkillReviewCursor("old", "main", "first-run")).toBeNull();

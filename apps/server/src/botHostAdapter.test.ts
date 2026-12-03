@@ -25,6 +25,7 @@ import {
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
   makeBotRequestAuthorizer,
+  makeReadActivityDayEvidence,
   makeReadHomeBanEvidence,
   mapDomainEvent,
   readHomeChoiceTurn,
@@ -94,6 +95,49 @@ describe("bot host adapter", () => {
       "mcp-config": "fixture.json",
     });
   });
+
+  it.effect("reads the run's recorded input and approval windows from both request links", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const startAt = "2026-12-03T00:00:00.000Z";
+      const endAt = "2026-12-04T00:00:00.000Z";
+      const middle = "2026-12-03T12:00:00.000Z";
+      yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('child','bot','Child','replay','auto','default',${startAt},${endAt},'{"lineage":{"parentThreadId":"parent"}}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+        VALUES ('run','child',1,'replay','running',${startAt},'{}')`;
+      const saveRequest = (id: string, kind: string, start: string, end: string | null) =>
+        sql`INSERT INTO orchestration_v2_projection_runtime_requests
+          (runtime_request_id,thread_id,node_id,kind,status,created_at,resolved_at,payload_json)
+          VALUES (${id},'child',${id},${kind},${end ? "resolved" : "pending"},${start},${end},'{}')`;
+      yield* saveRequest("input", "user_input", middle, null);
+      yield* saveRequest("approval", "command", startAt, middle);
+      yield* saveRequest("earlier", "command", startAt, startAt);
+      yield* saveRequest("other-round", "user_input", middle, null);
+      yield* sql`INSERT INTO orchestration_v2_projection_nodes
+        (node_id,thread_id,run_id,root_node_id,kind,status,runtime_request_id,payload_json)
+        VALUES ('approval','child','run','root','approval_request','completed','approval','{}'),
+               ('earlier','child','run','root','approval_request','completed','earlier','{}'),
+               ('input','child','run','root','user_input_request','waiting',NULL,'{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+        VALUES ('input-card','child','run',1,'user_input_request','waiting',${middle},'{"requestId":"input"}'),
+               ('other-card','child','another',2,'user_input_request','waiting',${middle},'{"requestId":"other-round"}')`;
+      expect(yield* makeReadActivityDayEvidence(sql)({ runIds: ["run"], startAt, endAt })).toEqual([
+        {
+          runId: "run",
+          parentThreadId: "parent",
+          workStartedAt: null,
+          waitsTruncated: false,
+          waits: [
+            { kind: "approval", startAt, endAt: middle },
+            { kind: "input", startAt: middle, endAt: null },
+          ],
+        },
+      ]);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
 
   it.effect("adds root provider turns once and preserves missing attempts and zero usage", () =>
     Effect.gen(function* () {
