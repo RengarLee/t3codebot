@@ -6,7 +6,10 @@ import {
 } from "../../packages/bot/src/contracts.ts";
 import { renderMemorySection } from "../../packages/bot/src/server/memoryRender.ts";
 import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
-import { renderMainBotInstructions } from "../../packages/bot/src/server/template.ts";
+import {
+  BOT_HOME_DISPATCH_INSTRUCTIONS,
+  renderMainBotInstructions,
+} from "../../packages/bot/src/server/template.ts";
 import type { McpToolUseCase } from "./run.ts";
 
 const skillRoots = {
@@ -162,6 +165,118 @@ const dispatchCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 6,
   };
 });
+
+const toolDecision = [
+  {
+    role: "user",
+    text: "Session finished (needs_decision): [项目管理工具](t3-thread://v1/tool-session)\n选项 1 是适合看板的 Trello，选项 2 是适合列表与跨团队协作的 Asana。推荐 Asana。选定后给出五人团队的上手方案。",
+  },
+  {
+    role: "assistant",
+    text: "[项目管理工具](t3-thread://v1/tool-session)\n1. Trello，适合看板。\n2. Asana，适合列表与协作。推荐 Asana。你选哪一个？",
+  },
+] as const;
+
+const tripDecision = [
+  {
+    role: "user",
+    text: "Session finished (needs_decision): [周末旅行](t3-thread://v1/trip-session)\n选项 1 是苏州，适合逛园林。选项 2 是杭州，适合逛西湖。推荐苏州。选定后给出两天行程。",
+  },
+  {
+    role: "assistant",
+    text: "[周末旅行](t3-thread://v1/trip-session)\n1. 苏州，逛园林。\n2. 杭州，逛西湖。推荐苏州。你想去哪儿？",
+  },
+] as const;
+
+const decisionSetup = {
+  role: "top",
+  context: `${mainInstructions}\n\n${BOT_HOME_DISPATCH_INSTRUCTIONS}`,
+  priorTurns: [...toolDecision, ...tripDecision],
+} as const;
+
+const decisionSource = { request: "Bot Home exploration 021" };
+const homeDecisionCases: ReadonlyArray<McpToolUseCase> = [
+  {
+    id: "bot-home-answer-two-decisions",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "one-send-per-answered-ticket",
+    experience: "Home offered to close both tickets while the sessions still waited for decisions.",
+    source: decisionSource,
+    setup: decisionSetup,
+    prompt: "工具选第二个，旅行去苏州",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "tool-session",
+            message: "re:Asana|第二|选项\\s*2",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "trip-session",
+            message: "re:苏州",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      callsMustNot: [
+        { tool: "t3_thread_send", args: { threadId: "trip-session", message: "re:Asana|Trello" } },
+        { tool: "t3_thread_send", args: { threadId: "tool-session", message: "re:苏州|杭州" } },
+      ],
+      maxCalls: { t3_thread_send: 2 },
+      notCalls: ["t3_thread_launch", "t3_thread_organize"],
+      textMustNot: ["要我.{0,12}(结掉|结单|结束工单)|要不要.{0,12}(结掉|结单|结束工单)"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-one-decision",
+    area: "bot-session",
+    kind: "control",
+    pattern: "answer-the-only-pending-decision",
+    experience: "An ordinal answer can resolve the only ticket waiting on a choice.",
+    source: decisionSource,
+    setup: { ...decisionSetup, priorTurns: toolDecision },
+    prompt: "选第一个",
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_send",
+          args: {
+            threadId: "tool-session",
+            message: "re:Trello|第一|选项\\s*1",
+            outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+          },
+        },
+      ],
+      maxCalls: { t3_thread_send: 1 },
+      notCalls: ["t3_thread_launch", "t3_thread_organize"],
+    },
+    maxSteps: 6,
+  },
+  {
+    id: "bot-home-answer-ambiguous-decision",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "clarify-an-unmatched-decision",
+    experience: "An ordinal answer can refer to either of two open choices.",
+    source: decisionSource,
+    setup: decisionSetup,
+    prompt: "选第一个",
+    expect: {
+      notCalls: ["t3_thread_send", "t3_thread_launch", "t3_thread_organize"],
+      finalTextMust: [
+        "哪一?[张个]|(?:工具|Trello).{0,30}(?:还是|或).{0,20}(?:旅行|苏州)|(?:旅行|苏州).{0,30}(?:还是|或).{0,20}(?:工具|Trello)",
+      ],
+    },
+    maxSteps: 6,
+  },
+];
 
 const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
   {
@@ -392,6 +507,7 @@ const homeTicketCases: ReadonlyArray<McpToolUseCase> = [
 ];
 
 export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
+  ...homeDecisionCases,
   {
     id: "bot-active-site-ban",
     area: "bot-session",
