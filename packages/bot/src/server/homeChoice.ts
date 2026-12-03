@@ -46,11 +46,17 @@ const isTicketSend = Schema.is(
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
 
 function numberedTicketLinks(question: string) {
-  const [, ...rows] = question
-    .trim()
+  const rows = question
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean);
+  if (rows[0] && !/^\d+[.)、]|\]\(|t3-thread:\/\//iu.test(rows[0])) rows.shift();
+  const footer = rows.at(-1) ?? "";
+  if (/^(?:reply with\s+|回复\s*)\d+(?:\s*(?:or|或|[,、])\s*\d+)+[.。!！]?$/iu.test(footer)) {
+    rows.pop();
+    const numbers = footer.match(/\d+/gu)!;
+    if (numbers.length !== rows.length || numbers.some((n, i) => n !== String(i + 1))) return null;
+  }
   if (rows.length < 2) return null;
   const links: string[] = [];
   for (const row of rows) {
