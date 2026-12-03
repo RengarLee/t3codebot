@@ -31,6 +31,7 @@ import {
   type MemoryStoreShape,
 } from "./memoryStore.ts";
 import { ACTIVITY_MIGRATION, makeActivityStore } from "./activityStore.ts";
+import { ACTIVITY_DAY_MIGRATION } from "./activityDay.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
@@ -648,6 +649,7 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
     `,
   },
   { version: 18, name: "session_activity", sql: ACTIVITY_MIGRATION },
+  { version: 19, name: "activity_day_indexes", sql: ACTIVITY_DAY_MIGRATION },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";

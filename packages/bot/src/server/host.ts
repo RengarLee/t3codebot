@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
 import type { HttpServerRequest } from "effect/http";
 import type {
+  BotActivityDayWait,
   BotScheduleUpdate,
   BotSchedulesResponse,
   BotSessionsRequest,
@@ -167,6 +168,14 @@ export interface BotActivityHistoryRow {
   readonly status: string | null;
 }
 
+export interface BotHostActivityDayEvidence {
+  readonly runId: string;
+  readonly parentThreadId: string | null;
+  readonly workStartedAt: string | null;
+  readonly waits: readonly BotActivityDayWait[];
+  readonly waitsTruncated: boolean;
+}
+
 export type BotHostThreadLifecycleEvent =
   | {
       readonly type: "user_message";
@@ -317,6 +326,11 @@ export interface BotHostOrchestrationShape {
     projectIds: readonly string[],
     dispatchIds: readonly string[],
   ) => Stream.Stream<BotActivityHistoryRow, BotHostError>;
+  readonly readActivityDayEvidence?: (input: {
+    readonly runIds: readonly string[];
+    readonly startAt: string;
+    readonly endAt: string;
+  }) => Effect.Effect<readonly BotHostActivityDayEvidence[], BotHostError>;
   readonly subscribeThreadEvents: () => Stream.Stream<BotHostThreadLifecycleEvent, BotHostError>;
 }
 
