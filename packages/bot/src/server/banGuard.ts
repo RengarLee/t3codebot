@@ -41,14 +41,7 @@ const isCommandInput = Schema.is(Schema.Struct({ command: Schema.String }));
 const isSkillName = Schema.is(SkillNameSchema);
 
 export const BOT_HOME_MCP_EXPOSURE = "bot-home";
-const BOT_HOME_CLAUDE_TOOLS = [
-  "Read",
-  "Edit",
-  "Write",
-  "Bash",
-  "PowerShell",
-  "ToolSearch",
-] as const;
+const BOT_HOME_CLAUDE_TOOLS = ["Read", "Edit", "Write", "Bash", "PowerShell"] as const;
 export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
   "t3_project_list",
   "t3_project_read",
@@ -61,8 +54,32 @@ export const BOT_HOME_MCP_TOOLS: ReadonlySet<string> = new Set([
   "delete_scheduled_task",
 ]);
 
-export function claudeHomeTools<T>(instructions: string, defaultTools: T) {
-  return instructions ? BOT_HOME_CLAUDE_TOOLS : defaultTools;
+export function claudeHomeTools<T>(instructions: string | undefined, defaultTools: T) {
+  if (!instructions) return defaultTools;
+  const tools: ReadonlyArray<string> = Array.isArray(defaultTools)
+    ? defaultTools
+    : BOT_HOME_CLAUDE_TOOLS;
+  return tools.filter((tool) => tool !== "ToolSearch");
+}
+
+export function claudeOptions<T>(instructions: string | undefined, tools: T) {
+  return {
+    tools: claudeHomeTools(instructions, tools),
+    // Claude loads every connected MCP schema up front when ToolSearch is omitted.
+    ...(instructions ? { strictMcpConfig: true } : {}),
+  };
+}
+
+export function claudeLaunchArgs(
+  instructions: string | undefined,
+  args: Record<string, string | null>,
+) {
+  const extraArgs = instructions
+    ? Object.fromEntries(
+        Object.entries(args).filter(([key]) => key !== "tools" && key !== "mcp-config"),
+      )
+    : args;
+  return Object.keys(extraArgs).length === 0 ? {} : { extraArgs };
 }
 
 export function claudeHomeMcp(
@@ -111,8 +128,6 @@ export function makeHomeToolPolicy(
 
   // Keep this in sync with the Home procedures in template.ts.
   const allowed = new Map<string, true | ((input: unknown) => boolean)>([
-    ["ToolSearch", true],
-    ["mcp__t3-code__tool_search", true],
     ...Array.from(BOT_HOME_MCP_TOOLS, (name) => [`mcp__t3-code__${name}`, true] as const),
     [
       "Read",

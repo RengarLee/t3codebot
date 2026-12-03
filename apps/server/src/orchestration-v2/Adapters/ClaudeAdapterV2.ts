@@ -2657,7 +2657,7 @@ export function makeClaudeQueryOptions(input: {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
-    tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
+    ...BotToolGuard.claudeOptions(botInstructions, claudeAgentSdkQueryToolsForSdk(selectedTools)),
     permissionMode:
       (launchArgPermissionMode as PermissionMode | null | undefined) ??
       (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
@@ -2711,7 +2711,7 @@ export function makeClaudeQueryOptions(input: {
           agentFeedback,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
-          (input.mcpServers === undefined
+          (input.mcpServers === undefined || botInstructions
             ? ""
             : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
@@ -2742,7 +2742,7 @@ export function makeClaudeQueryOptions(input: {
     ...(pluginDirectories.length === 0
       ? {}
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
-    ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
+    ...BotToolGuard.claudeLaunchArgs(botInstructions, extraArgs),
   };
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
@@ -2885,6 +2885,7 @@ export function claudeMcpQueryOverrides(input: {
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
+  const exposureHeader = McpProviderSession.MCP_TOOL_EXPOSURE_HEADER;
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
@@ -2894,11 +2895,7 @@ export function claudeMcpQueryOverrides(input: {
         headers: {
           Authorization: session.authorizationHeader,
         },
-        ...BotToolGuard.claudeHomeMcp(
-          input.botHome,
-          session.authorizationHeader,
-          McpProviderSession.MCP_TOOL_EXPOSURE_HEADER,
-        ),
+        ...BotToolGuard.claudeHomeMcp(input.botHome, session.authorizationHeader, exposureHeader),
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
     },
@@ -13831,9 +13828,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : undefined,
               shouldResume,
             ),
-            tools:
-              queryPolicy.tools ??
-              BotToolGuard.claudeHomeTools(botThreadInstructions, CLAUDE_CODE_PRESET_TOOLS),
+            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),
