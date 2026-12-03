@@ -10,7 +10,11 @@ import * as Stream from "effect/Stream";
 import type { BotMemoryChange, BotMemoryUpdate } from "../contracts.ts";
 import { openBotStore } from "./db.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
-import type { BotHostOrchestrationShape, BotHostSendMessageInput } from "./host.ts";
+import type {
+  BotHostOrchestrationShape,
+  BotHostSendMessageInput,
+  BotHostThreadMessage,
+} from "./host.ts";
 import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import { exportMemory } from "./memoryExport.ts";
 
@@ -435,6 +439,115 @@ describe("memory updates from Home", () => {
           "- memory not changed (no matching user quote)",
         ].join("\n"),
       );
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("puts a rule the user pinned in Home into AGENTS.md before Home is woken", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      yield* store.upsertHome("main", { homeThreadId: "home", projectId: "p1" });
+      const temp = { status: "temp", domains: [], threadId: "home", messageId: "u0" } as const;
+      yield* store.memory.insert(
+        [
+          {
+            ...temp,
+            kind: "note",
+            text: "The user may like short emails.",
+            source: "inferred",
+            pinned: false,
+          },
+          {
+            ...temp,
+            kind: "note",
+            text: "The user drafts a Friday invite.",
+            source: "user",
+            pinned: false,
+          },
+        ],
+        NOW,
+      );
+      yield* exportMemory({ stateDir, store }, "all");
+      const agentsPath = path.join(stateDir, "bots/main/workspace/AGENTS.md");
+      const quote = "以后写邮件都不要用 emoji，也不要用感叹号";
+      const rule = "Emails the user asks Bot to write must not contain emoji or exclamation marks.";
+      const update: BotMemoryUpdate = {
+        changes: [change({ text: rule, domains: ["email"], pinned: true, quote })],
+      };
+      const wakes: Array<{ readonly text: string; readonly agents: string }> = [];
+      yield* applyThreadLifecycleEvent(
+        {
+          stateDir,
+          store,
+          orchestration: {
+            ...orchestrationFor(update, []),
+            readThreadMessages: () =>
+              Effect.succeed([{ id: "u1", role: "user", createdBy: "user", text: quote }]),
+            sendMessage: (input) =>
+              fs.readFileString(agentsPath).pipe(
+                Effect.orDie,
+                Effect.map((agents) => {
+                  wakes.push({ text: input.text, agents });
+                  return { threadId: input.threadId, messageId: "m", sequence: 1 };
+                }),
+              ),
+          },
+        },
+        { type: "run_output", threadId: "update-session", runId: "run-1", output: update },
+      );
+
+      expect(wakes.map((wake) => wake.text)).toEqual([
+        "Memory updated:\n- remembered n3 for now; it is confirmed tonight",
+      ]);
+      expect(wakes[0]?.agents).toContain(`- ${rule} (email) \`n3\``);
+      expect(wakes[0]?.agents).not.toContain("The user may like short emails.");
+      expect(wakes[0]?.agents).not.toContain("The user drafts a Friday invite.");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("keeps the pinned rule in AGENTS.md in step with edits, unpins and cancels", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const store = yield* openBotStore(path.join(stateDir, "bots", "bots.sqlite"));
+      yield* exportMemory({ stateDir, store }, "all");
+      const messages: Array<BotHostThreadMessage> = [];
+      const say = (text: string, one: BotMemoryChange) => {
+        messages.push({ id: `u${messages.length + 1}`, role: "user", createdBy: "user", text });
+        const update = { changes: [{ ...one, quote: text }] };
+        return applyMemoryUpdate(
+          {
+            stateDir,
+            store,
+            orchestration: {
+              ...orchestrationFor(update, []),
+              readThreadMessages: () => Effect.succeed(messages),
+            },
+          },
+          "home",
+          update,
+          `run-${messages.length}`,
+        ).pipe(
+          Effect.andThen(fs.readFileString(path.join(stateDir, "bots/main/workspace/AGENTS.md"))),
+        );
+      };
+      const first = "Weekly reports go out on Thursday.";
+      const second = "Weekly reports go out on Wednesday.";
+
+      expect(
+        yield* say("以后周报都周四发", change({ text: first, domains: ["周报"], pinned: true })),
+      ).toContain(`- ${first} (周报) \`n1\``);
+      const edited = yield* say("改成周三发", change({ op: "edit", id: "n1", text: second }));
+      expect(edited).toContain(`- ${second} (周报) \`n2\``);
+      expect(edited).not.toContain(first);
+      expect(yield* say("周三那条不用一直记着", change({ op: "unpin", id: "n2" }))).not.toContain(
+        second,
+      );
+      expect(yield* say("周三那条以后都算数", change({ op: "pin", id: "n2" }))).toContain(second);
+      expect(yield* say("取消周三那条", change({ op: "void", id: "n2" }))).not.toContain(second);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });

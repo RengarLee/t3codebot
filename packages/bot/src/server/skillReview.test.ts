@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -14,8 +15,11 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { MAIN_BOT_ID, SKILL_REVIEW_JSON_SCHEMA, SKILL_REVIEW_TITLE_PREFIX } from "../contracts.ts";
 import { openBotStore, type BotStoreShape } from "./db.ts";
+import { applyDreamResult, DEFAULT_DREAM_POLICY } from "./dream.ts";
 import { deliverReceipt } from "./homeNotices.ts";
 import { applyThreadLifecycleEvent } from "./eventSync.ts";
+import { exportMemory } from "./memoryExport.ts";
+import { applyMemoryUpdate } from "./memoryUpdate.ts";
 import type {
   BotHostLaunchThreadInput,
   BotHostOrchestrationShape,
@@ -1132,6 +1136,133 @@ describe("automatic memory", () => {
         [],
       );
       expect(yield* fixture.store.getSkillReview("restored-review")).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  const EMAIL_QUOTE = "以后写邮件都不要用 emoji，也不要用感叹号";
+  const EMAIL_RULE =
+    "Emails the user asks Bot to write must not contain emoji or exclamation marks.";
+  const EMAIL_PARAPHRASE = "为用户撰写邮件时，一律不使用表情符号或感叹号。";
+  const homeRemembers = (fixture: Effect.Success<ReturnType<typeof setup>>) =>
+    applyMemoryUpdate(
+      fixture.deps,
+      "main-home",
+      {
+        changes: [
+          {
+            op: "remember",
+            id: "",
+            type: "note",
+            entity: "",
+            text: EMAIL_RULE,
+            domains: ["email"],
+            pinned: true,
+            quote: EMAIL_QUOTE,
+          },
+        ],
+      },
+      "update-run",
+    );
+  const reviewed = (text: string, quote: string) =>
+    ({
+      type: "note",
+      entity: "",
+      text,
+      domains: [],
+      pinned: true,
+      quote,
+      sourceMessageId: "u1",
+    }) as const;
+  const homeChat = (fixture: Effect.Success<ReturnType<typeof setup>>, text: string) => {
+    fixture.addChat("main-home", [{ id: "u1", role: "user", createdBy: "user", text }]);
+    fixture.threads.set("main-home", { projectId: "p-main", title: "Home" });
+  };
+
+  it.effect("leaves words Home already filed to Home and keeps the rest of that message", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ runsThreshold: 1 }, { projectId: "p-main" });
+      homeChat(fixture, `${EMAIL_QUOTE}。周报用中文写。`);
+      yield* homeRemembers(fixture);
+      yield* fixture.completeRuns("main-home", 1);
+      yield* fixture.nextLaunch;
+      yield* fixture.answer("review-1", {
+        skill: null,
+        memory: [
+          reviewed(EMAIL_PARAPHRASE, EMAIL_QUOTE),
+          reviewed("周报 is written in Chinese.", "周报用中文写"),
+        ],
+      });
+      yield* fixture.review.idle;
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const notes = yield* fixture.store.memory.list("note", ["temp"], now);
+      expect(notes.map((note) => note.text).sort()).toEqual(
+        [EMAIL_RULE, "周报 is written in Chinese."].sort(),
+      );
+
+      yield* applyDreamResult(
+        fixture.deps,
+        {
+          decisions: [
+            {
+              id: "n1",
+              action: "promote",
+              text: "",
+              entity: "",
+              domains: ["email"],
+              pinned: true,
+              supersedes: "",
+            },
+          ],
+          domains: [{ name: "email", about: "Emails Bot writes.", aliases: [], archived: false }],
+          bans: [],
+          mergeDomains: [],
+          questions: [],
+          receipt: "",
+        },
+        now,
+        DEFAULT_DREAM_POLICY,
+      );
+      yield* exportMemory(fixture.deps, "all");
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = path.join(fixture.stateDir, "bots", MAIN_BOT_ID, "workspace");
+      expect(yield* fixture.store.memory.get("note", 1)).toMatchObject({
+        status: "active",
+        domains: ["email"],
+      });
+      expect(yield* fs.readFileString(path.join(workspace, "domains", "email.md"))).toContain(
+        `- ${EMAIL_RULE} \`n1\``,
+      );
+      const agents = yield* fs.readFileString(path.join(workspace, "AGENTS.md"));
+      expect(agents).not.toContain(EMAIL_RULE);
+      expect(agents).toContain("周报 is written in Chinese.");
+    }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  );
+
+  it.effect("drops the review's row when Home files the same words after it", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ runsThreshold: 1 }, { projectId: "p-main" });
+      homeChat(fixture, EMAIL_QUOTE);
+      yield* fixture.completeRuns("main-home", 1);
+      yield* fixture.nextLaunch;
+      yield* fixture.answer("review-1", {
+        skill: null,
+        memory: [reviewed(EMAIL_PARAPHRASE, EMAIL_QUOTE)],
+      });
+      yield* fixture.review.idle;
+      yield* homeRemembers(fixture);
+
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const notes = yield* fixture.store.memory.list("note", ["temp"], now);
+      expect(notes.map((note) => note.text)).toEqual([EMAIL_RULE]);
+      expect(yield* fixture.store.memory.get("note", 1)).toMatchObject({ status: "void" });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const agents = yield* fs.readFileString(
+        path.join(fixture.stateDir, "bots", MAIN_BOT_ID, "workspace", "AGENTS.md"),
+      );
+      expect(agents).toContain(EMAIL_RULE);
+      expect(agents).not.toContain(EMAIL_PARAPHRASE);
     }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
   );
 });
