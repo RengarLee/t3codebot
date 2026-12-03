@@ -12,6 +12,12 @@ import { resolveBotStoragePaths } from "./storage.ts";
 export const isLiveSessionStatus = (status: string | null | undefined) =>
   ["preparing", "queued", "starting", "running", "waiting"].includes(status ?? "idle");
 
+const isWorkTicket = (
+  thread: { readonly threadId: string; readonly title: string },
+  crossProject: boolean,
+  hidden: ReadonlySet<string>,
+) => !hidden.has(thread.threadId) && (crossProject || !maintenanceKind(thread.title));
+
 export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (deps: BotHomeDeps) {
   const home = yield* deps.store.getHome(MAIN_BOT_ID);
   if (home?.projectId == null) return [];
@@ -22,8 +28,7 @@ export const readOpenBotSessions = Effect.fn("bot.readOpenSessions")(function* (
   return threads.filter(
     (thread) =>
       thread.threadId !== home.homeThreadId &&
-      !hidden.has(thread.threadId) &&
-      (crossSet.has(thread.threadId) || !maintenanceKind(thread.title)),
+      isWorkTicket(thread, crossSet.has(thread.threadId), hidden),
   );
 });
 
@@ -57,6 +62,26 @@ export const resolveBotSession = Effect.fn("bot.resolveBotSession")(function* (
 });
 
 export type BotSession = NonNullable<Effect.Success<ReturnType<typeof resolveBotSession>>>;
+
+export const canControlHomeTicket = Effect.fn("bot.canControlHomeTicket")(function* (
+  deps: BotHomeDeps,
+  threadId: string,
+  action: "stop" | "settle",
+) {
+  const session = yield* resolveBotSession(deps, threadId);
+  if (session?.ownerId !== MAIN_BOT_ID) return false;
+  if (session.thread.settledAt != null) {
+    return (
+      action === "settle" &&
+      isWorkTicket(
+        session.thread,
+        session.crossProject,
+        yield* deps.store.activity.hiddenTickets([threadId]),
+      )
+    );
+  }
+  return (yield* readOpenBotSessions(deps)).some((ticket) => ticket.threadId === threadId);
+});
 
 export const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (deps: BotHomeDeps) {
   const threads = yield* readOpenBotSessions(deps);

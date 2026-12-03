@@ -1,6 +1,9 @@
+import * as Option from "effect/Option";
+import { decodeHomeStop, HOME_INTERRUPT_TOOL } from "./banGuard.ts";
 import type { BotBan } from "./db.ts";
 
 export interface BotToolCall {
+  readonly inHome?: boolean;
   readonly toolName: string;
   readonly input: unknown;
 }
@@ -55,7 +58,10 @@ function shellAccess(command: unknown): ToolAccess {
   return request ? website(request[1], "unknown") : unknown;
 }
 
-function accessOf({ toolName, input }: BotToolCall, projectId?: string): ToolAccess {
+function accessOf({ toolName, input, inHome }: BotToolCall, projectId?: string): ToolAccess {
+  if (inHome && toolName === HOME_INTERRUPT_TOOL && Option.isSome(decodeHomeStop(input))) {
+    return local;
+  }
   if (
     [
       "StructuredOutput",
