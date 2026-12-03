@@ -1,18 +1,32 @@
 import {
   AuthSessionId,
+  ChatAttachmentId,
   ClaudeSettings,
+  CommandId,
+  ComposerContextId,
   EnvironmentId,
   EventId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
   ThreadId,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { BotStore, openBotStore } from "@t3tools/bot/server/db";
+import type { ProviderAdapterV2, ProviderAdapterV2TurnInput } from "@t3tools/provider-core/server/ProviderAdapter";
+import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 
@@ -20,8 +34,21 @@ import { ServerAuthMissingCredentialError } from "./auth/EnvironmentAuth.ts";
 import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
 import {
   claudeMcpQueryOverrides,
+  ClaudeProviderCapabilitiesV2,
   makeClaudeQueryOptions,
 } from "./orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { OrchestrationEffectWorkerV2 } from "./orchestration-v2/EffectWorker.ts";
+import { EffectOutboxV2 } from "./orchestration-v2/EffectOutbox.ts";
+import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
+import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
+import { layerFromAdapters } from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import { layerWithRegistry } from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
+import { ThreadManagementService } from "./orchestration-v2/ThreadManagementService.ts";
+import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
+import * as ServerConfig from "./config.ts";
+import * as DocumentText from "./provider/DocumentText.ts";
+import * as ServerSettings from "./serverSettings.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
   makeBotRequestAuthorizer,
@@ -46,6 +73,121 @@ const message = (fields: Record<string, unknown>) =>
   }) as unknown as OrchestrationV2ConversationMessage;
 
 describe("bot host adapter", () => {
+  it.effect.each(["claudeAgent", "codex"] as const)(
+    "direct Home dispatch starts a fresh %s conversation with the original message and provider-only history",
+    (name) =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make(name);
+        const instanceId = ProviderInstanceId.make(name);
+        const capabilities = name === "codex" ? CodexProviderCapabilitiesV2 : ClaudeProviderCapabilitiesV2;
+        const requests: ProviderAdapterV2TurnInput[] = [];
+        let nativeThreads = 0;
+        const adapter: ProviderAdapterV2["Service"] = {
+          driver,
+          instanceId,
+          getCapabilities: () => Effect.succeed(capabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: ({ providerSessionId, runtimePolicy }) => Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            return {
+              driver, instanceId, providerSessionId,
+              providerSession: {
+                id: providerSessionId, driver, providerInstanceId: instanceId, capabilities,
+                status: "ready", createdAt: now, updatedAt: now, cwd: runtimePolicy.cwd ?? "", model: "test", lastError: null,
+              },
+              events: Stream.never,
+              ensureThread: ({ existingProviderThread }) => Effect.succeed({
+                ...existingProviderThread!,
+                nativeThreadRef: { driver, nativeId: `native-${++nativeThreads}`, strength: "strong" },
+              }),
+              resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+              startTurn: (request) => Effect.sync(() => { requests.push(request); }),
+              steerTurn: () => Effect.die("unexpected steer"),
+              interruptTurn: () => Effect.void,
+              respondToRuntimeRequest: () => Effect.die("unexpected request"),
+              readThreadSnapshot: () => Effect.die("unexpected snapshot"),
+              forkThread: () => Effect.die("unexpected fork"),
+              rollbackThread: () => Effect.die("unexpected rollback"),
+            };
+          }),
+        };
+        const store = yield* openBotStore(":memory:");
+        const projectId = ProjectId.make("bot-project");
+        const threadId = ThreadId.make("bound-home");
+        yield* store.upsertHome("fixture-bot", { homeThreadId: threadId, projectId });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* OrchestratorV2;
+          const worker = yield* OrchestrationEffectWorkerV2;
+          const sink = yield* EventSinkV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create", commandId: CommandId.make("create"), threadId, projectId,
+            title: "A renamed Home", createdBy: "user", creationSource: "web",
+            runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null,
+            modelSelection: { instanceId, model: "test" },
+          });
+          const intake = (command: OrchestrationV2Command) => ThreadMessageIntake
+            .dispatchCommand(command, { managesProviders: true })
+            .pipe(Effect.provide(Layer.mock(ThreadManagementService)({ dispatch: orchestrator.dispatch })));
+          const before = {
+            type: "message.dispatch", threadId, commandId: CommandId.make("first-send"),
+            messageId: MessageId.make("first-words"), createdBy: "user", creationSource: "web",
+            deliveryIntent: "auto", dispatchMode: { type: "start_immediately" }, attachments: [], text: "Bonjour, gardez mes mots.",
+          } as const;
+          yield* intake(before);
+          yield* worker.drain();
+          expect(requests, JSON.stringify(yield* (yield* EffectOutboxV2).listByCommandId(before.commandId))).toHaveLength(1);
+          const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          const now = yield* DateTime.now;
+          yield* sink.write({ events: [{
+            type: "run.updated", id: EventId.make("first-completed"), threadId, runId: first.id,
+            occurredAt: now, payload: { ...first, status: "completed", completedAt: now },
+          }] });
+          yield* TestClock.adjust("31 minutes");
+          const record = {
+            version: 1, contextId: ComposerContextId.make("terminal-result"), kind: "terminal",
+            label: "Terminal", terminalId: "main", terminalLabel: "Terminal", lineStart: 1,
+            lineEnd: 1, text: "check completed",
+          } as const;
+          const after = {
+            ...before, commandId: CommandId.make("direct-send"), messageId: MessageId.make("direct-words"),
+            creationSource: name === "codex" ? "mobile" : "web",
+            text: `What did I say? ${formatComposerContextReference(record)}`,
+            context: { version: 1, records: [record] },
+            attachments: [{ id: ChatAttachmentId.make("home-image"), type: "image", name: "note.png", mimeType: "image/png", sizeBytes: 3 }],
+          } as const;
+          const accepted = yield* intake(after);
+          expect(accepted.storedEvents.find((item) => item.event.type === "message.updated")?.commandId).toBe(after.commandId);
+          expect((yield* intake(after)).replayed).toBe(true);
+          yield* worker.drain();
+          expect(requests).toHaveLength(2);
+          const [oldTurn, newTurn] = requests as [ProviderAdapterV2TurnInput, ProviderAdapterV2TurnInput];
+          expect(newTurn.threadId).toBe(threadId);
+          expect(newTurn.providerThread.id).not.toBe(oldTurn.providerThread.id);
+          expect(newTurn.providerThread.nativeThreadRef?.nativeId).toBe("native-2");
+          if (name === "claudeAgent") expect(newTurn.providerThread.providerSessionId).not.toBe(oldTurn.providerThread.providerSessionId);
+          expect(newTurn.message).toMatchObject({
+            messageId: after.messageId, createdBy: after.createdBy, creationSource: after.creationSource, attachments: after.attachments,
+          });
+          expect(newTurn.message.text.slice(0, newTurn.inlineContextLength)).toContain(JSON.stringify({ role: "user", text: before.text }));
+          expect(newTurn.message.text.slice(newTurn.inlineContextLength)).toContain("What did I say?");
+          expect(newTurn.message.text).toContain(record.text);
+          const { messages, runs } = yield* orchestrator.getThreadProjection(threadId);
+          expect(runs).toHaveLength(2);
+          expect(messages.filter(({ id }) => id === after.messageId)).toMatchObject([{
+            id: after.messageId, text: after.text, attachments: after.attachments, context: after.context,
+            createdBy: after.createdBy, creationSource: after.creationSource,
+          }]);
+        }).pipe(
+          Effect.provide(layerWithRegistry(
+            { name: `home-direct-${name}` }, layerFromAdapters([adapter]), { runEffectWorker: false },
+          )),
+          Effect.provideService(BotStore, store),
+        );
+      }).pipe(Effect.provide(Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "home-direct-" }),
+        DocumentText.layer, ServerSettings.layerTest(),
+      ).pipe(Layer.provideMerge(NodeServices.layer)))),
+  );
   it("loads the scoped T3 tool list before the first Bot Home prompt", () => {
     const input = {
       mcpSession: {
