@@ -4,17 +4,21 @@ import {
   BotSessionMap,
   type BotSessionControlProps,
 } from "@t3tools/bot/web/BotSessionsPanel";
-import { fetchBotSessions } from "@t3tools/bot/web/apiClient";
+import { fetchBotActivityDay, fetchBotSessions } from "@t3tools/bot/web/apiClient";
+import { MAIN_BOT_ID, type BotActivityDayRun } from "@t3tools/bot/contracts";
 import { getBotClientPreferences, resetBotClientPreferences } from "@t3tools/bot/web/preferences";
 import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { commands, userEvent } from "vite-plus/test/browser";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { act, render } from "../../../test/render";
 import "~/index.css";
 
-vi.mock(import("@t3tools/bot/web/apiClient"), () => ({ fetchBotSessions: vi.fn() }));
+vi.mock(import("@t3tools/bot/web/apiClient"), () => ({
+  fetchBotSessions: vi.fn(),
+  fetchBotActivityDay: vi.fn(),
+}));
 
 function Control({ label, onClick, disabled }: BotSessionControlProps) {
   return (
@@ -23,6 +27,151 @@ function Control({ label, onClick, disabled }: BotSessionControlProps) {
     </button>
   );
 }
+
+it("scrubs a paged local day, opens the exact conversation, and restores its position and zoom", async () => {
+  const list = vi
+    .mocked(fetchBotSessions)
+    .mockReset()
+    .mockResolvedValue({ sessions: [], hasMore: false });
+  const fetchDay = vi.mocked(fetchBotActivityDay).mockReset();
+  const at = (hour: number) => new Date(2024, 0, 12, hour).toISOString();
+  const root: BotActivityDayRun = {
+    runId: "root",
+    title: "Build",
+    threadId: ThreadId.make("build"),
+    parentThreadId: null,
+    ordinal: 1,
+    requestedAt: at(-2),
+    startedAt: at(1),
+    workStartedAt: null,
+    completedAt: at(13),
+    status: "completed",
+    waits: [{ kind: "approval", startAt: at(11), endAt: at(13) }],
+    waitsTruncated: false,
+    threadDeleted: false,
+  };
+  const child: BotActivityDayRun = {
+    ...root,
+    runId: "child",
+    title: "Review",
+    threadId: ThreadId.make("review"),
+    parentThreadId: root.threadId,
+    waits: [],
+  };
+  const deleted = {
+    ...root,
+    runId: "deleted",
+    title: "Old task",
+    threadId: ThreadId.make("old"),
+    threadDeleted: true,
+    waitsTruncated: true,
+  };
+  const cursor = { requestedAt: child.requestedAt, runId: child.runId };
+  let firstError = true;
+  let moreError = true;
+  fetchDay.mockImplementation(async (input) => {
+    if (input.startAt !== at(0)) return { runs: [], nextCursor: null };
+    if (!input.cursor && firstError) {
+      firstError = false;
+      throw new Error("offline");
+    }
+    if (input.cursor && moreError) {
+      moreError = false;
+      throw new Error("offline");
+    }
+    return input.cursor
+      ? { runs: [deleted], nextCursor: null }
+      : { runs: [root, child], nextCursor: cursor };
+  });
+  const endpoint = "https://day.example";
+  const show = (revision: string) => (
+    <div style={{ width: 320, height: 600 }} className="flex flex-col">
+      <BotActivityPanel
+        homeThreadId={ThreadId.make("day-home")}
+        httpBaseUrl={endpoint}
+        locale="en"
+        revision={revision}
+        Control={Control}
+        botName={() => "Bot"}
+        renderStatus={() => null}
+        resolveThread={(s) => s}
+        renderConversation={({ id }) => <div data-testid="open-thread">{id}</div>}
+      />
+    </div>
+  );
+  await using screen = await render(show("initial"));
+  await expect
+    .element(screen.getByRole("button", { name: "List", exact: true }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(fetchDay).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(list).toHaveBeenCalled());
+  await screen.getByRole("button", { name: "Day", exact: true }).click();
+  await expect.element(screen.getByText("No runs on this day.")).toBeVisible();
+  await screen.getByLabelText("Activity date").fill("2024-01-12");
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  await screen.getByRole("button", { name: "Retry" }).click();
+  await expect.element(screen.getByText("Showing part of this day.")).toBeVisible();
+  expect(fetchDay).toHaveBeenLastCalledWith(
+    { botId: MAIN_BOT_ID, startAt: at(0), endAt: at(24) },
+    { httpBaseUrl: endpoint, signal: expect.any(AbortSignal) },
+  );
+  const snapshot = screen.getByRole("region", { name: /^Activity at/ });
+  await expect
+    .element(snapshot.getByRole("button", { name: /Build · Run 1 Awaiting approval/ }))
+    .toBeVisible();
+  await expect
+    .element(snapshot.getByRole("button", { name: /Review · Run 1 Run interval/ }))
+    .toBeVisible();
+  const expand = screen.getByRole("button", { name: "Build", exact: true });
+  const lane = screen.getByRole("button", { name: /^Review · Run 1 ·/ });
+  await expand.click();
+  await expect.element(lane).not.toBeInTheDocument();
+  await expand.click();
+  await expect.element(lane).toBeVisible();
+  const issued = fetchDay.mock.calls.length;
+  const zoom = screen.getByRole("combobox", { name: "Time range" });
+  await zoom.selectOptions("1");
+  const slider = screen.getByRole("slider");
+  await act(() => slider.element().focus());
+  await userEvent.keyboard("{Home}{ArrowRight}");
+  const position = String(Date.parse(at(12)) - 29 * 60_000);
+  await expect.element(slider).toHaveValue(position);
+  expect(fetchDay).toHaveBeenCalledTimes(issued);
+  await lane.click();
+  await expect.element(screen.getByTestId("open-thread")).toHaveTextContent("review");
+  await screen.getByRole("button", { name: "Back to activity" }).click();
+  await expect.element(slider).toHaveValue(position);
+  await expect.element(zoom).toHaveValue("1");
+  await expect.element(screen.getByLabelText("Activity date")).toHaveValue("2024-01-12");
+  const beforeDrag = fetchDay.mock.calls.length;
+  await lane.hover({ position: { x: 12, y: 10 } });
+  await commands.pointerDown();
+  try {
+    await lane.hover({ position: { x: 100, y: 10 } });
+  } finally {
+    await commands.pointerUp();
+  }
+  await expect.element(slider).not.toHaveValue(position);
+  expect(fetchDay).toHaveBeenCalledTimes(beforeDrag);
+  await screen.getByRole("button", { name: "Load more runs" }).click();
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  await screen.getByRole("button", { name: "Retry" }).click();
+  await expect.element(screen.getByText("Showing part of this day.")).not.toBeInTheDocument();
+  expect(fetchDay.mock.calls.at(-1)?.[0].cursor).toEqual(cursor);
+  await screen.getByRole("button", { name: /^Old task · Run 1 ·/ }).click();
+  await expect.element(screen.getByText("Conversation deleted")).toBeVisible();
+  await expect.element(screen.getByTestId("open-thread")).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Back to activity" }).click();
+  await expect.element(lane).toBeVisible();
+  const beforeRefresh = fetchDay.mock.calls.length;
+  await screen.rerender(show("reconnected"));
+  await vi.waitFor(() => expect(fetchDay).toHaveBeenCalledTimes(beforeRefresh + 1));
+  expect(list).toHaveBeenCalledTimes(1);
+  const panel = screen.getByTestId("bot-activity-day").element();
+  expect(panel.scrollWidth).toBeLessThanOrEqual(320);
+  await screen.getByRole("button", { name: "List", exact: true }).click();
+  await expect.element(screen.getByTestId("bot-sessions")).toBeVisible();
+});
 
 it("anchors the activity timeline, restores history on return, and switches graph selection", async () => {
   resetBotClientPreferences();

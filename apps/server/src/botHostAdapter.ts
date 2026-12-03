@@ -224,9 +224,13 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
   return { rows: rows.slice(0, 40), hasMore: rows.length > 40 };
 });
 
-const decodeDayWaits = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(BotActivityDayWaitSchema)));
+const decodeDayWaits = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(BotActivityDayWaitSchema)),
+);
 
-export const makeReadActivityDayEvidence = (sql: SqlClient.SqlClient): NonNullable<BotHostOrchestrationShape["readActivityDayEvidence"]> =>
+export const makeReadActivityDayEvidence = (
+  sql: SqlClient.SqlClient,
+): NonNullable<BotHostOrchestrationShape["readActivityDayEvidence"]> =>
   Effect.fn("botHostAdapter.readActivityDayEvidence")(function* ({ runIds, startAt, endAt }) {
     const rows = yield* sql<{
       runId: string;
@@ -266,7 +270,8 @@ export const makeReadActivityDayEvidence = (sql: SqlClient.SqlClient): NonNullab
     return yield* Effect.forEach(rows, ({ waits: encodedWaits, ...run }) =>
       decodeDayWaits(encodedWaits).pipe(
         Effect.map((waits) => ({
-          ...run, waits: waits.slice(0, BOT_ACTIVITY_DAY_WAIT_LIMIT),
+          ...run,
+          waits: waits.slice(0, BOT_ACTIVITY_DAY_WAIT_LIMIT),
           waitsTruncated: waits.length > BOT_ACTIVITY_DAY_WAIT_LIMIT,
         })),
         Effect.mapError((cause) => toHostError("readActivityDayEvidence", cause)),

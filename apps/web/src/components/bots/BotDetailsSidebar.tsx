@@ -1,5 +1,6 @@
 import { BotActivityPanel, type BotSessionControlProps } from "@t3tools/bot/web/BotSessionsPanel";
-import { useBotList } from "@t3tools/bot/web/botList";
+import { useBotList, useBotTickets } from "@t3tools/bot/web/botList";
+import { useAtomValue } from "@effect/atom-react";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { MAIN_BOT_ID } from "@t3tools/bot/contracts";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -13,24 +14,41 @@ import {
 } from "@t3tools/contracts";
 import { ArrowLeftIcon, ArrowRightIcon, MinusIcon, PlusIcon, MaximizeIcon } from "lucide-react";
 import { useSyncExternalStore } from "react";
+import { environmentCatalog } from "../../connection/catalog";
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { cn } from "../../lib/utils";
 import type { SideChatParentPanel } from "../../lib/sideChatPane";
 import { useThreadShellsForProjectRefs } from "../../state/entities";
 import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
-import { resolveSidebarRowStatus, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import {
+  resolveSidebarRowStatus,
+  resolveThreadLastVisitedAt,
+  useRetainedValue,
+} from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import SideThreadPane from "../chat/SideThreadPane";
 
-export function BotDetailsSidebar({
-  threadRef,
-  parentPanel,
-}: {
+interface SidebarProps {
   readonly threadRef: ScopedThreadRef;
   readonly parentPanel: SideChatParentPanel;
-}) {
-  const { mainBot, liveById, sessionProps } = useBotSessionView(threadRef.environmentId);
+}
+
+export function BotDetailsSidebar(props: SidebarProps) {
+  const { environmentId } = props.threadRef;
+  const httpBaseUrl = useRetainedValue(environmentId, useEnvironmentHttpBaseUrl(environmentId));
+  return httpBaseUrl === null ? null : <ConnectedBotSidebar {...props} httpBaseUrl={httpBaseUrl} />;
+}
+
+function ConnectedBotSidebar({
+  threadRef,
+  parentPanel,
+  httpBaseUrl,
+}: SidebarProps & { httpBaseUrl: string }) {
+  const { mainBot, liveById, sessionProps } = useBotSessionView(
+    threadRef.environmentId,
+    httpBaseUrl,
+  );
   if (!mainBot?.homeThreadId) return null;
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="bot-details-sidebar">
@@ -52,23 +70,36 @@ export function BotDetailsSidebar({
   );
 }
 
-function useBotSessionView(environmentId: EnvironmentId) {
+function useBotSessionView(environmentId: EnvironmentId, httpBaseUrl: string) {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
-  const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const bots = useBotList(httpBaseUrl);
+  const { projects, receipts } = useBotTickets(httpBaseUrl);
+  const generation = useAtomValue(environmentCatalog.sessionGenerationAtom(environmentId));
   const mainBot = bots.find((candidate) => candidate.id === MAIN_BOT_ID);
   const visits = useUiStateStore((state) => state.threadLastVisitedAtById);
-  const projectRefs = bots.flatMap((candidate) =>
-    candidate.projectId === null
-      ? []
-      : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
-  );
-  const live = useThreadShellsForProjectRefs(projectRefs);
+  const botProjects = new Set(bots.flatMap((candidate) => candidate.projectId ?? []));
+  const projectIds = new Set([...botProjects, ...(projects?.values() ?? [])]);
+  const live = useThreadShellsForProjectRefs(
+    [...projectIds].map((id) => ({ environmentId, projectId: ProjectId.make(id) })),
+  ).filter((thread) => botProjects.has(thread.projectId) || projects?.has(thread.id));
   const liveById = new Map(live.map((thread) => [thread.id, thread]));
   const revision = live
     .map((thread) => `${thread.id}:${thread.title}`)
     .sort()
     .join("|");
+  const dayRevision = JSON.stringify([
+    generation,
+    live.map(({ id, title, source }) => [
+      id,
+      title,
+      source.latestRunId,
+      source.activeRunId,
+      source.status,
+      source.activityRunStatus,
+      source.pendingRuntimeRequest?.id,
+    ]),
+    [...receipts.values()].map(({ threadId, updatedAt }) => [threadId, updatedAt]),
+  ]);
   const t = createBotTranslator(locale);
   const renderStatus = (source: OrchestrationV2ThreadShell) => {
     const thread = liveById.get(source.id) ?? scopeThreadShell(environmentId, source);
@@ -101,6 +132,7 @@ function useBotSessionView(environmentId: EnvironmentId) {
       httpBaseUrl,
       locale,
       revision,
+      dayRevision,
       botName: (thread: OrchestrationV2ThreadShell) =>
         bots.find((candidate) => candidate.projectId === thread.projectId)?.name ?? "",
       renderStatus,

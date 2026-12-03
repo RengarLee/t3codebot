@@ -21,6 +21,9 @@ import {
   BOT_MEMORY_TALLY_ROUTE,
   BotMemoryTallyResponseSchema,
   BOT_MEMORY_ROUTE,
+  BOT_ACTIVITY_DAY_ROUTE,
+  BotActivityDayPageSchema,
+  type BotActivityDayRequest,
   BOT_SESSIONS_ROUTE,
   BOT_SESSION_RECEIPTS_ROUTE,
   BOT_TICKETS_STREAM_ROUTE,
@@ -127,6 +130,21 @@ function botHttpLayer(httpBaseUrl: string | null | undefined) {
 function buildBotUrl(route: string, httpBaseUrl?: string | null): string {
   const base = httpBaseUrl?.trim().replace(/\/+$/, "");
   return base ? `${base}${route}` : route;
+}
+
+export function fetchBotActivityDay(input: BotActivityDayRequest, options: BotApiClientOptions) {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const request = yield* HttpClientRequest.post(
+        buildBotUrl(BOT_ACTIVITY_DAY_ROUTE, options.httpBaseUrl),
+      ).pipe(HttpClientRequest.bodyJson(input));
+      const response = yield* HttpClient.execute(request).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+      );
+      return yield* HttpClientResponse.schemaBodyJson(BotActivityDayPageSchema)(response);
+    }).pipe(Effect.provide(botHttpLayer(options.httpBaseUrl))),
+    { signal: options.signal },
+  );
 }
 
 export function fetchBotSessions(input: BotSessionsRequest, options?: BotApiClientOptions) {

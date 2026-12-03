@@ -437,9 +437,15 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_ACTIVITY_DAY_ROUTE,
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
-        const input = yield* request.json.pipe(Effect.flatMap(decodeActivityDayRequest), Effect.option);
+        const input = yield* request.json.pipe(
+          Effect.flatMap(decodeActivityDayRequest),
+          Effect.option,
+        );
         if (input._tag === "None") return jsonError("Invalid activity day query.");
-        const page = yield* store.activity.day(input.value, host.orchestration?.readActivityDayEvidence);
+        const page = yield* store.activity.day(
+          input.value,
+          host.orchestration?.readActivityDayEvidence,
+        );
         return jsonOk(yield* encodeActivityDayPage(page));
       }).pipe(
         Effect.catchTags({
