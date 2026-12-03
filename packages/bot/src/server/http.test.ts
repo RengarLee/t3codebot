@@ -338,6 +338,15 @@ describe("bot server module", () => {
       });
       open = pending;
       clarification.answer = "选第一个";
+      for (const option of ["选", "选项 1 是"]) {
+        clarification.question = `两个工单都在等你选，你要的是哪一个？请回复编号：\n\n1. [工具](t3-thread://v1/tool-ticket)：${option} Trello\n2. [旅行](t3-thread://v1/trip-ticket)：${option} 苏州`;
+        expect(
+          yield* hook("mcp__t3-code__t3_thread_send", {
+            threadId: "tool-ticket",
+            message: "选第一个",
+          }),
+        ).toEqual({});
+      }
       clarification.question =
         '两个工单都在等你选，"第一个"可能指哪个，请告诉我编号：\n\n1. [旅行](t3-thread://v1/trip-ticket)（选杭州）\n2. [工具](t3-thread://v1/tool-ticket)（选 Trello）';
       const annotated = { threadId: "trip-ticket", message: "选第一个" };

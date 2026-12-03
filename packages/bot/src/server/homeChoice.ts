@@ -54,9 +54,9 @@ function numberedTicketLinks(question: string) {
   if (rows.length < 2) return null;
   const links: string[] = [];
   for (const row of rows) {
-    const entry = row.replace(/\s*(?:（[\p{L}\p{N} -]{1,60}）|\([\p{L}\p{N} -]{1,60}\))$/u, "");
-    const match = /^(\d+)\. (\[[^\]]+\]\(t3-thread:\/\/v1\/[^\s)]+\))$/u.exec(entry);
+    const match = /^(\d+)\. (\[[^\]]+\]\(t3-thread:\/\/v1\/[^\s)]+\))(.*)$/u.exec(row);
     if (!match || Number(match[1]) !== links.length + 1 || links.includes(match[2]!)) return null;
+    if (/\]\(|t3-thread:\/\//iu.test(match[3]!)) return null;
     links.push(match[2]!);
   }
   return links;
