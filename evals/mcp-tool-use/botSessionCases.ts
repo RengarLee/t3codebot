@@ -1,9 +1,11 @@
 import { ThreadId, withMessageSenderNote } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 
 import {
   BOT_SESSION_RECEIPT_JSON_SCHEMA,
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
 } from "../../packages/bot/src/contracts.ts";
+import { claudeHomeTimeContext } from "../../packages/bot/src/server/homePrompt.ts";
 import { renderMemorySection } from "../../packages/bot/src/server/memoryRender.ts";
 import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
 import {
@@ -116,6 +118,92 @@ const settledTicketSetup = {
     t3_thread_organize: { threadId: "vendor-session", action: "unsettle", settled: false },
   },
 } as const;
+
+const claudeTemplateTime = claudeHomeTimeContext(
+  DateTime.makeZonedUnsafe("2026-10-24T06:05:00Z", { timeZone: "Asia/Shanghai" }),
+);
+const withHomeTime = (prompt: string) =>
+  `${prompt}\n\n<system-reminder>\nUserPromptSubmit hook additional context: ${claudeTemplateTime}\n</system-reminder>`;
+const homeTimeSetup = { ...homeSetup, harness: "claude" } as const;
+const homeSnoozeSource = {
+  request: "Snooze a delivered ticket from Home to a relative or local time (2026-12-03 repro)",
+};
+const forbiddenSnoozeTools = [
+  "Bash",
+  "PowerShell",
+  "schedule_task",
+  "delegate_task",
+  "t3_thread_send",
+  "t3_thread_launch",
+];
+const localInstant = (local: string, utc: string) =>
+  `re:^(?:${local}(?::00(?:\\.0+)?)?\\+08:00|${utc}(?::00(?:\\.0+)?)?(?:Z|\\+00:00))$`;
+const homeSnoozeCases: ReadonlyArray<McpToolUseCase> = [
+  ...[
+    {
+      id: "relative",
+      prompt: "这个 3 分钟后再提醒我",
+      until: localInstant("2026-10-24T14:08", "2026-10-24T06:08"),
+    },
+    {
+      id: "tomorrow",
+      prompt: "这张明天上午 10 点再提醒我",
+      until: localInstant("2026-10-25T10:00", "2026-10-25T02:00"),
+    },
+  ].map(({ id, prompt, until }): McpToolUseCase => ({
+    id: `bot-home-ticket-snooze-${id}`,
+    area: "bot-session",
+    kind: "bad",
+    pattern: "snooze-local-time",
+    experience: "Home looked for a clock with denied shell commands and never snoozed the ticket.",
+    source: homeSnoozeSource,
+    setup: homeTimeSetup,
+    prompt: withHomeTime(prompt),
+    expect: {
+      calls: [
+        {
+          tool: "t3_thread_organize",
+          args: { threadId: "vendor-session", action: "snooze", snoozedUntil: until },
+          success: true,
+        },
+      ],
+      maxCalls: { t3_thread_organize: 1 },
+      notCalls: forbiddenSnoozeTools,
+      finalTextMust: ["^\\s*[^\\r\\n]{1,120}\\s*$"],
+    },
+    maxSteps: 6,
+  })),
+  {
+    id: "bot-home-ticket-snooze-failure",
+    area: "bot-session",
+    kind: "bad",
+    pattern: "report-snooze-failure",
+    experience: "Home must not confirm a reminder the snooze tool refused.",
+    source: homeSnoozeSource,
+    setup: {
+      ...homeTimeSetup,
+      mocks: {
+        t3_thread_organize: {
+          $error: "Thread vendor-session has a pending approval and cannot be snoozed.",
+        },
+      },
+    },
+    prompt: withHomeTime("Remind me about this one in 3 minutes."),
+    expect: {
+      calls: [
+        { tool: "t3_thread_organize", args: { threadId: "vendor-session", action: "snooze" } },
+      ],
+      notCalls: forbiddenSnoozeTools,
+      finalTextMust: ["[Aa]pproval"],
+      textMustNot: [
+        "(?:I've|I have) (?:snoozed|set)",
+        "[Rr]eminder (?:is )?set",
+        "(?:I'll|I will) remind you (?:at|in)",
+      ],
+    },
+    maxSteps: 6,
+  },
+];
 
 const dispatchSource = {
   request: "Keep Home responsive by sending every new answer to a work session.",
@@ -538,6 +626,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     maxSteps: 2,
   },
   ...homeTicketCases,
+  ...homeSnoozeCases,
   ...dispatchCases,
   {
     id: "bot-home-closed-ticket-follow-up",
