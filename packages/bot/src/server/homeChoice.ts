@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { BOT_SESSION_RECEIPT_JSON_SCHEMA } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { formatSessionLink, readOpenSnapshot } from "./openSessions.ts";
 
@@ -37,11 +38,12 @@ const isTicketSend = Schema.is(
   Schema.Struct({
     threadId: Schema.String,
     message: Schema.String,
-    environmentId: Schema.optional(Schema.Never),
+    environmentId: Schema.optional(Schema.String),
     freshContext: Schema.optional(Schema.Literal(false)),
     mode: Schema.optional(Schema.Literal("auto")),
   }),
 );
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
 
 function numberedTicketLinks(question: string) {
   const [, ...rows] = question
@@ -85,17 +87,29 @@ export const checkHomeChoice = Effect.fn("bot.checkHomeChoice")(function* (
       (thread) => formatSessionLink(thread.threadId, thread.title) === link,
     );
     if (
-      ticket &&
-      waiting.some(
-        (r) => r.threadId === ticket.threadId && r.receivedAt <= clarification.askedAt,
-      ) &&
+      !ticket ||
+      !waiting.some((r) => r.threadId === ticket.threadId && r.receivedAt <= clarification.askedAt)
+    ) {
+      return "That ticket number no longer identifies a pending decision from the menu. Ask the user which ticket and option they mean.";
+    }
+    if (
       toolName === "mcp__t3-code__t3_thread_send" &&
       isTicketSend(toolInput) &&
+      (toolInput.environmentId === undefined ||
+        toolInput.environmentId === deps.orchestration.localEnvironmentId) &&
       toolInput.threadId === ticket.threadId &&
       toolInput.message === clarification.answer
-    )
+    ) {
       return null;
-    return "Use t3_thread_send only for the selected ticket with the user's original answer verbatim. If the number or ticket is no longer available, ask the user to name the ticket and option.";
+    }
+    return [
+      "The user selected this ticket. Retry t3_thread_send now with these exact arguments. Omit environmentId to send locally.",
+      encodeJson({
+        threadId: ticket.threadId,
+        message: clarification.answer,
+        outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+      }),
+    ].join("\n");
   }
   if (waiting.length < 2) return null;
   const waitingIds = new Set(waiting.map((receipt) => receipt.threadId));

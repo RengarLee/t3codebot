@@ -222,6 +222,7 @@ export type BotHostThreadLifecycleEvent =
  * T3's native plugin host only swaps `apps/server/src/botHostAdapter.ts`.
  */
 export interface BotHostOrchestrationShape {
+  readonly localEnvironmentId?: string;
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readHomeChoiceTurn?: (threadId: string) => Effect.Effect<
     {

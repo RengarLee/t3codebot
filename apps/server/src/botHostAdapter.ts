@@ -58,6 +58,7 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { SessionStore } from "./auth/SessionStore.ts";
 import * as ServerConfig from "./config.ts";
+import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as OrchestratorV2 from "./orchestration-v2/Orchestrator.ts";
 import { EventSinkV2 } from "./orchestration-v2/EventSink.ts";
@@ -560,6 +561,7 @@ const layerBotServerHostLive = Layer.effect(
   BotServerHost,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
     const events = yield* EventSinkV2;
@@ -593,6 +595,7 @@ const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
+      localEnvironmentId: yield* environment.getEnvironmentId,
       isThreadBusy: Effect.fn("botHostAdapter.isThreadBusy")(function* (threadId) {
         const shell = yield* projections
           .getThreadShell(ThreadId.make(threadId))

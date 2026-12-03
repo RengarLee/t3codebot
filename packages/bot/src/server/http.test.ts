@@ -331,7 +331,10 @@ describe("bot server module", () => {
       expect(
         yield* hook("mcp__t3-code__t3_thread_send", { ...chosen, threadId: "tool-ticket" }),
       ).toMatchObject({
-        hookSpecificOutput: { permissionDecision: "deny" },
+        hookSpecificOutput: {
+          permissionDecision: "deny",
+          permissionDecisionReason: expect.stringContaining("Ask the user"),
+        },
       });
       open = pending;
       clarification.answer = "选第一个";
