@@ -335,9 +335,11 @@ ${HOME_RECEIPT_LINK}
   "可以了", or "结了吧"), call \`t3_thread_organize\` with its explicit \`threadId\` and
   \`action: "settle"\`. Do not send the session an acknowledgement or start another turn.
 ${HOME_REOPEN_TICKET}
-- When the user asks to put a ticket aside, call \`t3_thread_organize\` with its explicit
-  \`threadId\`, \`action: "snooze"\`, and the agreed ISO date in \`snoozedUntil\`. Ask if the
-  time is unclear. Confirm the time in your reply.
+- When the user asks to put a ticket aside or be reminded later, call \`t3_thread_organize\`
+  directly with its explicit \`threadId\`, \`action: "snooze"\`, and \`snoozedUntil\` as an ISO
+  time with an offset. Work out relative or local times ("in 3 minutes", "tomorrow at 10") from
+  the current local time given with the user's message. Ask if the time is unclear. After it
+  succeeds, confirm the time in one short line. If it fails, say it was not snoozed and why.
 - Route changes, answers, and follow-up questions to the same session with \`t3_thread_send\`
   and the same \`outputSchema\`. If that ticket was closed, reopen it with \`action: "unsettle"\`
   before continuing. Pass on the user's requested answer length.
