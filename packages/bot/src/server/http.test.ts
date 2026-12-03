@@ -208,6 +208,30 @@ describe("bot server module", () => {
       const threadId = "home-thread";
       yield* store.upsertHome(MAIN_BOT_ID, { projectId, homeThreadId: threadId });
 
+      const pending = ["tool-ticket", "trip-ticket"].map((id) => ({
+        threadId: id,
+        title: id,
+        projectId,
+        updatedAt: "2026-12-03T07:46:00.000Z",
+        snoozedUntil: null,
+        runId: `run:${id}`,
+        requestedAt: "2026-12-03T07:45:00.000Z",
+        runStatus: "completed",
+      }));
+      let open = pending;
+      let activeUserText: string | null = null;
+      const homeReads = {
+        readOpenSessions: () => Effect.sync(() => open),
+        readActiveUserText: () => Effect.sync(() => activeUserText),
+      };
+      for (const ticket of pending) {
+        yield* store.upsertSessionReceipt(
+          MAIN_BOT_ID,
+          ticket.threadId,
+          { status: "needs_decision", outcome: "Choose an option.", artifacts: [] },
+          ticket.runId,
+        );
+      }
       const registry = makeBotToolGuardRegistry("strict");
       const routes = botHttpRoutesLayer.pipe(
         Layer.provide(
@@ -219,7 +243,7 @@ describe("bot server module", () => {
             postNotice: () => Effect.void,
             orchestration: {
               isThreadBusy: () => Effect.succeed(false),
-              readOpenSessions: () => Effect.succeed([]),
+              ...homeReads,
               readSessions: () => Effect.succeed({ sessions: [], hasMore: false }),
               ensureProject: () => Effect.succeed({ projectId }),
               syncProjectFolders: () => Effect.void,
@@ -264,6 +288,26 @@ describe("bot server module", () => {
       );
       expect(yield* hook("Read", { file_path: word }, "work-thread")).toEqual({});
       expect(yield* registry.admitTurn({ threadId, projectId, provider: "codex" })).toBeNull();
+
+      activeUserText = "选第一个";
+      const send = { threadId: "trip-ticket", message: "用户选杭州" };
+      for (const tool of ["t3_thread_send", "t3_thread_launch", "t3_thread_organize"]) {
+        expect(yield* hook(`mcp__t3-code__${tool}`, send)).toMatchObject({
+          hookSpecificOutput: {
+            permissionDecision: "deny",
+            permissionDecisionReason: expect.stringContaining("which ticket"),
+          },
+        });
+      }
+      expect(yield* hook("Read", { file_path: ledger })).toEqual({});
+      expect(yield* hook("mcp__t3-code__t3_thread_send", send, "work-thread")).toEqual({});
+      activeUserText = "工具选第二个，旅行去苏州";
+      expect(yield* hook("mcp__t3-code__t3_thread_send", send)).toEqual({});
+      activeUserText = "选第一个";
+      open = [{ ...pending[0]!, runId: "newer-run" }, pending[1]!];
+      expect(yield* hook("mcp__t3-code__t3_thread_send", send)).toEqual({});
+      open = [pending[1]!];
+      expect(yield* hook("mcp__t3-code__t3_thread_send", send)).toEqual({});
 
       for (const result of yield* Effect.all([
         hook("Read", { file_path: word }),
