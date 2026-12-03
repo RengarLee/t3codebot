@@ -1173,6 +1173,8 @@ describe("automatic memory", () => {
       quote,
       sourceMessageId: "u1",
     }) as const;
+  const emojiReview = reviewed("写邮件时不要用 emoji。", "以后写邮件都不要用 emoji");
+  const weeklyReview = reviewed("周报 is written in Chinese.", "感叹号。周报用中文写");
   const homeChat = (fixture: Effect.Success<ReturnType<typeof setup>>, text: string) => {
     fixture.addChat("main-home", [{ id: "u1", role: "user", createdBy: "user", text }]);
     fixture.threads.set("main-home", { projectId: "p-main", title: "Home" });
@@ -1187,17 +1189,12 @@ describe("automatic memory", () => {
       yield* fixture.nextLaunch;
       yield* fixture.answer("review-1", {
         skill: null,
-        memory: [
-          reviewed(EMAIL_PARAPHRASE, `${EMAIL_QUOTE}。`),
-          reviewed("周报 is written in Chinese.", "感叹号。周报用中文写"),
-        ],
+        memory: [reviewed(EMAIL_PARAPHRASE, `${EMAIL_QUOTE}。`), emojiReview, weeklyReview],
       });
       yield* fixture.review.idle;
       const now = DateTime.formatIso(yield* DateTime.now);
       const notes = yield* fixture.store.memory.list("note", ["temp"], now);
-      expect(notes.map((note) => note.text).sort()).toEqual(
-        [EMAIL_RULE, "周报 is written in Chinese."].sort(),
-      );
+      expect(notes.map((note) => note.text).sort()).toEqual([EMAIL_RULE, weeklyReview.text].sort());
 
       yield* applyDreamResult(
         fixture.deps,
@@ -1242,19 +1239,19 @@ describe("automatic memory", () => {
   it.effect("drops the review's row when Home files the same words after it", () =>
     Effect.gen(function* () {
       const fixture = yield* setup({ runsThreshold: 1 }, { projectId: "p-main" });
-      homeChat(fixture, EMAIL_QUOTE);
+      homeChat(fixture, `${EMAIL_QUOTE}。周报用中文写。`);
       yield* fixture.completeRuns("main-home", 1);
       yield* fixture.nextLaunch;
       yield* fixture.answer("review-1", {
         skill: null,
-        memory: [reviewed(EMAIL_PARAPHRASE, EMAIL_QUOTE)],
+        memory: [reviewed(EMAIL_PARAPHRASE, EMAIL_QUOTE), emojiReview, weeklyReview],
       });
       yield* fixture.review.idle;
       yield* homeRemembers(fixture);
 
       const now = DateTime.formatIso(yield* DateTime.now);
       const notes = yield* fixture.store.memory.list("note", ["temp"], now);
-      expect(notes.map((note) => note.text)).toEqual([EMAIL_RULE]);
+      expect(notes.map((note) => note.text).sort()).toEqual([EMAIL_RULE, weeklyReview.text].sort());
       expect(yield* fixture.store.memory.get("note", 1)).toMatchObject({ status: "void" });
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
