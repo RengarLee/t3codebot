@@ -1,14 +1,51 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import { GUARD_UNAVAILABLE_MESSAGE, makeBotToolGuardRegistry } from "./banGuard.ts";
+import {
+  claudeHomeTools,
+  GUARD_UNAVAILABLE_MESSAGE,
+  makeBotToolGuardRegistry,
+  makeHomeToolPolicy,
+} from "./banGuard.ts";
 
 const thread = { threadId: "thread-1", projectId: "project-1" };
 const call = { ...thread, provider: "claudeAgent", toolName: "WebFetch" };
+
+describe("Bot Home tools", () => {
+  it("omits ToolSearch only in Home", () => {
+    const defaultTools = ["Read", "Grep", "ToolSearch"];
+
+    assert.notInclude(claudeHomeTools("Home instructions", defaultTools), "ToolSearch");
+    assert.strictEqual(claudeHomeTools("", defaultTools), defaultTools);
+  });
+
+  it.effect("allows direct dispatch and refuses both tool search calls", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const workspace = path.resolve("bot-home");
+      const checkTool = makeHomeToolPolicy(
+        path,
+        workspace,
+        {
+          botId: "main",
+          sharedDir: path.join(workspace, "shared", "skills"),
+          ownDir: path.join(workspace, "main", "skills"),
+        },
+        "memory.mjs",
+      );
+
+      assert.isNull(checkTool("mcp__t3-code__t3_thread_launch", {}));
+      assert.isNotNull(checkTool("ToolSearch", { query: "select:mcp__t3-code__t3_thread_launch" }));
+      assert.isNotNull(checkTool("mcp__t3-code__tool_search", { query: "launch" }));
+    }).pipe(Effect.provide(NodePath.layer)),
+  );
+});
 
 describe("bot tool guard registry", () => {
   it.effect("waits for a late registration, then asks it", () =>
