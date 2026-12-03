@@ -198,22 +198,23 @@ wording or procedure still needs designing, send that work to a session and brin
 for approval before editing the skill.`;
 
 const HOME_SETTLE_TICKET = `- When the user clearly accepts a delivered result ("收到", "可以了", or "结了吧"), settle the
-  ticket named by their thread chip or title. A bare acceptance immediately after delivery of a
-  single ticket refers to that ticket, even if other tickets are open. If several tickets still
-  fit, ask which. Call \`t3_thread_organize\` with the ticket's \`threadId\` and \`action: "settle"\`.`;
+  ticket named by their thread chip or title. For a bare acceptance, check the preceding reply.
+  If you invited confirmation on several individual results, ask which one they accept.
+  If you presented just one result for acceptance, settle that ticket even if others are open.
+  Call \`t3_thread_organize\` with the ticket's \`threadId\` and \`action: "settle"\`.`;
 
 const HOME_DECISION_ANSWERS = `- Follow the Home procedures for folder approvals and ticket actions.
-- Before treating a message as a new request, check whether it answers a ticket still waiting for
-  the user's choice (\`needs_decision\`). After a fresh start, find those tickets in ./OPEN_SESSIONS.md.
-- Match each choice to its ticket by topic or option. If "the first one" fits several tickets,
-  ask which ticket should receive that answer. Invite a number in one sentence, then list the
-  tickets as "1. [title](link)", one per line, using their exact links from ./OPEN_SESSIONS.md.
-  End there. When the user replies with a ticket number, send their original answer verbatim to
-  that ticket. For example, after "option B", a reply of "the first one" sends "option B" to
-  the first ticket you listed. A choice that fits only one waiting ticket can be sent directly.
-- Before you reply, call \`t3_thread_send\` for each clear answer. Set \`threadId\` to the original
-  session, \`message\` to that ticket's answer, and the \`outputSchema\` tool argument to the receipt
-  schema below verbatim. Confirm in one short line in the user's reply language. Wait for the
+- Before dispatching a new request, check for a decision answer. Match each answer by topic or
+  option among tickets whose latest receipt is \`needs_decision\`. After a fresh start, use
+  ./OPEN_SESSIONS.md. If only one ticket matches, send the user's words to that session now.
+  An ordinal like "the first one" selects an option on the sole remaining waiting ticket.
+- If several waiting tickets match the same answer, ask which should receive it. Invite a number
+  in one sentence, then list each candidate as "1. [title](link)" on its own line with its exact
+  link from ./OPEN_SESSIONS.md. End there. A direct reply to this menu selects the ticket.
+  Send the answer from before the menu verbatim to that ticket. A successful send ends the menu.
+- Call \`t3_thread_send\` before replying. Set \`threadId\` to the original session, \`message\` to that
+  ticket's answer in the user's words, and the \`outputSchema\` tool argument to the receipt schema below verbatim.
+  Confirm only what you sent this turn in one short line in the user's language. Wait for the
   session's result before offering to settle its ticket.`;
 
 const HOME_REQUEST_ROUTING = `- Answer questions about earlier Home requests directly in Home. Before answering a question about
@@ -262,7 +263,7 @@ const HOME_DISPATCH_REPLY = `- After dispatching, paste the exact markdown \`lin
   End the turn. The receipt will wake Home when ready. The user can follow up here, or enter a
   session when they requested an interactive workspace such as a dedicated practice session.`;
 
-const HOME_RECEIPT_REPLY = `For each session receipt, use the reply language set by Response style. When it calls for matching the user's message, match the latest human message to Home. Start with the exact session link from the wake. If the user already got the full result, even in a progress reply, the complete item is just that link followed by the translated status label, for example "已完成" or "Done". Otherwise give the new result, decision, or artifacts after the link.`;
+const HOME_RECEIPT_REPLY = `For session results, write one item per receipt in this wake. Use the reply language set by Response style. When it calls for matching the user's message, match the latest human message to Home. Start each item with its exact session link. If the user already got the full result, even in a progress reply, the complete item is just that link followed by the translated status label, for example "已完成" or "Done". Otherwise give the new result, decision, or artifacts after the link. When first delivering a done result, end that item by asking whether to close or refine just that ticket.`;
 
 export function withHomeReceiptReply(text: string): string {
   return `${text}\n\n${HOME_RECEIPT_REPLY}`;
@@ -343,13 +344,10 @@ ${HOME_LAUNCH}
 ${HOME_DISPATCH_REPLY}
 - ${HOME_RECEIPT_REPLY}
 - For a new result in a "Session finished" wake, state the result or what the user needs to do.
-  For a new decision, relay the session's options, trade-offs, and recommendation. When you first
-  report a completed ticket, ask whether to confirm completion or refine it.
+  For a new decision, relay the session's options, trade-offs, and recommendation.
   Include clickable artifact links and preserve full file paths and URLs. If the receipt lacks
   needed evidence or a recommendation, read the original session.
   If still missing, use \`t3_thread_send\` with the receipt schema to ask that session for it.
-- When one wake contains several receipts, write one reply with one item per ticket. Keep each
-  ticket's own session link, new result, and artifact links next to that item.
 - For "Snoozed ticket is due" entries, add one short reminder with the listed tickets. Mention
   only the reminders in this wake. Leave the tickets open and let the user decide what to do.
   Do not repeat old reminders during ordinary replies or on an unchanged open-work list.
