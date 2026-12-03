@@ -640,8 +640,8 @@ export function makeMemoryStore(
     `memory-quote-${writer}:${JSON.stringify([quote.threadId, quote.messageId])}`;
   const readQuotes = <A>(key: string): ReadonlyArray<A> =>
     JSON.parse(readSetting(key)?.value ?? "[]") as ReadonlyArray<A>;
-  const sameQuote = (left: QuoteRange, right: QuoteRange) =>
-    left.start === right.start && left.end === right.end;
+  const homeCoversReview = (home: QuoteRange, review: QuoteRange) =>
+    home.start <= review.start && review.end <= home.end;
 
   return {
     insert: (items, now) =>
@@ -670,7 +670,7 @@ export function makeMemoryStore(
       tryOp("memory.preferHomeQuote", () =>
         transaction(() => {
           const voided = readQuotes<ReviewedQuote>(quoteKey("review", quote))
-            .filter((reviewed) => sameQuote(reviewed, quote))
+            .filter((reviewed) => homeCoversReview(quote, reviewed))
             .flatMap((reviewed) => {
               const row = selectItem(reviewed.kind, reviewed.id);
               if (row?.status !== "temp") return [];
@@ -681,7 +681,7 @@ export function makeMemoryStore(
             });
           const key = quoteKey("home", quote);
           const claimed = readQuotes<QuoteRange>(key);
-          if (!claimed.some((existing) => sameQuote(existing, quote))) {
+          if (!claimed.some(({ start, end }) => start === quote.start && end === quote.end)) {
             writeSetting(key, JSON.stringify([...claimed, { start: quote.start, end: quote.end }]));
           }
           return voided;
@@ -693,7 +693,7 @@ export function makeMemoryStore(
         transaction(() =>
           rows.flatMap(({ item, quote }) => {
             const claimed = readQuotes<QuoteRange>(quoteKey("home", quote));
-            if (claimed.some((existing) => sameQuote(existing, quote))) return [];
+            if (claimed.some((home) => homeCoversReview(home, quote))) return [];
             const row = insertRow(item, now, true);
             if (row === null) return [];
             const key = quoteKey("review", quote);
