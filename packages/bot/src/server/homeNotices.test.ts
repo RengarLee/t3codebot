@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -95,8 +96,43 @@ function receipt(threadId: string, id = threadId, kind: "delivery" | "urgent" = 
   };
 }
 
+const minutes = 60_000;
+const idleOverride = (value: string) => ({ T3CODE_BOT_HOME_IDLE_MINUTES: value });
+
 it.effect.each([
-  { scenario: "idle", resets: true },
+  { scenario: "six idle minutes", idle: 6 * minutes, resets: false },
+  { scenario: "thirty idle minutes", idle: 30 * minutes, resets: true },
+  {
+    scenario: "just under a five minute override",
+    env: idleOverride("5"),
+    idle: 5 * minutes - 1,
+    resets: false,
+  },
+  { scenario: "a five minute override", env: idleOverride("5"), idle: 5 * minutes, resets: true },
+  {
+    scenario: "six minutes with an invalid override",
+    env: idleOverride("abc"),
+    idle: 6 * minutes,
+    resets: false,
+  },
+  {
+    scenario: "thirty minutes with an invalid override",
+    env: idleOverride("abc"),
+    idle: 30 * minutes,
+    resets: true,
+  },
+  {
+    scenario: "six minutes with a zero override",
+    env: idleOverride("0"),
+    idle: 6 * minutes,
+    resets: false,
+  },
+  {
+    scenario: "thirty minutes with a zero override",
+    env: idleOverride("0"),
+    idle: 30 * minutes,
+    resets: true,
+  },
   { scenario: "half full", usage: { usedTokens: 100_000, maxTokens: 200_000 }, resets: true },
   {
     scenario: "at the token cap",
@@ -111,10 +147,10 @@ it.effect.each([
   },
   { scenario: "new local day", resets: true },
   { scenario: "missing usage", usage: null, turns: 24, resets: true },
-])("applies the Home reset policy for $scenario", ({ scenario, usage, turns, resets }) =>
+])("applies the Home reset policy for $scenario", ({ scenario, env, idle, usage, turns, resets }) =>
   Effect.gen(function* () {
     const { context, delivery, sent } = yield* fixture();
-    if (scenario === "idle") context.lastActiveAt = iso(now - 30 * 60_000);
+    if (idle !== undefined) context.lastActiveAt = iso(now - idle);
     if (scenario === "new local day") {
       const local = DateTime.makeZonedUnsafe(now, { timeZone: DateTime.zoneMakeLocal() });
       const midnight = DateTime.toEpochMillis(DateTime.startOf(local, "day"));
@@ -127,7 +163,12 @@ it.effect.each([
     expect(sent).toHaveLength(1);
     expect(sent[0]?.freshContext).toBe(resets ? true : undefined);
     if (!resets) expect(sent[0]?.text).toBe("Result for report");
-  }).pipe(Effect.scoped, Effect.provide(nodeLayer)),
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(nodeLayer, ConfigProvider.layer(ConfigProvider.fromEnv({ env: env ?? {} }))),
+    ),
+  ),
 );
 
 it.effect("hands off six rounds and only older questions still awaiting a reply", () =>
