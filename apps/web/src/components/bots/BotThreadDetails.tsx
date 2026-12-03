@@ -176,7 +176,7 @@ function BotThreadDetails({
 }) {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const navigate = useNavigate();
-  const { threads: sessions, receipts } = useBotTicketThreads(environmentId, bots);
+  const { threads: sessions, receipts } = useBotTicketThreads(environmentId, bots, "live");
   const now = useSnoozeWakeClock(sessions);
   const sessionsById = new Map<string, EnvironmentThreadShell>(
     sessions.map((thread) => [thread.id, thread]),

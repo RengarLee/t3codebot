@@ -23,6 +23,7 @@ export interface BotHomeDeps {
   readonly stateDir: string;
   readonly store: BotStoreShape;
   readonly orchestration: BotHostOrchestrationShape;
+  readonly publishTicketsChanged?: Effect.Effect<void>;
 }
 
 /** A bot is a T3 project rooted at its `workspace/` folder; the project id is cached in bots.sqlite. */

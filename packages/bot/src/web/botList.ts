@@ -9,7 +9,12 @@ import {
   type BotSessionReceiptView,
   type BotSummary,
 } from "../contracts.ts";
-import { fetchBotList, fetchBotReceipts, subscribeBotsServerStateChanged } from "./apiClient.ts";
+import {
+  fetchBotList,
+  fetchBotReceipts,
+  streamBotTickets,
+  subscribeBotsServerStateChanged,
+} from "./apiClient.ts";
 
 const EMPTY_BOTS: ReadonlyArray<BotSummary> = [];
 
@@ -30,86 +35,97 @@ interface TicketSnapshot {
   projects: ReadonlyMap<string, string> | null;
 }
 const emptySnapshot: TicketSnapshot = { receipts: EMPTY_RECEIPTS, projects: null };
-const receiptEntries = new Map<
-  string,
-  {
-    snapshot: TicketSnapshot;
-    listeners: Set<() => void>;
-    stop: () => void;
-  }
->();
+interface TicketEntry {
+  snapshot: TicketSnapshot;
+  readonly listeners: Set<() => void>;
+  live: number;
+  stop: (() => void) | null;
+}
+const ticketEntries = new Map<string, TicketEntry>();
 
-function subscribeReceipts(httpBaseUrl: string | null | undefined, listener: () => void) {
-  const key = httpBaseUrl ?? "";
-  let entry = receiptEntries.get(key);
-  if (entry === undefined) {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const current = {
-      snapshot: emptySnapshot,
-      listeners: new Set<() => void>(),
-      stop: () => {
-        controller.abort();
-        clearTimeout(timer);
-      },
-    };
-    entry = current;
-    receiptEntries.set(key, current);
-    const load = async () => {
-      try {
-        const result = await fetchBotReceipts(httpBaseUrl, controller.signal);
-        const receipts = "tickets" in result ? result.receipts : result;
-        const tickets = "tickets" in result ? result.tickets : null;
-        if (controller.signal.aborted) return;
-        if (
-          (tickets !== null &&
-            (tickets.length !== current.snapshot.projects?.size ||
-              tickets.some(
-                (ticket) => current.snapshot.projects?.get(ticket.threadId) !== ticket.projectId,
-              ))) ||
-          receipts.length !== current.snapshot.receipts.size ||
-          receipts.some(
-            (receipt) =>
-              current.snapshot.receipts.get(receipt.threadId)?.updatedAt !== receipt.updatedAt,
-          )
-        ) {
-          current.snapshot = {
-            receipts: new Map(receipts.map((receipt) => [receipt.threadId, receipt])),
-            projects:
-              tickets && new Map(tickets.map((ticket) => [ticket.threadId, ticket.projectId])),
-          };
-          for (const notify of current.listeners) notify();
-        }
-      } catch {
-        // A disconnected environment is retried on the same cadence.
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(load, 5_000);
+function watchTickets(httpBaseUrl: string | null | undefined, entry: TicketEntry) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const apply = (result: Awaited<ReturnType<typeof fetchBotReceipts>>) => {
+    const receipts = "tickets" in result ? result.receipts : result;
+    const tickets = "tickets" in result ? result.tickets : null;
+    if (controller.signal.aborted) return;
+    if (
+      (tickets !== null &&
+        (tickets.length !== entry.snapshot.projects?.size ||
+          tickets.some(
+            (ticket) => entry.snapshot.projects?.get(ticket.threadId) !== ticket.projectId,
+          ))) ||
+      receipts.length !== entry.snapshot.receipts.size ||
+      receipts.some(
+        (receipt) => entry.snapshot.receipts.get(receipt.threadId)?.updatedAt !== receipt.updatedAt,
+      )
+    ) {
+      entry.snapshot = {
+        receipts: new Map(receipts.map((receipt) => [receipt.threadId, receipt])),
+        projects: tickets && new Map(tickets.map((ticket) => [ticket.threadId, ticket.projectId])),
+      };
+      for (const notify of entry.listeners) notify();
+    }
+  };
+  const connect = async () => {
+    const stream = await streamBotTickets(httpBaseUrl, controller.signal, apply).catch(
+      () => "ended" as const,
+    );
+    if (stream === "unsupported" && !controller.signal.aborted) {
+      const snapshot = await fetchBotReceipts(httpBaseUrl, controller.signal).catch(() => null);
+      if (snapshot !== null) {
+        apply(snapshot);
+        return;
       }
-    };
-    void load();
-  }
-  const current = entry;
-  current.listeners.add(listener);
+    }
+    if (!controller.signal.aborted) timer = setTimeout(connect, 5_000);
+  };
+  void connect();
   return () => {
-    current.listeners.delete(listener);
-    if (current.listeners.size > 0) return;
-    current.stop();
-    receiptEntries.delete(key);
+    controller.abort();
+    clearTimeout(timer);
   };
 }
 
-export function useBotTickets(httpBaseUrl: string | null | undefined, enabled: boolean) {
+function subscribeTickets(
+  httpBaseUrl: string | null | undefined,
+  live: boolean,
+  listener: () => void,
+) {
+  const key = httpBaseUrl ?? "";
+  let entry = ticketEntries.get(key);
+  if (entry === undefined) {
+    entry = { snapshot: emptySnapshot, listeners: new Set(), live: 0, stop: null };
+    ticketEntries.set(key, entry);
+  }
+  const current = entry;
+  current.listeners.add(listener);
+  if (live && current.live++ === 0) current.stop = watchTickets(httpBaseUrl, current);
+  return () => {
+    current.listeners.delete(listener);
+    if (live && --current.live === 0) {
+      current.stop?.();
+      current.stop = null;
+    }
+    if (current.listeners.size === 0) ticketEntries.delete(key);
+  };
+}
+
+/** Live readers keep the server's ticket stream open; the others see the last snapshot it sent. */
+export function useBotTickets(httpBaseUrl: string | null | undefined, live: boolean) {
   const subscribe = useCallback(
-    (listener: () => void) => (enabled ? subscribeReceipts(httpBaseUrl, listener) : () => {}),
-    [httpBaseUrl, enabled],
+    (listener: () => void) => subscribeTickets(httpBaseUrl, live, listener),
+    [httpBaseUrl, live],
   );
-  return useSyncExternalStore(subscribe, () =>
-    enabled ? (receiptEntries.get(httpBaseUrl ?? "")?.snapshot ?? emptySnapshot) : emptySnapshot,
+  return useSyncExternalStore(
+    subscribe,
+    () => ticketEntries.get(httpBaseUrl ?? "")?.snapshot ?? emptySnapshot,
   );
 }
 
-export function useBotReceipts(httpBaseUrl: string | null | undefined, enabled: boolean) {
-  return useBotTickets(httpBaseUrl, enabled).receipts;
+export function useBotReceipts(httpBaseUrl: string | null | undefined) {
+  return useBotTickets(httpBaseUrl, false).receipts;
 }
 
 function subscribeBotList(httpBaseUrl: string | null | undefined, listener: () => void) {

@@ -1,8 +1,9 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import { ThreadId } from "@t3tools/contracts";
 
-import { MAIN_BOT_ID, botReceiptMatchesRun } from "../contracts.ts";
+import { MAIN_BOT_ID, botReceiptMatchesRun, type BotTicketsSnapshot } from "../contracts.ts";
 import { maintenanceKind } from "./activityStore.ts";
 import type { BotHomeDeps } from "./home.ts";
 import { writeFileIfChanged } from "./registry.ts";
@@ -71,14 +72,34 @@ export const readOpenSnapshot = Effect.fn("bot.readOpenSnapshot")(function* (dep
   };
 });
 
+export const readTicketsSnapshot = Effect.fn("bot.readTicketsSnapshot")(function* (
+  deps: BotHomeDeps,
+) {
+  const { threads, receipts } = yield* readOpenSnapshot(deps);
+  const recentlySettled = yield* deps.store.activity.recentSettledDispatches(MAIN_BOT_ID);
+  const tickets = new Map(recentlySettled.map((thread) => [thread.threadId, thread.projectId]));
+  for (const { threadId, projectId } of threads) {
+    if (projectId) tickets.set(threadId, projectId);
+  }
+  return {
+    receipts: receipts.map(({ receivedAt, ...receipt }) => ({
+      ...receipt,
+      threadId: ThreadId.make(receipt.threadId),
+      updatedAt: receivedAt,
+    })),
+    tickets: [...tickets].map(([threadId, projectId]) => ({
+      threadId: ThreadId.make(threadId),
+      projectId,
+    })),
+  } satisfies BotTicketsSnapshot;
+});
+
 export function formatSessionLink(threadId: string, title: string) {
   const safeTitle = title.replaceAll(/\r?\n/g, " ").replaceAll("[", "(").replaceAll("]", ")");
   return `[${safeTitle}](t3-thread://v1/${threadId})`;
 }
 
-export const writeOpenSessionLedger = Effect.fn("bot.writeOpenSessionLedger")(function* (
-  deps: BotHomeDeps,
-) {
+const writeLedger = Effect.fn("bot.writeOpenSessionLedger")(function* (deps: BotHomeDeps) {
   const path = yield* Path.Path;
   const { directory } = yield* resolveBotStoragePaths(deps.stateDir);
   const { threads, receipts } = yield* readOpenSnapshot(deps);
@@ -112,3 +133,6 @@ export const writeOpenSessionLedger = Effect.fn("bot.writeOpenSessionLedger")(fu
     ["# Open sessions", "", ...(rows.length === 0 ? ["None."] : rows), ""].join("\n"),
   );
 });
+
+export const writeOpenSessionLedger = (deps: BotHomeDeps) =>
+  writeLedger(deps).pipe(Effect.ensuring(deps.publishTicketsChanged ?? Effect.void));

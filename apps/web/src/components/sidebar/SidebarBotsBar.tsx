@@ -111,7 +111,7 @@ function BotSidebarStatusPills({
   readonly locale: string | undefined;
 }) {
   const t = createBotTranslator(locale);
-  const { threads, receipts } = useBotTicketThreads(environmentId, [bot]);
+  const { threads, receipts } = useBotTicketThreads(environmentId, [bot], "cached");
   const activeSessions = threads.filter((thread) => thread.settledOverride !== "settled");
   const now = useSnoozeWakeClock(activeSessions);
   const { attentionCount, runningCount, doneCount } = countBotActiveSessionStatuses(

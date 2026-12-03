@@ -67,7 +67,7 @@ function BotHomeTickets({
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const t = createBotTranslator(locale);
   const [expanded, setExpanded] = useState(false);
-  const { threads, receipts } = useBotTicketThreads(home.environmentId, bots);
+  const { threads, receipts } = useBotTicketThreads(home.environmentId, bots, "live");
   const actions = botTicketActions(home);
   const now = useSnoozeWakeClock(threads);
   const tickets = sortThreadsForSidebar(threads)

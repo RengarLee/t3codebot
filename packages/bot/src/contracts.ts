@@ -288,6 +288,9 @@ export const BotTicketsSnapshotSchema = Schema.Struct({
   tickets: Schema.Array(Schema.Struct({ threadId: ThreadId, projectId: Schema.String })),
   receipts: BotSessionReceiptsResponseSchema,
 });
+export type BotTicketsSnapshot = typeof BotTicketsSnapshotSchema.Type;
+/** Server-sent events: one `BotTicketsSnapshot` on connect, then one each time it changes. */
+export const BOT_TICKETS_STREAM_ROUTE = `${BOT_API_PREFIX}/tickets/stream`;
 
 const HANDBACK_MEMORY_PROPERTIES = {
   type: {
