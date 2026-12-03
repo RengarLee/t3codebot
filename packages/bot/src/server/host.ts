@@ -223,6 +223,7 @@ export type BotHostThreadLifecycleEvent =
  */
 export interface BotHostOrchestrationShape {
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
+  readonly readActiveUserText?: (threadId: string) => Effect.Effect<string | null, BotHostError>;
   /** Context for a Home conversation that can be replaced at a turn boundary. */
   readonly readHomeContext?: (
     threadId: string,

@@ -155,6 +155,28 @@ export const makeReadHomeBanEvidence = (sql: SqlClient.SqlClient) =>
     ),
   );
 
+export const readActiveUserText = Effect.fn("botHostAdapter.readActiveUserText")(function* (
+  threadId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_messages
+    WHERE thread_id = ${threadId} AND role = 'user' AND streaming = 0 AND run_id = (
+      SELECT run_id FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND status IN ('preparing', 'starting', 'running', 'waiting')
+      ORDER BY ordinal DESC LIMIT 1
+    )
+    ORDER BY created_at DESC, rowid DESC
+  `;
+  const messages = yield* Effect.forEach(rows, (row) => decodeEvidenceMessage(row.payload_json));
+  const latest = messages.find(isDirectUserMessage);
+  return latest === undefined ||
+    latest.attachments.length > 0 ||
+    (latest.context?.records.length ?? 0) > 0
+    ? null
+    : latest.text;
+});
+
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeDispatches = Schema.encodeSync(
   Schema.fromJsonString(
@@ -538,6 +560,11 @@ const layerBotServerHostLive = Layer.effect(
           .pipe(Effect.mapError((cause) => toHostError("isThreadBusy", cause)));
         return shell !== null && isThreadBusy(shell);
       }),
+      readActiveUserText: (threadId) =>
+        readActiveUserText(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => toHostError("readActiveUserText", cause)),
+        ),
       readHomeContext: Effect.fn("botHostAdapter.readHomeContext")(
         function* (id: string) {
           const threadId = ThreadId.make(id);

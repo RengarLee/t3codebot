@@ -28,6 +28,7 @@ import {
   makeBotRequestAuthorizer,
   makeReadHomeBanEvidence,
   mapDomainEvent,
+  readActiveUserText,
   readBotSessionRows,
   readDeliveryMemoryContext,
   readRunStopSource,
@@ -205,6 +206,55 @@ describe("bot host adapter", () => {
         yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = 'deleted' WHERE thread_id = 'home'`;
         expect((yield* Effect.flip(readHomeBanEvidence("home", 9)))._tag).toBe("BotHostError");
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+  it.effect("reads the latest direct user text from only the active run", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const [ordinal, status] of ["completed", "running", "queued"].entries()) {
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+          VALUES (${status},'home',${ordinal},'claudeAgent',${status},'2026-12-03T07:00:00.000Z','{}')`;
+      }
+      let minute = 10;
+      const save = (runId: string, text: string, fields: Record<string, unknown> = {}) => {
+        const createdAt = `2026-12-03T07:${minute++}:00.000Z`;
+        const payload = {
+          id: createdAt,
+          threadId: "home",
+          runId,
+          nodeId: null,
+          role: "user",
+          text,
+          attachments: [],
+          streaming: false,
+          createdAt,
+          updatedAt: createdAt,
+          createdBy: "user",
+          creationSource: "web",
+          ...fields,
+        };
+        return sql`INSERT INTO orchestration_v2_projection_messages
+          (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+          VALUES (${createdAt},'home',${runId},'user',0,${createdAt},${createdAt},${JSON.stringify(payload)})`;
+      };
+      yield* save("completed", "earlier");
+      yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
+      yield* save("queued", "later");
+      expect(yield* readActiveUserText("home")).toBeNull();
+      yield* save("running", "选第一个");
+      yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
+      expect(yield* readActiveUserText("home")).toBe("选第一个");
+      yield* save("running", "旅行选第一个");
+      expect(yield* readActiveUserText("home")).toBe("旅行选第一个");
+      yield* save("running", "选第一个", {
+        attachments: [
+          { type: "image", id: "image", name: "a.png", mimeType: "image/png", sizeBytes: 1 },
+        ],
+      });
+      expect(yield* readActiveUserText("home")).toBeNull();
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'`;
+      expect(yield* readActiveUserText("home")).toBeNull();
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
   it.effect(
     "detects an hour without progress through startup and reports Codex's last command on the migrated database",
