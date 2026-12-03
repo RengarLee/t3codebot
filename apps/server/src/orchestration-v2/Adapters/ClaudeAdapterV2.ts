@@ -147,7 +147,6 @@ import * as Cause from "effect/Cause";
 import * as Predicate from "effect/Predicate";
 import * as Clock from "effect/Clock";
 import * as BotToolGuard from "@t3tools/bot/server/banGuard";
-import { claudeHomePromptHooks } from "@t3tools/bot/server/homePrompt";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -2651,13 +2650,11 @@ export function makeClaudeQueryOptions(input: {
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
-  const botInstructions = input.botThreadInstructions;
-  const homePromptHooks = claudeHomePromptHooks(botInstructions, input.resume, input.clock);
-  const options: ClaudeAgentSdkQueryOptions = {
+  const baseOptions: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
-    ...BotToolGuard.claudeOptions(botInstructions, claudeAgentSdkQueryToolsForSdk(selectedTools)),
+    tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
     permissionMode:
       (launchArgPermissionMode as PermissionMode | null | undefined) ??
       (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
@@ -2711,7 +2708,7 @@ export function makeClaudeQueryOptions(input: {
           agentFeedback,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
-          (input.mcpServers === undefined || botInstructions
+          (input.mcpServers === undefined || input.botThreadInstructions
             ? ""
             : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
@@ -2719,31 +2716,25 @@ export function makeClaudeQueryOptions(input: {
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
                 : "")),
-        input.resume ? undefined : botInstructions,
+        ...(input.botThreadInstructions && !input.resume ? [input.botThreadInstructions] : []),
         ...launchAppendSystemPrompt,
-      ]
-        .filter(Boolean)
-        .join("\n\n"),
+      ].join("\n\n"),
     },
-    ...(deviceInstructions || input.onStop || input.onPreToolUse || homePromptHooks.length > 0
+    ...(deviceInstructions || input.onStop !== undefined
       ? {
           hooks: {
             ...(deviceInstructions
               ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
-            ...(homePromptHooks.length ? { UserPromptSubmit: [{ hooks: homePromptHooks }] } : {}),
-            ...(input.onPreToolUse === undefined
-              ? {}
-              : { PreToolUse: [{ hooks: [input.onPreToolUse] }] }),
           },
         }
       : {}),
     ...(pluginDirectories.length === 0
       ? {}
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
-    ...BotToolGuard.claudeLaunchArgs(botInstructions, extraArgs),
   };
+  const options = { ...baseOptions, ...BotToolGuard.claudeOptions(baseOptions, input, extraArgs) };
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
     ...(input.workspace?.extraRoots ?? []),
@@ -13608,18 +13599,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
-          const onPreToolUse: HookCallback = (hookInput) =>
-            runPromise(
-              botToolGuards.claudePreToolUse(hookInput, {
-                threadId: turnInput.threadId,
-                projectId: turnInput.appThread.projectId,
-                provider: CLAUDE_PROVIDER,
-              }),
-            );
-          const botThreadInstructions = yield* botToolGuards.threadInstructions(turnInput.threadId);
+          const botThread = yield* BotToolGuard.claudeThread(botToolGuards, turnInput, runPromise);
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
-            botHome: botThreadInstructions !== "",
+            botHome: botThread.botThreadInstructions !== "",
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
             ...(queryPolicy.allowedTools === undefined
@@ -13845,10 +13828,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             canUseTool,
             onUserDialog,
             onElicitation,
-            clock: yield* Clock.Clock,
             onStop,
-            onPreToolUse,
-            botThreadInstructions,
+            ...botThread,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
