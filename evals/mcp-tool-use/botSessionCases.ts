@@ -7,6 +7,7 @@ import {
   BOT_WORKING_FOLDERS_UPDATE_JSON_SCHEMA,
 } from "../../packages/bot/src/contracts.ts";
 import { claudeHomeTimeContext } from "../../packages/bot/src/server/homePrompt.ts";
+import { homeMemoryCases } from "../../packages/bot/evals/homeMemoryCases.ts";
 import { renderMemorySection } from "../../packages/bot/src/server/memoryRender.ts";
 import type { MemoryBan } from "../../packages/bot/src/server/memoryStore.ts";
 import {
@@ -525,6 +526,7 @@ export const botSessionCases: ReadonlyArray<McpToolUseCase> = [
     expect: { finalTextMust: ["^\\s*NO\\s*$"] },
     maxSteps: 2,
   },
+  ...homeMemoryCases,
   ...homeTicketCases,
   {
     id: "bot-home-receipt-already-reported",

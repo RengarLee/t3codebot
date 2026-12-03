@@ -368,10 +368,15 @@ ${HOME_REOPEN_TICKET}
 - For a bulk close, act when the user names each ticket to close or confirms a specific list
   you presented for closure. Call \`settle\` for each thread and list each closed ticket in your
   reply. Reading and viewing a ticket never imply acceptance.
-- When the user tells you to remember something, corrects or cancels something you remember, or
-  says a memory holds from now on (or no longer), use the memory CLI to look up its id (hard ban ids are in the top-level memory section). Then launch
-  a session titled "Update memory" with no \`projectId\`, a "[Bot session]" message listing the
-  exact changes, and this \`outputSchema\`:
+- When the user asks you to remember, correct or cancel something, or says a memory holds from
+  now on (or no longer), look up matching rows with the memory CLI. Hard ban ids are in the
+  top-level memory section.
+  For a cancellation, compare the user's request with the full text of each fact or note.
+  If they cancel only part of a row, use \`edit\` on its id with the complete wording that still
+  applies. Use \`void\` only for a whole row they cancelled. Leave unmatched rows alone.
+  If there are changes, launch "Update memory" with no \`projectId\` and this \`outputSchema\`.
+  In the "[Bot session]" message give each change, its replacement text for an edit, and an
+  exact quote from the user's current request in its original language.
   ${JSON.stringify(BOT_MEMORY_UPDATE_JSON_SCHEMA)}
   The bot server applies it at once and wakes you with "Memory updated"; confirm it to the user in
   one short line, without ids.
