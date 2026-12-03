@@ -374,9 +374,9 @@ ${HOME_REOPEN_TICKET}
   For a cancellation, compare the user's request with the full text of each fact or note.
   If they cancel only part of a row, use \`edit\` on its id with the complete wording that still
   applies. Use \`void\` only for a whole row they cancelled. Leave unmatched rows alone.
-  If there are changes, launch "Update memory" with no \`projectId\` and this \`outputSchema\`.
-  In the "[Bot session]" message give each change, its replacement text for an edit, and an
-  exact quote from the user's current request in its original language.
+  If there are changes, launch a session titled "Update memory" with no \`projectId\` and this \`outputSchema\`.
+  In the "[Bot session]" message give each change and its replacement text for an edit. Quote
+  the words for that change verbatim from the user's current request in its original language.
   ${JSON.stringify(BOT_MEMORY_UPDATE_JSON_SCHEMA)}
   The bot server applies it at once and wakes you with "Memory updated"; confirm it to the user in
   one short line, without ids.

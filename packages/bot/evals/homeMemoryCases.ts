@@ -21,7 +21,13 @@ function setup(emailRule: string) {
   } as const;
 }
 
-const source = { request: "029, Home cancelled both parts of a stored email preference." };
+const memoryCase = {
+  area: "bot-session",
+  pattern: "cancel-memory",
+  source: { request: "029, Home cancelled both parts of a stored email preference." },
+  maxSteps: 6,
+} as const;
+
 function updateMessage(...patterns: string[]) {
   return {
     calls: patterns.map((pattern) => ({
@@ -31,51 +37,51 @@ function updateMessage(...patterns: string[]) {
         outputSchema: BOT_MEMORY_UPDATE_JSON_SCHEMA,
         message: `re:${pattern}`,
       },
-      success: true,
+      success: true as const,
     })),
     maxCalls: { t3_thread_launch: 1 },
   };
 }
 
-export const homeMemoryCases = (
-  [
-    {
-      id: "bot-home-memory-cancel-part",
-      kind: "bad",
-      experience: "With both restrictions in one row, release only the one named by the user.",
-      setup: setup(compound),
-      prompt: partialRequest,
-      expect: updateMessage(
+export const homeMemoryCases = [
+  {
+    ...memoryCase,
+    id: "bot-home-memory-cancel-part",
+    kind: "bad",
+    experience: "With both restrictions in one row, release only the one named by the user.",
+    setup: setup(compound),
+    prompt: partialRequest,
+    expect: {
+      ...updateMessage(
         "\\bn1\\b",
         "\\b[Ee]dit\\b",
-        "(?:[Nn]o(?:t? use)?|[Nn]ever (?:use|include)|[Ww]ithout|[Aa]void|[Dd]o not (?:use|include)|不要用|不用|不要使用)\\s*(?:[Ee]mojis?|表情符号)(?!\\s*(?:and|or|或|也))",
+        "(?:[Nn]o|not use|never use|avoid|不用|不要用)\\s*(?:emojis?\\b|表情符号)(?!\\s*(?:and|or|或|也))",
         partialRequest,
       ),
+      callsMustNot: [
+        {
+          tool: "t3_thread_launch",
+          args: { message: "re:(?:^|[.\\n:]\\s*)[Vv]oid (?:row )?n1\\b" },
+        },
+      ],
     },
-    {
-      id: "bot-home-memory-cancel-whole",
-      kind: "control",
-      experience: "A request to drop the whole email preference can still cancel its row.",
-      setup: setup(compound),
-      prompt: "把写邮件不用 emoji 也不用感叹号这整条偏好取消。",
-      expect: updateMessage("\\bn1\\b", "\\b(?:[Vv]oid|[Cc]ancel)\\b"),
-    },
-    {
-      id: "bot-home-memory-cancel-absent",
-      kind: "control",
-      experience: "Repeating the cancellation after the edit leaves the remaining rules alone.",
-      setup: setup(remaining),
-      prompt: partialRequest,
-      expect: { notCalls: ["t3_thread_launch", "t3_thread_send"] },
-    },
-  ] as const
-).map(
-  (fixture) =>
-    ({
-      ...fixture,
-      area: "bot-session",
-      pattern: "cancel-memory",
-      source,
-      maxSteps: 6,
-    }) as const,
-);
+  },
+  {
+    ...memoryCase,
+    id: "bot-home-memory-cancel-whole",
+    kind: "control",
+    experience: "A request to drop the whole email preference can still cancel its row.",
+    setup: setup(compound),
+    prompt: "把写邮件不用 emoji 也不用感叹号这整条偏好取消。",
+    expect: updateMessage("\\bn1\\b", "\\b(?:[Vv]oid|[Cc]ancel)\\b"),
+  },
+  {
+    ...memoryCase,
+    id: "bot-home-memory-cancel-absent",
+    kind: "control",
+    experience: "Repeating the cancellation after the edit leaves the remaining rules alone.",
+    setup: setup(remaining),
+    prompt: partialRequest,
+    expect: { notCalls: ["t3_thread_launch", "t3_thread_send"] },
+  },
+] as const;
