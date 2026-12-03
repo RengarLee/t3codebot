@@ -222,6 +222,7 @@ describe("bot server module", () => {
       let activeUserText: string | null = null;
       let clarification: { answer: string; question: string; askedAt: string } | null = null;
       const homeReads = {
+        localEnvironmentId: "local-environment",
         readOpenSessions: () => Effect.sync(() => open),
         readHomeChoiceTurn: () =>
           Effect.sync(() =>
@@ -338,6 +339,24 @@ describe("bot server module", () => {
         '两个工单都在等你选，"第一个"可能指哪个，请告诉我编号：\n\n1. [旅行](t3-thread://v1/trip-ticket)（选杭州）\n2. [工具](t3-thread://v1/tool-ticket)（选 Trello）';
       const annotated = { threadId: "trip-ticket", message: "选第一个" };
       expect(yield* hook("mcp__t3-code__t3_thread_send", annotated)).toEqual({});
+      const localSend = {
+        ...annotated,
+        environmentId: homeReads.localEnvironmentId,
+        mode: "auto",
+        outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+      };
+      for (const message of ["选第一个（杭州）。请排从上海出发的两天杭州行程。", "第一个"]) {
+        const denied = yield* hook("mcp__t3-code__t3_thread_send", { ...localSend, message });
+        const reason = denied.hookSpecificOutput?.permissionDecisionReason;
+        expect(reason).toContain(annotated.threadId);
+        const retry = JSON.parse(reason!.split("\n").at(-1)!);
+        expect(retry).toMatchObject({
+          ...annotated,
+          outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
+        });
+        expect(yield* hook("mcp__t3-code__t3_thread_send", retry)).toEqual({});
+      }
+      expect(yield* hook("mcp__t3-code__t3_thread_send", localSend)).toEqual({});
       for (const ambiguous of [
         clarification.question.replace("2. [工具]", "1. [工具]"),
         clarification.question.replace("（选杭州）", "（或 [工具](t3-thread://v1/tool-ticket)）"),
