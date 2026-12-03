@@ -20,6 +20,9 @@ import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
   BOT_ACTIVITY_ROUTE,
+  BOT_ACTIVITY_DAY_ROUTE,
+  BotActivityDayRequestSchema,
+  BotActivityDayPageSchema,
   BotActivityRequestSchema,
   BotActivityPageSchema,
   BotTicketsSnapshotSchema,
@@ -140,6 +143,8 @@ const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
 const encodeTicketsSnapshot = Schema.encodeEffect(BotTicketsSnapshotSchema);
 const decodeActivityRequest = Schema.decodeUnknownEffect(BotActivityRequestSchema);
 const encodeActivityPage = Schema.encodeEffect(BotActivityPageSchema);
+const decodeActivityDayRequest = Schema.decodeUnknownEffect(BotActivityDayRequestSchema);
+const encodeActivityDayPage = Schema.encodeEffect(BotActivityDayPageSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -426,6 +431,24 @@ export const botHttpRoutesLayer = Layer.unwrap(
       ),
     );
 
+    const activityDayRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_ACTIVITY_DAY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const input = yield* request.json.pipe(Effect.flatMap(decodeActivityDayRequest), Effect.option);
+        if (input._tag === "None") return jsonError("Invalid activity day query.");
+        const page = yield* store.activity.day(input.value, host.orchestration?.readActivityDayEvidence);
+        return jsonOk(yield* encodeActivityDayPage(page));
+      }).pipe(
+        Effect.catchTags({
+          BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
     const memoryTallyRoute = addAuthorizedRoute(
       "read",
       "POST",
@@ -706,6 +729,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       receiptsRoute,
       ticketsStreamRoute,
       activityRoute,
+      activityDayRoute,
       memoryTallyRoute,
       listBotsRoute,
       memoryViewRoute,

@@ -11,6 +11,7 @@ import {
   type BotSessionReceipt,
 } from "../contracts.ts";
 import type { BotStoreError } from "./db.ts";
+import { makeActivityDay } from "./activityDay.ts";
 import type { BotHostThreadInfo, BotHostThreadRunResult } from "./host.ts";
 
 export const ACTIVITY_MIGRATION = `
@@ -44,6 +45,7 @@ export function makeActivityStore(
   op: <A>(name: string, f: () => A) => Effect.Effect<A, BotStoreError>,
 ) {
   return {
+    day: makeActivityDay(db, op),
     registerDispatch: (threadId: string, botId: string, projectId: string, parentId: string) =>
       op("registerDispatch", () => {
         db.prepare(
@@ -151,7 +153,7 @@ export function makeActivityStore(
           run.runId,
           run.threadId,
           a.ordinal,
-          run.status ?? "queued",
+          run.status ?? "unknown",
           a.requestedAt,
           a.startedAt,
           a.endedAt,

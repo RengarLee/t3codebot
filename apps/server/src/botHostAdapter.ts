@@ -47,6 +47,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { HttpServerRequest } from "effect/http";
 import {
+  BOT_ACTIVITY_DAY_WAIT_LIMIT,
+  BotActivityDayWaitSchema,
   BOT_BACKGROUND_TITLE_PREFIXES,
   BOT_SILENCE_STOP_REASON,
   type BotScheduleUpdate,
@@ -221,6 +223,56 @@ export const readBotSessionRows = Effect.fn("botHostAdapter.readSessionRows")(fu
   `;
   return { rows: rows.slice(0, 40), hasMore: rows.length > 40 };
 });
+
+const decodeDayWaits = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(BotActivityDayWaitSchema)));
+
+export const makeReadActivityDayEvidence = (sql: SqlClient.SqlClient): NonNullable<BotHostOrchestrationShape["readActivityDayEvidence"]> =>
+  Effect.fn("botHostAdapter.readActivityDayEvidence")(function* ({ runIds, startAt, endAt }) {
+    const rows = yield* sql<{
+      runId: string;
+      parentThreadId: string | null;
+      workStartedAt: string | null;
+      waits: string;
+    }>`
+      SELECT r.run_id AS runId, json_extract(r.payload_json, '$.workStartedAt') AS workStartedAt,
+        coalesce(json_extract(t.payload_json, '$.lineage.parentThreadId'),
+          CASE WHEN json_extract(t.payload_json, '$.createdBy') = 'agent' THEN (
+            SELECT json_extract(m.payload_json, '$.senderThreadId')
+            FROM orchestration_v2_projection_messages m
+            WHERE m.message_id = (SELECT json_extract(first_run.payload_json, '$.userMessageId')
+              FROM orchestration_v2_projection_runs first_run WHERE first_run.thread_id = r.thread_id
+              ORDER BY first_run.ordinal LIMIT 1)
+          ) END) AS parentThreadId,
+        (SELECT json_group_array(json_object('kind', kind, 'startAt', startAt, 'endAt', endAt)) FROM (
+          SELECT CASE q.kind WHEN 'user_input' THEN 'input' ELSE 'approval' END AS kind,
+            q.created_at AS startAt, q.resolved_at AS endAt
+          FROM (
+            SELECT n.runtime_request_id AS id FROM orchestration_v2_projection_nodes n
+            WHERE n.thread_id = r.thread_id AND n.run_id = r.run_id AND n.runtime_request_id IS NOT NULL
+            UNION
+            SELECT json_extract(i.payload_json, '$.requestId') FROM orchestration_v2_projection_turn_items i
+            WHERE i.run_id = r.run_id AND i.type IN ('approval_request','user_input_request')
+          ) request_ids
+          CROSS JOIN orchestration_v2_projection_runtime_requests q ON q.runtime_request_id = request_ids.id
+          WHERE q.thread_id = r.thread_id AND q.kind IN ('user_input', 'command', 'file-read', 'file-change', 'permission', 'mcp-elicitation')
+            AND q.created_at < ${endAt}
+            AND (q.resolved_at > ${startAt} OR (q.resolved_at IS NULL AND q.status = 'pending'))
+          ORDER BY q.created_at, q.runtime_request_id LIMIT ${BOT_ACTIVITY_DAY_WAIT_LIMIT + 1}
+        )) AS waits
+      FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+      WHERE r.run_id IN ${sql.in(runIds)}
+    `.pipe(Effect.mapError((cause) => toHostError("readActivityDayEvidence", cause)));
+    return yield* Effect.forEach(rows, ({ waits: encodedWaits, ...run }) =>
+      decodeDayWaits(encodedWaits).pipe(
+        Effect.map((waits) => ({
+          ...run, waits: waits.slice(0, BOT_ACTIVITY_DAY_WAIT_LIMIT),
+          waitsTruncated: waits.length > BOT_ACTIVITY_DAY_WAIT_LIMIT,
+        })),
+        Effect.mapError((cause) => toHostError("readActivityDayEvidence", cause)),
+      ),
+    );
+  });
 
 /** An active run is silent when its last progress, or its request, is older than the cutoff. */
 export const readSilentRunCandidates = Effect.fn("botHostAdapter.readSilentRunCandidates")(
@@ -627,6 +679,7 @@ const layerBotServerHostLive = Layer.effect(
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
         `.pipe(Effect.mapError((cause) => toHostError("readOpenSessions", cause)));
       }),
+      readActivityDayEvidence: makeReadActivityDayEvidence(sql),
       readSessions: Effect.fn("botHostAdapter.readSessions")(function* (input) {
         const { rows, hasMore } = yield* readBotSessionRows(input).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
