@@ -337,6 +337,26 @@ describe("bot server module", () => {
         },
       });
       open = pending;
+      const ticketRows =
+        "1. [工具](t3-thread://v1/tool-ticket)：2 Asana\n2. [旅行](t3-thread://v1/trip-ticket)：2 杭州";
+      const originalAnswer = { threadId: "tool-ticket", message: "选第二个" };
+      for (const menu of [
+        `Two tickets are waiting on a decision, so I need to know which one "第二个" is for:\n\n${ticketRows}\n\nReply with 1 or 2.`,
+        ticketRows,
+      ]) {
+        clarification.question = menu;
+        expect(yield* hook("mcp__t3-code__t3_thread_send", originalAnswer)).toEqual({});
+      }
+      for (const footer of [
+        "Or send it to [another ticket](t3-thread://v1/another-ticket).",
+        "Reply with 1 for 杭州 or 2 for Asana.",
+        "Reply with 1 or 3.",
+      ]) {
+        clarification.question = `Which ticket?\n${ticketRows}\n${footer}`;
+        expect(yield* hook("mcp__t3-code__t3_thread_send", originalAnswer)).toMatchObject({
+          hookSpecificOutput: { permissionDecision: "deny" },
+        });
+      }
       clarification.answer = "选第一个";
       for (const option of ["选", "选项 1 是"]) {
         clarification.question = `两个工单都在等你选，你要的是哪一个？请回复编号：\n\n1. [工具](t3-thread://v1/tool-ticket)：${option} Trello\n2. [旅行](t3-thread://v1/trip-ticket)：${option} 苏州`;
