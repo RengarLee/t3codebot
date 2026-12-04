@@ -5,6 +5,8 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Digest from "effect/crypto/Digest";
 
@@ -14,6 +16,7 @@ import { readHomeTicketReply } from "./homeTicketReply.ts";
 import type {
   BotHostHomeDispatch,
   BotHostHomeRoutingSource,
+  BotHostHomeVerificationRuntime,
   BotHostOrchestrationShape,
 } from "./host.ts";
 
@@ -21,6 +24,7 @@ export interface HomeRoutingInput {
   readonly threadId: string;
   readonly runId: string;
   readonly message: { readonly messageId: string };
+  readonly runtimePolicy?: { readonly cwd: string | null };
   readonly resume?: boolean;
   readonly restartContinuationOfRunId?: string;
 }
@@ -82,6 +86,7 @@ export function makeHomeRoutingTurn(options: {
   readonly reconcileOnly?: boolean;
   readonly readDispatch: (threadId: string) => Effect.Effect<BotHostHomeDispatch | null>;
   readonly decideDirect: (draft: string) => Effect.Effect<HomeDirectDecision>;
+  readonly choiceMenu?: Effect.Effect<string | null>;
   readonly ticketHost?:
     | Pick<BotHostOrchestrationShape, "readHomeRoutingSource" | "readHomeDispatch">
     | undefined;
@@ -91,6 +96,12 @@ export function makeHomeRoutingTurn(options: {
   const launches = new Map<string, { id: string; projectId: string; firstText: string }>();
   const deferred = new Map<string, string>();
   const settledCalls = new Set<string>();
+  const possibleActions = new Set<string | undefined>();
+  const denied = new Set<string>();
+  const observeTool = (name: unknown, id: string | undefined) => {
+    attemptedTool = true;
+    if (name !== "Read" && name !== "mcp__t3-code__t3_thread_read") possibleActions.add(id);
+  };
   const ticketActions = new Map<
     string,
     Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>
@@ -100,10 +111,35 @@ export function makeHomeRoutingTurn(options: {
   let closed = false;
   let approvedText = "";
   let draft = "";
-  let directDecision: HomeDirectDecision | undefined;
-  const decide = Effect.fnUntraced(function* (text: string) {
-    directDecision ??= yield* options.decideDirect(text);
-    return directDecision;
+  const unresolved = { kind: "unresolved" } as const;
+  let decision: Deferred.Deferred<HomeDirectDecision> | undefined;
+  const cancelled = Deferred.makeUnsafe<HomeDirectDecision>();
+  const cancel = () => Deferred.doneUnsafe(cancelled, Effect.succeed(unresolved));
+  const menu = () =>
+    !options.reconcileOnly &&
+    !launches.size &&
+    [...possibleActions].every((id) => id !== undefined && denied.has(id))
+      ? (options.choiceMenu ?? Effect.succeed(null))
+      : Effect.succeed(null);
+  const decide = Effect.fnUntraced(function* (text: string, signal?: AbortSignal) {
+    if (!text.trim() || signal?.aborted) return unresolved;
+    if (decision) return yield* Deferred.await(decision);
+    const pending = Deferred.makeUnsafe<HomeDirectDecision>();
+    decision = pending;
+    signal?.addEventListener("abort", cancel, { once: true });
+    return yield* options.decideDirect(text).pipe(
+      Effect.raceFirst(Deferred.await(cancelled)),
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          signal?.removeEventListener("abort", cancel);
+          Deferred.doneUnsafe(
+            pending,
+            Effect.succeed(Exit.isSuccess(exit) ? exit.value : unresolved),
+          );
+        }),
+      ),
+      Effect.catchCause(() => Effect.succeed(unresolved)),
+    );
   });
   const canCorrect = () =>
     !closed &&
@@ -114,6 +150,12 @@ export function makeHomeRoutingTurn(options: {
     !turn.resume &&
     turn.restartContinuationOfRunId === undefined;
   return {
+    noteToolAttempt() {
+      attemptedTool = true;
+    },
+    denyTool(id: string) {
+      denied.add(id);
+    },
     preTool: Effect.fnUntraced(function* (
       hook: HomePreToolInput,
       toolUseId: string | undefined,
@@ -127,6 +169,7 @@ export function makeHomeRoutingTurn(options: {
       ) {
         return refuseTool("Home is verifying this turn. Do not repeat its actions.");
       }
+      observeTool(hook.tool_name, toolUseId);
       if (hook.tool_name !== launchTool) return {};
       if (!toolUseId || !isToolArgs(hook.tool_input) || !options.dispatches || !sourceId) {
         return refuseTool("Home could not bind this dispatch to the original message.");
@@ -186,7 +229,14 @@ export function makeHomeRoutingTurn(options: {
         );
       }
       if (item.runId === turn.runId && item.type === "dynamic_tool") {
-        attemptedTool = true;
+        const id = item.nativeItemRef?.nativeId ?? undefined;
+        observeTool(item.toolName, id);
+        if (
+          id &&
+          (item.toolNonExecutionKind === "denied" ||
+            item.toolNonExecutionKind === "permission_denied")
+        )
+          denied.add(id);
         if (
           item.toolName === "mcp__t3-code__t3_thread_send" ||
           item.toolName === "mcp__t3-code__t3_thread_organize"
@@ -205,7 +255,8 @@ export function makeHomeRoutingTurn(options: {
     },
     stop: Effect.fnUntraced(function* (lastText: string | undefined, signal?: AbortSignal) {
       if (!canCorrect() || signal?.aborted || !lastText?.trim()) return {};
-      if ((yield* decide(lastText)).kind !== "dispatch" || !canCorrect() || signal?.aborted)
+      if (yield* menu()) return {};
+      if ((yield* decide(lastText, signal)).kind !== "dispatch" || !canCorrect() || signal?.aborted)
         return {};
       corrected = true;
       return {
@@ -216,7 +267,10 @@ export function makeHomeRoutingTurn(options: {
     }),
     finish: Effect.fnUntraced(function* (status: string, result: string | undefined) {
       closed = true;
-      if (status === "interrupted" || status === "cancelled") return { text: "" };
+      if (status === "interrupted" || status === "cancelled") {
+        cancel();
+        return { text: "" };
+      }
       const rows =
         sourceId && options.dispatches
           ? yield* options.dispatches
@@ -257,32 +311,31 @@ export function makeHomeRoutingTurn(options: {
             (options.reconcileOnly || rows.length === launches.size)
           )
             return { text: approvedText };
-        } else if (
-          status === "completed" &&
-          rows &&
-          !options.reconcileOnly &&
-          !launches.size &&
-          ticketActions.size &&
-          ticketHost
-        ) {
-          const replies = yield* Effect.forEach([...ticketActions.values()], (item) =>
-            readHomeTicketReply(ticketHost, turn.threadId, item).pipe(
-              Effect.orElseSucceed(() => null),
-            ),
+        } else if (status === "completed" && rows && !options.reconcileOnly && !launches.size) {
+          const actions = [...ticketActions.values()].filter(
+            (item) => !item.nativeItemRef?.nativeId || !denied.has(item.nativeItemRef.nativeId),
           );
-          approvedText = replies.flatMap((reply) => (reply ? [reply.link] : [])).join("\n");
-          if (replies.every((reply) => reply !== null)) return { text: approvedText };
-        } else if (
-          status === "completed" &&
-          rows &&
-          !options.reconcileOnly &&
-          !attemptedTool &&
-          !corrected
-        ) {
-          const decision = yield* decide(result ?? draft);
-          if (decision.kind === "reply") {
-            approvedText = decision.text;
-            return { text: approvedText };
+          if (actions.length && ticketHost) {
+            const replies = yield* Effect.forEach(actions, (item) =>
+              readHomeTicketReply(ticketHost, turn.threadId, item).pipe(
+                Effect.orElseSucceed(() => null),
+              ),
+            );
+            approvedText = replies.flatMap((reply) => (reply ? [reply.link] : [])).join("\n");
+            if (replies.every((reply) => reply !== null)) return { text: approvedText };
+          } else {
+            const question = yield* menu();
+            if (question) {
+              approvedText = question;
+              return { text: approvedText };
+            }
+            if (!attemptedTool && !corrected) {
+              const decision = yield* decide(result ?? draft);
+              if (decision.kind === "reply" && !attemptedTool) {
+                approvedText = decision.text;
+                return { text: approvedText };
+              }
+            }
           }
         }
       }
@@ -302,15 +355,24 @@ export function makeHomeRoutingTurn(options: {
 
 export type HomeRoutingTurn = ReturnType<typeof makeHomeRoutingTurn>;
 type HomeTurn = HomeRoutingTurn | "notice" | null;
-export type OpenHomeRouting = (input: HomeRoutingInput) => Effect.Effect<HomeTurn>;
+type VerificationRuntime = () => BotHostHomeVerificationRuntime | undefined;
+export type OpenHomeRouting = (
+  input: HomeRoutingInput,
+  runtime?: VerificationRuntime,
+) => Effect.Effect<HomeTurn>;
 
 export function makeOpenHomeRouting(
   store: BotStoreShape,
   host: Pick<BotHostOrchestrationShape, "readHomeRoutingSource" | "readHomeDispatch"> | undefined,
   hasNotices: (ids: readonly string[]) => Effect.Effect<boolean>,
-  decide: (source: BotHostHomeRoutingSource, draft: string) => Effect.Effect<HomeDirectDecision>,
+  decide: (
+    source: BotHostHomeRoutingSource,
+    draft: string,
+    runtime: BotHostHomeVerificationRuntime | undefined,
+  ) => Effect.Effect<HomeDirectDecision>,
+  choiceMenu?: (homeId: string, source: BotHostHomeRoutingSource) => Effect.Effect<string | null>,
 ): OpenHomeRouting {
-  return Effect.fn("bot.openHomeRouting")(function* (turn) {
+  return Effect.fn("bot.openHomeRouting")(function* (turn, runtime) {
     const home = yield* store.getHome(MAIN_BOT_ID).pipe(Effect.result);
     if (home._tag === "Success" && home.success?.homeThreadId !== turn.threadId) return null;
     const original =
@@ -358,12 +420,20 @@ export function makeOpenHomeRouting(
       source,
       dispatches: store.homeDispatches,
       ticketHost: host,
+      ...(source && human && choiceMenu ? { choiceMenu: choiceMenu(turn.threadId, source) } : {}),
       projectId: home._tag === "Success" ? (home.success?.projectId ?? undefined) : undefined,
       reconcileOnly: !human || recovering || previous === null || previous.length > 0,
       readDispatch: (id) =>
         host?.readHomeDispatch?.(id).pipe(Effect.orElseSucceed(() => null)) ?? Effect.succeed(null),
-      decideDirect: (draft) =>
-        source && human ? decide(source, draft) : Effect.succeed({ kind: "unresolved" }),
+      decideDirect: Effect.fnUntraced(function* (draft) {
+        if (!source || !human) return { kind: "unresolved" } as const;
+        const claimed = yield* store.homeDispatches
+          .claimDirectVerification(turn.threadId, source.messageId)
+          .pipe(Effect.orElseSucceed(() => false));
+        return claimed
+          ? yield* decide(source, draft, runtime?.())
+          : ({ kind: "unresolved" } as const);
+      }),
     });
   });
 }
@@ -371,30 +441,49 @@ export function makeOpenHomeRouting(
 export function makeClaudeHomeSession(open: OpenHomeRouting) {
   let turn: HomeTurn = null;
   let promptId: string | undefined;
+  let model: string | undefined;
+  let launch: Omit<BotHostHomeVerificationRuntime, "model" | "cwd"> | undefined;
   const controlled = () => (typeof turn === "object" ? turn : null);
   return {
     start: (input: HomeRoutingInput) =>
-      open(input).pipe(
+      open(input, () =>
+        model && launch && input.runtimePolicy?.cwd
+          ? { ...launch, model, cwd: input.runtimePolicy.cwd }
+          : undefined,
+      ).pipe(
         Effect.tap((next) =>
           Effect.sync(() => {
             turn = next;
             promptId = undefined;
+            model = undefined;
           }),
         ),
       ),
     hold: (event: Publication) => controlled()?.hold(event) ?? false,
+    selectModel: (selected: string) => {
+      model = selected;
+    },
+    bindLaunch: (value: typeof launch) => {
+      launch = value;
+    },
     separateSteer: () => turn !== null,
     bindPrompt: (hook: { prompt_id?: string | undefined; agent_id?: string | undefined }) => {
       if (controlled() && !hook.agent_id) promptId ??= hook.prompt_id;
     },
     preTool: (hook: HomePreToolInput, toolUseId: string | undefined) => {
       const owner = turn;
+      if (promptId && hook.prompt_id === promptId && !hook.agent_id)
+        controlled()?.noteToolAttempt();
       return Effect.suspend(() =>
         owner !== turn ||
         (controlled() && (!promptId || hook.prompt_id !== promptId || hook.agent_id))
           ? Effect.succeed(refuseTool("The Home turn that requested this action has ended."))
           : (controlled()?.preTool(hook, toolUseId) ?? Effect.succeed({})),
       );
+    },
+    denyTool: (hook: HomePreToolInput, id: string | undefined) => {
+      if (id && promptId && hook.prompt_id === promptId && !hook.agent_id)
+        controlled()?.denyTool(id);
     },
     stop: (
       input: {

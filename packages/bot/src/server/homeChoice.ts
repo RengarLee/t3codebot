@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { BOT_SESSION_RECEIPT_JSON_SCHEMA } from "../contracts.ts";
 import type { BotHomeDeps } from "./home.ts";
+import type { BotHostHomeRoutingSource } from "./host.ts";
 import { formatSessionLink, readOpenSnapshot } from "./openSessions.ts";
 
 const TICKET_ACTIONS: ReadonlySet<string> = new Set([
@@ -70,16 +71,17 @@ function numberedTicketLinks(question: string) {
   return links;
 }
 
-export const checkHomeChoice = Effect.fn("bot.checkHomeChoice")(function* (
+const readHomeChoice = Effect.fn("bot.readHomeChoice")(function* (
   deps: BotHomeDeps,
   homeThreadId: string,
-  toolName: string,
-  toolInput: unknown,
+  source?: BotHostHomeRoutingSource,
 ) {
   const { readHomeChoiceTurn } = deps.orchestration;
-  if (!readHomeChoiceTurn || !TICKET_ACTIONS.has(toolName)) return null;
+  if (!readHomeChoiceTurn) return null;
   const turn = yield* readHomeChoiceTurn(homeThreadId);
-  if (turn === null) return null;
+  if (!turn || (source && (turn.messageId !== source.messageId || turn.text !== source.text))) {
+    return null;
+  }
   const choice = bareChoice(turn.text);
   if (choice === null) return null;
   const { threads, receipts } = yield* readOpenSnapshot(deps);
@@ -94,10 +96,49 @@ export const checkHomeChoice = Effect.fn("bot.checkHomeChoice")(function* (
     const ticket = threads.find(
       (thread) => formatSessionLink(thread.threadId, thread.title) === link,
     );
-    if (
-      !ticket ||
-      !waiting.some((r) => r.threadId === ticket.threadId && r.receivedAt <= clarification.askedAt)
-    ) {
+    const pending = waiting.find(
+      (r) => r.threadId === ticket?.threadId && r.receivedAt <= clarification.askedAt,
+    );
+    return {
+      kind: "selection",
+      threadId: pending?.threadId,
+      answer: clarification.answer,
+    } as const;
+  }
+  if (waiting.length < 2) return null;
+  const waitingIds = new Set(waiting.map((receipt) => receipt.threadId));
+  const menu = threads
+    .filter((thread) => waitingIds.has(thread.threadId))
+    .map((thread, index) => `${index + 1}. ${formatSessionLink(thread.threadId, thread.title)}`);
+  return { kind: "menu", menu } as const;
+});
+
+export const readHomeChoiceMenu = Effect.fn("bot.readHomeChoiceMenu")(function* (
+  deps: BotHomeDeps,
+  homeThreadId: string,
+  source: BotHostHomeRoutingSource,
+) {
+  if (!source.isDirectUser || source.hasAttachments || bareChoice(source.text) === null)
+    return null;
+  const choice = yield* readHomeChoice(deps, homeThreadId, source);
+  if (choice?.kind !== "menu") return null;
+  const question = /\p{Script=Han}/u.test(source.text)
+    ? "你想把这个选择发给哪个会话？回复编号即可。"
+    : "Which ticket should receive your answer? Reply with its number.";
+  return [question, ...choice.menu].join("\n");
+});
+
+export const checkHomeChoice = Effect.fn("bot.checkHomeChoice")(function* (
+  deps: BotHomeDeps,
+  homeThreadId: string,
+  toolName: string,
+  toolInput: unknown,
+) {
+  if (!TICKET_ACTIONS.has(toolName)) return null;
+  const choice = yield* readHomeChoice(deps, homeThreadId);
+  if (!choice) return null;
+  if (choice.kind === "selection") {
+    if (choice.threadId === undefined) {
       return "That ticket number no longer identifies a pending decision from the menu. Ask the user which ticket and option they mean.";
     }
     if (
@@ -105,27 +146,22 @@ export const checkHomeChoice = Effect.fn("bot.checkHomeChoice")(function* (
       isTicketSend(toolInput) &&
       (toolInput.environmentId === undefined ||
         toolInput.environmentId === deps.orchestration.localEnvironmentId) &&
-      toolInput.threadId === ticket.threadId &&
-      toolInput.message === clarification.answer
+      toolInput.threadId === choice.threadId &&
+      toolInput.message === choice.answer
     ) {
       return null;
     }
     return [
       "The user selected this ticket. Retry t3_thread_send now with these exact arguments. Omit environmentId to send locally.",
       encodeJson({
-        threadId: ticket.threadId,
-        message: clarification.answer,
+        threadId: choice.threadId,
+        message: choice.answer,
         outputSchema: BOT_SESSION_RECEIPT_JSON_SCHEMA,
       }),
     ].join("\n");
   }
-  if (waiting.length < 2) return null;
-  const waitingIds = new Set(waiting.map((receipt) => receipt.threadId));
-  const menu = threads
-    .filter((thread) => waitingIds.has(thread.threadId))
-    .map((thread, index) => `${index + 1}. ${formatSessionLink(thread.threadId, thread.title)}`);
   return [
     "Ask which ticket should receive the original answer in one sentence inviting a number. Copy these lines beneath it and end the turn.",
-    ...menu,
+    ...choice.menu,
   ].join("\n");
 });

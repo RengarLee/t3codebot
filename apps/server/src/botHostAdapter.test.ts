@@ -90,6 +90,7 @@ import {
   layerBotServerHostLive,
   layerHomeThreadManagement,
   makeBotRequestAuthorizer,
+  makeGenerateHomeVerification,
   makeReadActivityDayEvidence,
   makeReadHomeBanEvidence,
   makeReadHomeDispatch,
@@ -105,6 +106,127 @@ import {
 } from "./botHostAdapter.ts";
 
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+
+describe("Home verification on its selected Claude instance", () => {
+  const input = {
+    instructions: "Classify this message.",
+    prompt: '{"message":"Hello","draft":"Hello!"}',
+    runtime: {
+      model: "custom-home-model",
+      binaryPath: "/instances/work/claude",
+      cwd: "/work/home",
+      environment: { CLAUDE_CONFIG_DIR: "/accounts/work", CLAUDE_CODE_MAX_RETRIES: "9" },
+      settings: {
+        env: { ANTHROPIC_AUTH_TOKEN: "mock-instance-token" },
+        hooks: { SessionStart: [] },
+      },
+    },
+  };
+  const success = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    stop_reason: "end_turn",
+    permission_denials: [],
+    result: '{"kind":"dispatch"}',
+  };
+  type StartQuery = NonNullable<Parameters<typeof makeGenerateHomeVerification>[1]>;
+
+  it.effect("uses the same binary, model and private settings with a single tool-free prompt", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const opened = Promise.withResolvers<string>();
+      const finish = Promise.withResolvers<void>();
+      const query = vi.fn<StartQuery>(({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          opened.resolve(String(options?.settings));
+          await finish.promise;
+          yield success;
+        },
+        close() {
+          finish.resolve();
+        },
+      }));
+      const fiber = yield* makeGenerateHomeVerification(fs, query)(input).pipe(Effect.forkChild);
+      const settingsPath = yield* Effect.promise(() => opened.promise);
+      const [{ prompt, options }] = query.mock.calls[0]!;
+      expect(prompt).toBe(input.prompt);
+      expect(options).toMatchObject({
+        model: input.runtime.model,
+        cwd: input.runtime.cwd,
+        pathToClaudeCodeExecutable: input.runtime.binaryPath,
+        tools: [],
+        mcpServers: {},
+        strictMcpConfig: true,
+        persistSession: false,
+        maxTurns: 1,
+        permissionMode: "dontAsk",
+        env: { CLAUDE_CONFIG_DIR: "/accounts/work", CLAUDE_CODE_MAX_RETRIES: "0" },
+        extraArgs: { "safe-mode": null },
+      });
+      const settings = JSON.parse(yield* fs.readFileString(settingsPath));
+      expect(settings).toMatchObject({
+        disableAllHooks: true,
+        env: { ANTHROPIC_AUTH_TOKEN: "mock-instance-token" },
+      });
+      expect(settings).not.toHaveProperty("hooks");
+      finish.resolve();
+      expect(yield* Fiber.join(fiber)).toBe(success.result);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(yield* fs.exists(settingsPath)).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(
+    [
+      [{ ...success, is_error: true }],
+      [{ ...success, stop_reason: "max_tokens" }],
+      [{ ...success, num_turns: 2 }],
+      [{ type: "system", subtype: "model_refusal_fallback" }, success],
+      [{ type: "system", subtype: "api_retry" }, success],
+      [{ ...success, terminal_reason: "aborted_streaming" }],
+      [success, { type: "result", subtype: "error_during_execution" }],
+      [],
+    ].map((frames) => ({ frames })),
+  )("fails on incomplete or ambiguous results without retrying", ({ frames }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const query = vi.fn<StartQuery>(() => ({
+        async *[Symbol.asyncIterator]() {
+          yield* frames;
+        },
+        close() {},
+      }));
+      expect((yield* Effect.flip(makeGenerateHomeVerification(fs, query)(input)))._tag).toBe(
+        "BotHostError",
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("interrupting the turn aborts the verifier and closes the query", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const started = Promise.withResolvers<void>();
+      const stopped = Promise.withResolvers<void>();
+      const close = vi.fn(() => stopped.resolve());
+      const query: StartQuery = () => ({
+        async *[Symbol.asyncIterator]() {
+          started.resolve();
+          await stopped.promise;
+          yield success;
+        },
+        close,
+      });
+      const fiber = yield* makeGenerateHomeVerification(fs, query)(input).pipe(Effect.forkChild);
+      yield* Effect.promise(() => started.promise);
+      yield* Fiber.interrupt(fiber);
+      yield* Effect.promise(() => stopped.promise);
+      expect(close).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
 
 const message = (fields: Record<string, unknown>) =>
   ({
@@ -734,18 +856,25 @@ describe("bot host adapter", () => {
         };
         return sql`INSERT INTO orchestration_v2_projection_messages
           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
-          VALUES (${createdAt},'home',${runId},${payload.role},0,${createdAt},${createdAt},${JSON.stringify(payload)})`;
+          VALUES (${createdAt},'home',${runId},${payload.role},0,${createdAt},${createdAt},${JSON.stringify(payload)})`.pipe(
+          Effect.as(createdAt),
+        );
       };
       yield* save("completed", "选第二个", { createdBy: "agent", creationSource: "mcp" });
       yield* save("completed", "Which ticket?", { role: "assistant", createdBy: "agent" });
       yield* save("queued", "later");
       expect(yield* readHomeChoiceTurn("home")).toBeNull();
-      yield* save("running", "第一个");
-      expect(yield* readHomeChoiceTurn("home")).toEqual({ text: "第一个", clarification: null });
+      const firstId = yield* save("running", "第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: firstId,
+        text: "第一个",
+        clarification: null,
+      });
       yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json =
         json_set(payload_json, '$.createdBy', 'user', '$.creationSource', 'web')
         WHERE run_id = 'completed' AND role = 'user'`;
       expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: firstId,
         text: "第一个",
         clarification: {
           answer: "选第二个",
@@ -756,11 +885,16 @@ describe("bot host adapter", () => {
       yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE run_id = 'running'`;
       yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
       expect(yield* readHomeChoiceTurn("home")).toBeNull();
-      yield* save("running", "选第一个");
+      const nextId = yield* save("running", "选第一个");
       yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
-      expect(yield* readHomeChoiceTurn("home")).toEqual({ text: "选第一个", clarification: null });
-      yield* save("running", "旅行选第一个");
       expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: nextId,
+        text: "选第一个",
+        clarification: null,
+      });
+      const travelId = yield* save("running", "旅行选第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: travelId,
         text: "旅行选第一个",
         clarification: null,
       });

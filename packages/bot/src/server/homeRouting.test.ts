@@ -7,12 +7,19 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 
 import { botDeliveryWakeDetail } from "../contracts.ts";
 import { BotStore, openBotStore, prepareBotLaunch } from "./db.ts";
-import { makeClaudeHomeSession, makeOpenHomeRouting, type HomeRoutingTurn } from "./homeRouting.ts";
+import {
+  makeClaudeHomeSession,
+  makeOpenHomeRouting,
+  type HomeDirectDecision,
+  type HomeRoutingTurn,
+} from "./homeRouting.ts";
 import type { BotHostHomeDispatch, BotHostHomeRoutingSource } from "./host.ts";
 
 const isRequestKey = Schema.is(OrchestratorMcpClientRequestId);
@@ -50,6 +57,9 @@ const fixture = Effect.gen(function* () {
   yield* store.upsertHome("main", { homeThreadId: turn.threadId, projectId: "bot" });
   const sources = new Map([[source.messageId, source]]);
   const workers = new Map<string, BotHostHomeDispatch>();
+  const checks: string[] = [];
+  const menus = new Map<string, string>();
+  let verdict: Effect.Effect<HomeDirectDecision> = Effect.succeed({ kind: "dispatch" });
   const open = makeOpenHomeRouting(
     store,
     {
@@ -58,7 +68,12 @@ const fixture = Effect.gen(function* () {
       readHomeDispatch: (id) => Effect.succeed(workers.get(id) ?? null),
     },
     (ids) => store.hasHomeDeliveryNotices(ids).pipe(Effect.orDie),
-    () => Effect.succeed({ kind: "dispatch" }),
+    (original) =>
+      Effect.suspend(() => {
+        checks.push(original.messageId);
+        return verdict;
+      }),
+    (_homeId, original) => Effect.sync(() => menus.get(original.messageId) ?? null),
   );
   const route = yield* open(turn);
   if (!route || route === "notice") throw new Error("Expected a direct Home turn");
@@ -90,7 +105,19 @@ const fixture = Effect.gen(function* () {
     };
     return worker;
   });
-  return { store, route, open, prepare, workers, sources };
+  return {
+    store,
+    route,
+    open,
+    prepare,
+    workers,
+    sources,
+    checks,
+    menus,
+    decideWith: (next: Effect.Effect<HomeDirectDecision>) => {
+      verdict = next;
+    },
+  };
 });
 
 function completedTool(route: HomeRoutingTurn, id: string) {
@@ -124,7 +151,7 @@ function completedTool(route: HomeRoutingTurn, id: string) {
 
 it.effect("reports both committed workers when the second tool response is lost", () =>
   Effect.gen(function* () {
-    const { workers, prepare, route } = yield* fixture;
+    const { workers, prepare, route, checks } = yield* fixture;
     const first = yield* prepare("translation", "Translate the greeting.");
     workers.set(first.threadId, first);
     completedTool(route, first.threadId);
@@ -136,6 +163,7 @@ it.effect("reports both committed workers when the second tool response is lost"
     expect(yield* route.finish("completed", "A fabricated result")).toEqual({
       text: [first.link, second.link].join("\n"),
     });
+    expect(checks).toEqual([]);
   }),
 );
 
@@ -152,6 +180,26 @@ it.effect("a second topic refused during a pending launch does not count as disp
       failure: { class: "validation_error", retryable: false },
     });
   }),
+);
+
+it.effect.each(["no tools", "read", "denied", "unknown"] as const)(
+  "publishes only a native ticket menu after %s and never calls the verifier",
+  (action) =>
+    Effect.gen(function* () {
+      const { route, checks, menus } = yield* fixture;
+      menus.set(source.messageId, "Which ticket?\n1. First\n2. Second");
+      if (action !== "no tools") {
+        const tool = action === "read" ? "Read" : "mcp__t3-code__t3_thread_send";
+        yield* route.preTool({ tool_name: tool, tool_input: {} }, "call");
+        if (action === "denied") route.denyTool("call");
+      }
+      expect(yield* route.stop(stop.last_assistant_message)).toEqual({});
+      const finished = yield* route.finish("completed", "Unverified user's draft");
+      if (action === "unknown")
+        expect(finished).toMatchObject({ text: "", failure: { retryable: false } });
+      else expect(finished).toEqual({ text: menus.get(source.messageId) });
+      expect(checks).toEqual([]);
+    }),
 );
 
 it.effect("binds long native message IDs to valid, distinct MCP request keys", () =>
@@ -233,10 +281,11 @@ it.effect("a provider exit after native commit retains the worker link", () =>
 
 it.effect("corrects a direct answer at most once and preserves a user interruption", () =>
   Effect.gen(function* () {
-    const { open } = yield* fixture;
+    const { open, sources, checks } = yield* fixture;
     for (const status of ["completed", "interrupted"] as const) {
       const session = makeClaudeHomeSession(open);
-      yield* session.start(turn);
+      sources.set(status, { ...source, messageId: status });
+      yield* session.start({ ...turn, message: { messageId: status } });
       session.bindPrompt(stop);
       expect(yield* session.stop({ ...stop, prompt_id: "earlier-prompt" })).toEqual({});
       expect(yield* session.stop({ ...stop, agent_id: "worker" })).toEqual({});
@@ -252,7 +301,59 @@ it.effect("corrects a direct answer at most once and preserves a user interrupti
         expect(outcome).toEqual({ text: "" });
       }
     }
+    expect(checks).toEqual(["completed", "interrupted"]);
   }),
+);
+
+it.effect(
+  "shares one pending verification between Stop and the final snapshot for the original user message",
+  () =>
+    Effect.gen(function* () {
+      const { route, open, checks, decideWith } = yield* fixture;
+      const started = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<HomeDirectDecision>();
+      decideWith(Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(answer))));
+      const stopped = yield* Effect.forkChild(route.stop("Earlier draft"));
+      yield* Deferred.await(started);
+      const final = yield* Effect.forkChild(route.finish("completed", "Later draft"));
+      yield* Deferred.succeed(answer, { kind: "reply", text: "Merci !" });
+      expect(yield* Fiber.join(stopped)).toEqual({});
+      expect(yield* Fiber.join(final)).toEqual({ text: "Merci !" });
+      const replay = yield* open(turn);
+      if (!replay || replay === "notice") throw new Error("Expected a direct Home turn");
+      expect(yield* replay.finish("completed", "Still a task answer")).toMatchObject({
+        failure: { retryable: false },
+      });
+      expect(checks).toEqual([source.messageId]);
+    }),
+);
+
+it.effect(
+  "cancels a pending verifier with the native Stop and cannot reuse its draft as success",
+  () => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { route, checks, decideWith } = yield* fixture;
+      const started = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      decideWith(
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.ensuring(Deferred.succeed(closed, undefined)),
+        ),
+      );
+      const stopped = yield* Effect.forkChild(route.stop("Premature answer", controller.signal));
+      yield* Deferred.await(started);
+      controller.abort();
+      expect(yield* Fiber.join(stopped)).toEqual({});
+      yield* Deferred.await(closed);
+      expect(yield* route.finish("completed", "Premature answer")).toMatchObject({
+        text: "",
+        failure: { retryable: false },
+      });
+      expect(checks).toEqual([source.messageId]);
+    });
+  },
 );
 
 it.effect(

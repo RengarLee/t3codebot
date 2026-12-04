@@ -12,6 +12,7 @@ import { SkillNameSchema } from "../contracts.ts";
 import { guardUnavailableMessage } from "./banMessages.ts";
 import { claudeHomePromptHooks } from "./homePrompt.ts";
 import { makeClaudeHomeSession, makeHomeRoutingTurn, type OpenHomeRouting } from "./homeRouting.ts";
+import type { BotHostHomeVerificationRuntime } from "./host.ts";
 import type { BotSkillRoots } from "./skillRoots.ts";
 
 export { makeHomeRoutingTurn };
@@ -88,17 +89,38 @@ export function claudeHomeTools<T extends ClaudeTools>(
 }
 
 export function claudeOptions<Hook extends (...args: never[]) => Promise<unknown>>(
-  base: { readonly tools: ClaudeTools; readonly hooks?: Record<string, { hooks: Hook[] }[]> },
+  base: {
+    readonly tools: ClaudeTools;
+    readonly hooks?: Record<string, { hooks: Hook[] }[]>;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly pathToClaudeCodeExecutable?: string;
+    readonly settings?: string | Readonly<Record<string, unknown>>;
+  },
   thread: {
     readonly resume: boolean;
     readonly botThreadInstructions?: string;
     readonly clock?: Clock.Clock;
     readonly onPreToolUse?: Hook;
     readonly bindHomePrompt?: (input: ClaudeHookInput) => void;
+    readonly bindHomeLaunch?: (
+      launch: Omit<BotHostHomeVerificationRuntime, "model" | "cwd"> | undefined,
+    ) => void;
   },
   args: Record<string, string | null>,
 ) {
   const { botThreadInstructions: instructions, onPreToolUse } = thread;
+  if (instructions) {
+    thread.bindHomeLaunch?.(
+      base.env && typeof base.settings !== "string"
+        ? {
+            environment: base.env,
+            binaryPath: base.pathToClaudeCodeExecutable,
+            settings: base.settings,
+            settingSources: args["setting-sources"] ?? undefined,
+          }
+        : undefined,
+    );
+  }
   const promptHooks = claudeHomePromptHooks(instructions, thread.resume, thread.clock).map(
     (hook, index) =>
       index === 0 && thread.bindHomePrompt
@@ -321,11 +343,11 @@ export function makeBotToolGuardRegistry(
             registered.closeUnsafe();
           }),
       ).pipe(Effect.asVoid),
-    openHomeRouting: Effect.fn("bot.openRegisteredHomeRouting")(function* (turn) {
+    openHomeRouting: Effect.fn("bot.openRegisteredHomeRouting")(function* (turn, runtime) {
       if (unguarded()) return null;
       const ready = yield* registered.await.pipe(Effect.timeoutOption(REGISTRATION_WAIT));
       if (Option.isSome(ready) && current !== undefined) {
-        return yield* current.openHomeRouting?.(turn) ?? Effect.succeed(null);
+        return yield* current.openHomeRouting?.(turn, runtime) ?? Effect.succeed(null);
       }
       return makeHomeRoutingTurn({
         turn,
@@ -365,7 +387,10 @@ export const claudeThread = Effect.fnUntraced(function* (
   guards: BotToolGuardRegistryShape,
   turn: { readonly threadId: string; readonly appThread: { readonly projectId: string } },
   runPromise: <A>(effect: Effect.Effect<A>) => Promise<A>,
-  homeRouting?: Pick<ReturnType<typeof makeClaudeHomeSession>, "preTool" | "bindPrompt">,
+  homeRouting?: Pick<
+    ReturnType<typeof makeClaudeHomeSession>,
+    "preTool" | "denyTool" | "bindPrompt" | "bindLaunch"
+  >,
 ) {
   const thread = {
     threadId: turn.threadId,
@@ -375,12 +400,16 @@ export const claudeThread = Effect.fnUntraced(function* (
   return {
     botThreadInstructions: yield* guards.threadInstructions(turn.threadId),
     clock: yield* Clock.Clock,
-    ...(homeRouting ? { bindHomePrompt: homeRouting.bindPrompt } : {}),
+    ...(homeRouting
+      ? { bindHomePrompt: homeRouting.bindPrompt, bindHomeLaunch: homeRouting.bindLaunch }
+      : {}),
     onPreToolUse: (hookInput: ClaudeHookInput, toolUseId?: string) => {
       const bound = homeRouting?.preTool(hookInput, toolUseId);
       return runPromise(
         Effect.gen(function* () {
           const result = yield* guards.claudePreToolUse(hookInput, thread);
+          if (result.hookSpecificOutput?.permissionDecision === "deny")
+            homeRouting?.denyTool(hookInput, toolUseId);
           if (result.hookSpecificOutput || !bound) return result;
           return yield* bound;
         }),

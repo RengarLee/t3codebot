@@ -181,6 +181,15 @@ export interface BotHostHomeRoutingSource {
   readonly sourceMessageId: string | null;
 }
 
+export interface BotHostHomeVerificationRuntime {
+  readonly model: string;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly cwd: string;
+  readonly binaryPath?: string | undefined;
+  readonly settings?: Readonly<Record<string, unknown>> | undefined;
+  readonly settingSources?: string | undefined;
+}
+
 export interface BotHostHomeDispatch {
   readonly threadId: string;
   readonly environmentId: string;
@@ -265,6 +274,11 @@ export type BotHostThreadLifecycleEvent =
  */
 export interface BotHostOrchestrationShape {
   readonly localEnvironmentId?: string;
+  readonly generateHomeVerification?: (input: {
+    readonly instructions: string;
+    readonly prompt: string;
+    readonly runtime: BotHostHomeVerificationRuntime;
+  }) => Effect.Effect<string, BotHostError>;
   readonly readExecutedHomeHandoff?: (
     candidate: HomeHandoffCandidate,
   ) => Effect.Effect<string | null, BotHostError>;
@@ -275,6 +289,7 @@ export interface BotHostOrchestrationShape {
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readHomeChoiceTurn?: (threadId: string) => Effect.Effect<
     {
+      readonly messageId?: string;
       readonly text: string;
       readonly clarification: { answer: string; question: string; askedAt: string } | null;
     } | null,

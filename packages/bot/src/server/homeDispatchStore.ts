@@ -20,6 +20,20 @@ export function makeHomeDispatchStore(
   op: <A>(name: string, f: () => A) => Effect.Effect<A, BotStoreError>,
 ) {
   return {
+    claimDirectVerification: (homeId: string, sourceMessageId: string) =>
+      op(
+        "claimHomeDirectVerification",
+        () =>
+          db
+            .prepare(`
+          INSERT INTO bot_settings(key, value)
+          SELECT 'home-direct-verification:' || json_array(?, ?), '1'
+          WHERE NOT EXISTS (
+            SELECT 1 FROM bot_home_dispatch_requests WHERE home_id = ? AND source_message_id = ?
+          ) ON CONFLICT(key) DO NOTHING
+        `)
+            .run(homeId, sourceMessageId, homeId, sourceMessageId).changes === 1,
+      ),
     begin: (homeId: string, sourceMessageId: string, requestKey: string) =>
       op("beginHomeDispatch", () => {
         const insert = db

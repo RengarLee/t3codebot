@@ -57,7 +57,9 @@ import { makeBotFileService } from "./botFiles.ts";
 import { BotStore, openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
-import { checkHomeChoice } from "./homeChoice.ts";
+import { checkHomeChoice, readHomeChoiceMenu } from "./homeChoice.ts";
+import { makeOpenHomeRouting } from "./homeRouting.ts";
+import { verifyHomeDirect } from "./homeDirectVerification.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
@@ -235,6 +237,17 @@ export const botHttpRoutesLayer = Layer.unwrap(
             ),
             Effect.orElseSucceed(() => ""),
           ),
+        makeOpenHomeRouting(
+          store,
+          host.orchestration,
+          (ids) => store.hasHomeDeliveryNotices(ids).pipe(Effect.orElseSucceed(() => false)),
+          (source, draft, runtime) =>
+            runtime
+              ? verifyHomeDirect(host.orchestration, { source, draft, runtime })
+              : Effect.succeed({ kind: "unresolved" }),
+          (homeId, source) =>
+            readHomeChoiceMenu(homeDeps, homeId, source).pipe(Effect.orElseSucceed(() => null)),
+        ),
       );
     }
     yield* ensureMainBot;

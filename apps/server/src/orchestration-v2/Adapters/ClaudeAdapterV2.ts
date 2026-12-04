@@ -14211,6 +14211,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     );
             yield* homeRouting.start(turnInput);
             const querySession = yield* openQuery(turnInput, nativeThreadId, queryPolicy);
+            homeRouting.selectModel(querySession.selection.apiModelId);
             yield* applySessionTitle(querySession.query, nativeThreadId, turnInput.appThread.title);
             const autoCompactWindow = yield* resolveAutoCompactWindow(
               querySession.settingsCwd,
