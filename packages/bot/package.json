@@ -28,6 +28,18 @@
       "types": "./src/server/eventSync.ts",
       "import": "./src/server/eventSync.ts"
     },
+    "./server/homePrompt": {
+      "types": "./src/server/homePrompt.ts",
+      "import": "./src/server/homePrompt.ts"
+    },
+    "./server/homeContext": {
+      "types": "./src/server/homeContext.ts",
+      "import": "./src/server/homeContext.ts"
+    },
+    "./server/providerTurn": {
+      "types": "./src/server/providerTurn.ts",
+      "import": "./src/server/providerTurn.ts"
+    },
     "./server/host": {
       "types": "./src/server/host.ts",
       "import": "./src/server/host.ts"

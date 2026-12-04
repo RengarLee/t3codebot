@@ -1,10 +1,5 @@
 import { configureBotHttpFetch } from "@t3tools/bot/web/apiClient";
-import {
-  isThreadOutsideBotProjects,
-  useBotList,
-  useBotReceipts,
-  useBotProjectIds,
-} from "@t3tools/bot/web/botList";
+import { isThreadOutsideBotProjects, useBotList, useBotProjectIds } from "@t3tools/bot/web/botList";
 import { createBotTranslator } from "@t3tools/bot/web/i18n";
 import { useBotClientPreferences } from "@t3tools/bot/web/preferences";
 import { SidebarMainBotEntry } from "@t3tools/bot/web/SidebarMainBotEntry";
@@ -20,7 +15,6 @@ import {
   useServerConfigs,
   useThreadShell,
   useThreadShells,
-  useThreadShellsForProjectRefs,
 } from "../../state/entities";
 import {
   useEnvironmentHttpBaseUrl,
@@ -37,7 +31,7 @@ import {
 import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { useSnoozeWakeClock } from "../Sidebar.logic";
 import { BotSessionStatusPills, countBotActiveSessionStatuses } from "../bots/BotThreadDetails";
-import { isBotTicketThread } from "../bots/botTicketStatus";
+import { useBotTicketThreads } from "../bots/useBotTicketThreads";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -98,12 +92,7 @@ export function SidebarBotsBar() {
           )}
           renderBotTrailing={(bot) =>
             environmentId === null ? null : (
-              <BotSidebarStatusPills
-                bot={bot}
-                bots={bots}
-                environmentId={environmentId}
-                locale={locale}
-              />
+              <BotSidebarStatusPills bot={bot} environmentId={environmentId} locale={locale} />
             )
           }
         />
@@ -114,31 +103,16 @@ export function SidebarBotsBar() {
 
 function BotSidebarStatusPills({
   bot,
-  bots,
   environmentId,
   locale,
 }: {
   readonly bot: BotSummary;
-  readonly bots: ReadonlyArray<BotSummary>;
   readonly environmentId: EnvironmentId;
   readonly locale: string | undefined;
 }) {
   const t = createBotTranslator(locale);
-  const projectRefs = bots.flatMap((candidate) =>
-    candidate.projectId === null
-      ? []
-      : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
-  );
-  const activeSessions = useThreadShellsForProjectRefs(projectRefs).filter(
-    (thread) =>
-      isBotTicketThread(thread) &&
-      thread.id !== bot.homeThreadId &&
-      thread.settledOverride !== "settled",
-  );
-  const receipts = useBotReceipts(
-    useEnvironmentHttpBaseUrl(environmentId),
-    activeSessions.length > 0,
-  );
+  const { threads, receipts } = useBotTicketThreads(environmentId, [bot]);
+  const activeSessions = threads.filter((thread) => thread.settledOverride !== "settled");
   const now = useSnoozeWakeClock(activeSessions);
   const { attentionCount, runningCount, doneCount } = countBotActiveSessionStatuses(
     activeSessions,

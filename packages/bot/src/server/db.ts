@@ -11,7 +11,9 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
 import {
+  BOT_SESSION_RECEIPT_JSON_SCHEMA,
   DEFAULT_SKILL_REVIEW_SETTINGS,
+  MAIN_BOT_ID,
   type BotHomeRecord,
   type BotSessionReceipt,
   type SkillReviewSettings,
@@ -28,12 +30,25 @@ import {
   type NewMemoryBan,
   type MemoryStoreShape,
 } from "./memoryStore.ts";
+import { ACTIVITY_MIGRATION, makeActivityStore } from "./activityStore.ts";
+import { ACTIVITY_DAY_MIGRATION } from "./activityDay.ts";
+import { HOME_DISPATCH_MIGRATION, makeHomeDispatchStore } from "./homeDispatchStore.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
 
 /** Where a bot's sessions live: its T3 project and its Home thread there. */
 export interface BotHome {
   readonly projectId: string;
   readonly homeThreadId: string | null;
+}
+
+export interface HomeMessageKey {
+  readonly threadId: string;
+  readonly messageId: string;
+  readonly commandId: string;
+}
+
+export interface HomeHandoffCandidate extends HomeMessageKey {
+  readonly runId: string | null;
 }
 
 /**
@@ -104,6 +119,7 @@ export type NewSkillReview = Omit<SkillReviewRecord, "createdAt">;
 
 /** The validated receipt a session last handed back, keyed by its T3 thread id. */
 export interface BotSessionReceiptRecord extends BotSessionReceipt {
+  readonly hasStructuredReceipt: boolean;
   readonly threadId: string;
   readonly receivedAt: string;
   readonly runId?: string;
@@ -139,10 +155,40 @@ export class BotStoreError extends Schema.TaggedError<
 }
 
 export interface BotStoreShape {
+  readonly activity: ReturnType<typeof makeActivityStore>;
+  readonly homeDispatches: ReturnType<typeof makeHomeDispatchStore>;
   readonly sqlitePath: string;
   readonly memory: MemoryStoreShape;
   readonly getHome: (botId: string) => Effect.Effect<BotHomeRecord | null, BotStoreError>;
   readonly getHomesByBot: () => Effect.Effect<ReadonlyMap<string, BotHome>, BotStoreError>;
+  readonly isHomeThread: (threadId: string) => Effect.Effect<boolean, BotStoreError>;
+  readonly homeHandoffKeys: (
+    threadId: string,
+  ) => Effect.Effect<
+    ReadonlyArray<HomeHandoffCandidate & { readonly slot: "current" | "previous" }>,
+    BotStoreError
+  >;
+  readonly stageHomeHandoff: (
+    key: HomeMessageKey,
+    text: string,
+    keep: HomeHandoffCandidate | null,
+  ) => Effect.Effect<boolean, BotStoreError>;
+  readonly bindHomeHandoffRun: (
+    key: HomeMessageKey,
+    runId: string,
+  ) => Effect.Effect<void, BotStoreError>;
+  readonly readHomeHandoffs: (
+    threadId: string,
+    messageId: string,
+    runId: string,
+  ) => Effect.Effect<
+    ReadonlyArray<{
+      readonly commandId: string;
+      readonly runId: string | null;
+      readonly text: string;
+    }>,
+    BotStoreError
+  >;
   readonly upsertHome: (
     botId: string,
     input: { readonly homeThreadId: string | null; readonly projectId: string | null },
@@ -152,6 +198,7 @@ export interface BotStoreShape {
     threadId: string,
     receipt: BotSessionReceipt,
     runId?: string,
+    structured?: boolean,
   ) => Effect.Effect<void, BotStoreError>;
   readonly listSessionReceipts: (
     botId: string,
@@ -184,6 +231,9 @@ export interface BotStoreShape {
   readonly queueHomeNotice: (
     notice: Omit<BotHomeNotice, "batchId">,
   ) => Effect.Effect<void, BotStoreError>;
+  readonly hasHomeDeliveryNotices: (
+    ids: readonly string[],
+  ) => Effect.Effect<boolean, BotStoreError>;
   readonly readyHomeNotices: (
     now: number,
   ) => Effect.Effect<readonly BotHomeNotice[], BotStoreError>;
@@ -243,11 +293,12 @@ export interface BotStoreShape {
   readonly getSkillReviewCursor: (
     threadId: string,
   ) => Effect.Effect<SkillReviewCursorRecord | null, BotStoreError>;
-  /** Counts one more finished run for the chat, creating its cursor on the first. */
+  /** Counts a finished run once, creating the cursor on the first run. Returns null for duplicates. */
   readonly bumpSkillReviewCursor: (
     threadId: string,
     botId: string,
-  ) => Effect.Effect<SkillReviewCursorRecord, BotStoreError>;
+    runId: string,
+  ) => Effect.Effect<SkillReviewCursorRecord | null, BotStoreError>;
   /** Moves the cursor to `lastMessageId` (null keeps the old one) and zeroes the run count. */
   readonly advanceSkillReviewCursor: (
     threadId: string,
@@ -282,6 +333,45 @@ export interface BotStoreShape {
 export class BotStore extends Context.Service<BotStore, BotStoreShape>()(
   "@t3tools/bot/server/db/BotStore",
 ) {}
+
+export const botStoreLayer = (stateDir: string) =>
+  Layer.effect(
+    BotStore,
+    resolveBotStoragePaths(stateDir).pipe(
+      Effect.flatMap((paths) => openBotStore(paths.sqlitePath)),
+    ),
+  );
+
+/** Reserve ownership before the host can publish thread.created. Only a native thread is visible as a ticket. */
+export const prepareBotLaunch = Effect.fn("bot.prepareLaunch")(function* (
+  callerId: string | undefined,
+  threadId: string,
+  projectId: string,
+  input: {
+    readonly clientRequestId?: string | undefined;
+    readonly message?: string | undefined;
+    readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
+  },
+) {
+  if (callerId === undefined) return input;
+  const store = yield* Effect.serviceOption(BotStore);
+  if (store._tag === "None") return input;
+  const home = yield* store.value.getHome(MAIN_BOT_ID);
+  if (home?.homeThreadId !== callerId) return input;
+  if (input.clientRequestId !== undefined) {
+    yield* store.value.homeDispatches.reserve(callerId, input.clientRequestId, threadId, projectId);
+  }
+  if (home.projectId !== projectId) {
+    yield* store.value.activity.registerDispatch(threadId, MAIN_BOT_ID, projectId, callerId);
+  }
+  if (!input.message?.trim()) return input;
+  return {
+    message: input.message.trimStart().startsWith("[Bot session]")
+      ? input.message
+      : `[Bot session] ${input.message}`,
+    outputSchema: input.outputSchema ?? BOT_SESSION_RECEIPT_JSON_SCHEMA,
+  };
+});
 
 interface Migration {
   readonly version: number;
@@ -593,6 +683,31 @@ const MIGRATIONS: ReadonlyArray<Migration> = [
       END;
     `,
   },
+  {
+    version: 17,
+    name: "skill_review_counted_runs",
+    sql: `
+      CREATE TABLE bot_skill_review_counted_runs (
+        thread_id TEXT NOT NULL REFERENCES bot_skill_review_cursors(thread_id)
+          ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY (thread_id, run_id)
+      ) WITHOUT ROWID;
+    `,
+  },
+  { version: 18, name: "session_activity", sql: ACTIVITY_MIGRATION },
+  { version: 19, name: "activity_day_indexes", sql: ACTIVITY_DAY_MIGRATION },
+  {
+    version: 20,
+    name: "home_message_handoff",
+    sql: `CREATE TABLE bot_home_handoffs (
+      bot_id TEXT NOT NULL REFERENCES bot_homes(bot_id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL, message_id TEXT NOT NULL, command_id TEXT NOT NULL,
+      run_id TEXT, text TEXT NOT NULL, slot TEXT NOT NULL CHECK(slot IN ('current', 'previous')),
+      PRIMARY KEY (bot_id, slot), UNIQUE (bot_id, command_id)
+    )`,
+  },
+  { version: 21, name: "home_dispatch_requests", sql: HOME_DISPATCH_MIGRATION },
 ];
 
 const SKILL_REVIEW_ENABLED_KEY = "skill_review_enabled";
@@ -736,8 +851,9 @@ function runMigrations(db: NodeSqlite.DatabaseSync, appliedAt: string): void {
 
   db.exec("BEGIN IMMEDIATE");
   try {
-    // These v2 migrations shipped on preview branches at numbers later used by deliveries and bans.
+    // Preview branches used migration numbers that were later assigned to other migrations.
     db.exec(`
+      UPDATE bot_schema_migrations SET version = 18 WHERE version = 17 AND name = 'session_activity';
       UPDATE bot_schema_migrations SET version = 16 WHERE version = 15 AND name = 'v2_delivery_sources';
       UPDATE bot_schema_migrations SET version = 15 WHERE version IN (11, 14) AND name = 'receipt_external_content';
       UPDATE bot_schema_migrations SET version = 14 WHERE version IN (10, 13) AND name = 'memory_v2';
@@ -770,6 +886,43 @@ function makeBotStoreError(operation: string, cause: unknown): BotStoreError {
 }
 
 const currentIsoNow = Effect.map(DateTime.now, DateTime.formatIso);
+
+/** Legacy projects can outlive either their workspace or their entry in bots.sqlite. */
+export const getRetiredBotProjectIds = Effect.fn("bot.getRetiredProjectIds")(function* <
+  Id extends string,
+>(stateDir: string, projects: ReadonlyArray<{ readonly id: Id; readonly workspaceRoot: string }>) {
+  const directory = NodePath.join(stateDir, "bots");
+  const homes = yield* Effect.try({
+    try: () => {
+      const db = new NodeSqlite.DatabaseSync(NodePath.join(directory, "bots.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        return db
+          .prepare("SELECT bot_id, project_id FROM bot_homes WHERE project_id IS NOT NULL")
+          .all();
+      } finally {
+        db.close();
+      }
+    },
+    catch: (cause) => makeBotStoreError("readRetiredBotHomes", cause),
+  }).pipe(Effect.orElseSucceed(() => []));
+  const mainId = homes.find((row) => row.bot_id === MAIN_BOT_ID)?.project_id;
+  const retired = new Set(
+    homes.filter((row) => row.bot_id !== MAIN_BOT_ID).map((row) => row.project_id),
+  );
+  return projects
+    .filter(({ id, workspaceRoot }) => {
+      const relative = NodePath.relative(directory, workspaceRoot);
+      const normalized = NodePath.sep === "\\" ? relative.toLowerCase() : relative;
+      const segments = normalized.split(NodePath.sep);
+      const [bot, leaf] = segments;
+      const managed = segments.length === 2 && leaf === "workspace";
+      if (id === mainId || (managed && bot === MAIN_BOT_ID)) return false;
+      return retired.has(id) || (managed && !!bot && !bot.startsWith(".") && !bot.startsWith("_"));
+    })
+    .map((project) => project.id);
+});
 
 export function openBotStore(
   sqlitePath: string,
@@ -844,9 +997,81 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
   const memory = makeMemoryStore(db, tryOp);
   return {
     sqlitePath,
+    activity: makeActivityStore(db, tryOp),
+    homeDispatches: makeHomeDispatchStore(db, tryOp),
     memory,
 
     getHome: (botId) => tryOp("getHome", () => selectHome(botId)),
+
+    isHomeThread: (threadId) =>
+      tryOp(
+        "isHomeThread",
+        () =>
+          db
+            .prepare("SELECT 1 FROM bot_homes WHERE home_thread_id = ? AND project_id IS NOT NULL")
+            .get(threadId) !== undefined,
+      ),
+
+    homeHandoffKeys: (threadId) =>
+      tryOp(
+        "homeHandoffKeys",
+        () =>
+          db
+            .prepare(`
+        SELECT thread_id AS threadId, message_id AS messageId, command_id AS commandId, run_id AS runId, slot
+        FROM bot_home_handoffs WHERE thread_id = ?
+      `)
+            .all(threadId) as unknown as ReadonlyArray<
+            HomeHandoffCandidate & { slot: "current" | "previous" }
+          >,
+      ),
+
+    stageHomeHandoff: (key, text, keep) =>
+      tryOp("stageHomeHandoff", () => {
+        if (keep !== null) {
+          db.prepare(`
+            UPDATE OR REPLACE bot_home_handoffs SET slot = 'previous', run_id = COALESCE(run_id, ?)
+            WHERE thread_id = ? AND command_id = ? AND slot = 'current'
+          `).run(keep.runId, key.threadId, keep.commandId);
+        }
+        const result = db
+          .prepare(`
+            INSERT OR REPLACE INTO bot_home_handoffs (bot_id, thread_id, message_id, command_id, text, slot)
+            SELECT bot_id, home_thread_id, ?, ?, ?, 'current' FROM bot_homes
+            WHERE home_thread_id = ? AND project_id IS NOT NULL
+          `)
+          .run(key.messageId, key.commandId, text, key.threadId);
+        return result.changes > 0;
+      }),
+
+    bindHomeHandoffRun: (key, runId) =>
+      tryOp("bindHomeHandoffRun", () => {
+        db.prepare(`UPDATE bot_home_handoffs SET run_id = ?
+        WHERE thread_id = ? AND message_id = ? AND command_id = ?`).run(
+          runId,
+          key.threadId,
+          key.messageId,
+          key.commandId,
+        );
+      }),
+
+    readHomeHandoffs: (threadId, messageId, runId) =>
+      tryOp(
+        "readHomeHandoffs",
+        () =>
+          db
+            .prepare(`
+            SELECT s.command_id AS commandId, s.run_id AS runId, s.text
+            FROM bot_homes h JOIN bot_home_handoffs s ON s.bot_id = h.bot_id AND s.thread_id = h.home_thread_id
+            WHERE h.home_thread_id = ? AND s.message_id = ? AND (s.run_id = ? OR s.run_id IS NULL)
+            ORDER BY s.run_id IS NULL
+          `)
+            .all(threadId, messageId, runId) as unknown as ReadonlyArray<{
+            commandId: string;
+            runId: string | null;
+            text: string;
+          }>,
+      ),
 
     getHomesByBot: () =>
       tryOp("getHomesByBot", () => {
@@ -878,6 +1103,10 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
              project_id = excluded.project_id,
              updated_at = excluded.updated_at`,
         ).run(botId, input.homeThreadId, input.projectId, now);
+        db.prepare("DELETE FROM bot_home_handoffs WHERE bot_id = ? AND thread_id IS NOT ?").run(
+          botId,
+          input.homeThreadId,
+        );
         return {
           botId,
           homeThreadId: input.homeThreadId,
@@ -887,15 +1116,20 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
       });
     }),
 
-    upsertSessionReceipt: Effect.fn("bot.db.upsertSessionReceipt")(
-      function* (botId, threadId, receipt, runId) {
-        const now = yield* currentIsoNow;
-        yield* tryOp("upsertSessionReceipt", () => {
-          db.prepare(
-            `INSERT INTO bot_session_receipts
+    upsertSessionReceipt: Effect.fn("bot.db.upsertSessionReceipt")(function* (
+      botId,
+      threadId,
+      receipt,
+      runId,
+      structured = false,
+    ) {
+      const now = yield* currentIsoNow;
+      yield* tryOp("upsertSessionReceipt", () => {
+        db.prepare(
+          `INSERT INTO bot_session_receipts
                (thread_id, bot_id, status, outcome, artifacts_json, domains_json, skills_json,
-                received_at, read_outside_content, run_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                received_at, read_outside_content, run_id, structured)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(thread_id) DO UPDATE SET
                status = excluded.status,
                outcome = excluded.outcome,
@@ -904,28 +1138,28 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
                skills_json = excluded.skills_json,
                read_outside_content = MAX(bot_session_receipts.read_outside_content, excluded.read_outside_content),
                received_at = excluded.received_at,
-               run_id = excluded.run_id`,
-          ).run(
-            threadId,
-            botId,
-            receipt.status,
-            receipt.outcome,
-            JSON.stringify(receipt.artifacts),
-            JSON.stringify(receipt.domains ?? []),
-            JSON.stringify(receipt.skills ?? []),
-            now,
-            receipt.readOutsideContent ? 1 : 0,
-            runId ?? null,
-          );
-        });
-      },
-    ),
+               structured = excluded.structured, run_id = excluded.run_id`,
+        ).run(
+          threadId,
+          botId,
+          receipt.status,
+          receipt.outcome,
+          JSON.stringify(receipt.artifacts),
+          JSON.stringify(receipt.domains ?? []),
+          JSON.stringify(receipt.skills ?? []),
+          now,
+          receipt.readOutsideContent ? 1 : 0,
+          runId ?? null,
+          Number(structured),
+        );
+      });
+    }),
 
     listSessionReceipts: (botId, threadIds) =>
       tryOp("listSessionReceipts", () => {
         const rows = db
           .prepare(
-            `SELECT thread_id, status, outcome, artifacts_json, received_at, run_id
+            `SELECT thread_id, status, outcome, artifacts_json, domains_json, skills_json, structured, received_at, run_id
                FROM bot_session_receipts
               WHERE bot_id = ?
                 ${threadIds === undefined ? "" : "AND thread_id IN (SELECT value FROM json_each(?))"}
@@ -939,6 +1173,9 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           status: BotSessionReceipt["status"];
           outcome: string;
           artifacts_json: string;
+          domains_json: string;
+          skills_json: string;
+          structured: number;
           received_at: string;
           run_id: string | null;
         }>;
@@ -947,6 +1184,9 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           status: row.status,
           outcome: row.outcome,
           artifacts: decodeStringArray(row.artifacts_json),
+          domains: decodeStringArray(row.domains_json),
+          skills: decodeStringArray(row.skills_json),
+          hasStructuredReceipt: row.structured === 1,
           receivedAt: row.received_at,
           ...(row.run_id === null ? {} : { runId: row.run_id }),
         }));
@@ -1088,6 +1328,20 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
           notice.threadId,
         );
       }),
+
+    hasHomeDeliveryNotices: (ids) =>
+      tryOp(
+        "hasHomeDeliveryNotices",
+        () =>
+          ids.length > 0 &&
+          db
+            .prepare(`
+          SELECT COUNT(*) AS matched FROM json_each(?) requested
+          JOIN bot_home_notices n ON n.id = requested.value
+          WHERE n.kind IN ('delivery', 'urgent')
+        `)
+            .get(JSON.stringify(ids))?.matched === ids.length,
+      ),
 
     readyHomeNotices: (now) =>
       tryOp("readyHomeNotices", () =>
@@ -1289,20 +1543,40 @@ function createBotStoreFromDb(sqlitePath: string, db: NodeSqlite.DatabaseSync): 
     getSkillReviewCursor: (threadId) =>
       tryOp("getSkillReviewCursor", () => selectReviewCursor(threadId)),
 
-    bumpSkillReviewCursor: Effect.fn("bot.db.bumpSkillReviewCursor")(function* (threadId, botId) {
-      const now = yield* currentIsoNow;
-      return yield* tryOp("bumpSkillReviewCursor", () => {
-        db.prepare(
-          `INSERT INTO bot_skill_review_cursors
-             (thread_id, bot_id, last_message_id, pending_runs, updated_at)
-           VALUES (?, ?, NULL, 1, ?)
-           ON CONFLICT(thread_id) DO UPDATE SET
-             pending_runs = pending_runs + 1,
-             updated_at = excluded.updated_at`,
-        ).run(threadId, botId, now);
-        return selectReviewCursor(threadId) as SkillReviewCursorRecord;
-      });
-    }),
+    bumpSkillReviewCursor: Effect.fn("bot.db.bumpSkillReviewCursor")(
+      function* (threadId, botId, runId) {
+        const now = yield* currentIsoNow;
+        return yield* tryOp("bumpSkillReviewCursor", () => {
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            const inserted = db
+              .prepare(
+                `INSERT INTO bot_skill_review_counted_runs (thread_id, run_id) VALUES (?, ?)
+             ON CONFLICT(thread_id, run_id) DO NOTHING`,
+              )
+              .run(threadId, runId);
+            if (inserted.changes === 0) {
+              db.exec("COMMIT");
+              return null;
+            }
+            db.prepare(
+              `INSERT INTO bot_skill_review_cursors
+               (thread_id, bot_id, last_message_id, pending_runs, updated_at)
+             VALUES (?, ?, NULL, 1, ?)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               pending_runs = pending_runs + 1,
+               updated_at = excluded.updated_at`,
+            ).run(threadId, botId, now);
+            const cursor = selectReviewCursor(threadId);
+            db.exec("COMMIT");
+            return cursor;
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+        });
+      },
+    ),
 
     advanceSkillReviewCursor: Effect.fn("bot.db.advanceSkillReviewCursor")(
       function* (threadId, botId, lastMessageId) {

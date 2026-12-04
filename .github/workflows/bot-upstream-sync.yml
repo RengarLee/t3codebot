@@ -2,8 +2,9 @@ name: Bot Upstream Nightly Sync
 
 on:
   schedule:
-    # Poll upstream pingdotgg/t3code nightly releases once daily (02:00 UTC / 10:00 UTC+8).
-    - cron: "0 2 * * *"
+    # Daily upstream check at 02:23 UTC, with a fallback at 08:47 UTC.
+    - cron: "23 2 * * *"
+    - cron: "47 8 * * *"
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -56,7 +57,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EXPLICIT_TAG: ${{ inputs.upstream_tag }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
+          set -euo pipefail
+          if [[ "$SCHEDULE" == '47 8 * * *' ]]; then
+            successful_runs=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/bot-upstream-sync.yml/runs" \
+              -f branch="$GITHUB_REF_NAME" -f event=schedule -f status=success \
+              -f "created=>=$(date -u +%F)T00:00:00Z" -F per_page=1 --jq '.total_count')
+            if (( successful_runs > 0 )); then
+              echo 'Upstream sync already ran successfully today.'
+              echo 'needs_sync=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
           args=(check --github-output)
           if [[ -n "$EXPLICIT_TAG" ]]; then
             args+=(--tag "$EXPLICIT_TAG")
@@ -304,6 +319,7 @@ jobs:
       - name: Open or update Draft PR for failed sync verification
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SYNC_BRANCH: ${{ needs.check_upstream.outputs.sync_branch }}
           UPSTREAM_TAG: ${{ needs.check_upstream.outputs.upstream_tag }}
           UPSTREAM_URL: ${{ needs.check_upstream.outputs.upstream_url }}

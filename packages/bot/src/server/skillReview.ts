@@ -19,8 +19,8 @@ import {
   type SkillReviewResult,
   type SkillScope,
 } from "../contracts.ts";
-import type { BotStoreError, SkillReviewCursorRecord, SkillReviewRecord } from "./db.ts";
-import { findQuotedMessage, toTempItem } from "./handback.ts";
+import type { BotStoreError, SkillReviewRecord } from "./db.ts";
+import { findQuote, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
 import type {
   BotHostOrchestrationShape,
@@ -187,6 +187,7 @@ export interface SkillReviewService {
   readonly noteRunCompleted: (
     botId: string,
     threadId: string,
+    runId: string,
   ) => Effect.Effect<void, BotStoreError, FileSystem.FileSystem | Path.Path>;
   /** Routes an event of a review thread (see `SKILL_REVIEW_TITLE_PREFIX`) to the review it belongs to. */
   readonly handleThreadEvent: (
@@ -375,13 +376,15 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
           item.sourceMessageId === undefined
             ? sources
             : sources.filter((message) => message.id === item.sourceMessageId);
-        const messageId = findQuotedMessage(candidates, item.quote);
-        return messageId === null
-          ? []
-          : (toTempItem({ ...item, source: "user" }, row.reviewedThreadId, messageId) ?? []);
+        const quoted = findQuote(candidates, item.quote);
+        const memory =
+          quoted && toTempItem({ ...item, source: "user" }, row.reviewedThreadId, quoted.messageId);
+        return memory
+          ? [{ item: memory, quote: { ...quoted, threadId: row.reviewedThreadId } }]
+          : [];
       });
       yield* store.memory
-        .insert(rows, DateTime.formatIso(yield* DateTime.now))
+        .insertReviewed(rows, DateTime.formatIso(yield* DateTime.now))
         .pipe(Effect.catchCause(warn("bot skill review memory skipped")));
     }
     yield* store.advanceSkillReviewCursor(row.reviewedThreadId, row.botId, row.uptoMessageId);
@@ -569,8 +572,9 @@ export const makeSkillReview = Effect.fn("bot.skillReview.make")(function* (
 
   const noteRunCompleted: SkillReviewService["noteRunCompleted"] = Effect.fn(
     "bot.skillReview.noteRunCompleted",
-  )(function* (botId, threadId) {
-    const cursor: SkillReviewCursorRecord = yield* store.bumpSkillReviewCursor(threadId, botId);
+  )(function* (botId, threadId, runId) {
+    const cursor = yield* store.bumpSkillReviewCursor(threadId, botId, runId);
+    if (cursor === null) return;
     if (!(yield* isEnabled)) {
       yield* cancelTimer(threadId);
       return;

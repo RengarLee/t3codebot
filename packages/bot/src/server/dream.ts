@@ -24,6 +24,7 @@ import {
 import { readBanIdLift } from "./banEvidence.ts";
 import { readOriginalTurn, toTempItem } from "./handback.ts";
 import type { BotHomeDeps } from "./home.ts";
+import { sendHomeWake } from "./homeContext.ts";
 import type { BotHostThreadLifecycleEvent } from "./host.ts";
 import { lastMemoryBanOrder } from "./memoryBans.ts";
 import { exportMemory } from "./memoryExport.ts";
@@ -704,7 +705,7 @@ export const makeDream = Effect.fn("bot.dream.make")(function* (
   const tellHome = Effect.fn("bot.dream.tellHome")(function* (text: string, startedAt: string) {
     const home = yield* store.getHome(MAIN_BOT_ID);
     if (home?.homeThreadId == null) return;
-    yield* orchestration.sendMessage({
+    yield* sendHomeWake(orchestration, {
       threadId: home.homeThreadId,
       text,
       notification: {

@@ -22,7 +22,7 @@ import {
   NodeId,
   ThreadId,
 } from "@t3tools/contracts";
-import { BOT_BAN_SIGNAL, BotToolGuardRegistry } from "@t3tools/bot/server/banGuard";
+import { BOT_BAN_SIGNAL, makeBotProviderTurn } from "@t3tools/bot/server/providerTurn";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -364,7 +364,7 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
-    const botToolGuards = yield* BotToolGuardRegistry;
+    const bot = yield* makeBotProviderTurn(eventSink.readByCommandId);
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
@@ -1105,19 +1105,8 @@ export const layer: Layer.Layer<
       }
       const session = sessionResult.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
-      const banned = yield* botToolGuards.admitTurn({
-        threadId: input.threadId,
-        projectId: projection.thread.projectId,
-        provider: session.driver,
-      });
-      if (banned !== null) {
-        yield* settleStartFailure({
-          signal: BOT_BAN_SIGNAL,
-          title: banned,
-          error: new Error(banned),
-        });
-        return;
-      }
+      const refusal = yield* bot.refusal(projection.thread, session.driver);
+      if (refusal !== null) return yield* settleStartFailure(refusal);
       const cutTurn = unsettledCancelledProviderTurn(projection, run, providerThread);
       if (
         cutTurn !== undefined &&
@@ -1261,7 +1250,8 @@ export const layer: Layer.Layer<
                 { subagentRunIds: stoppedRunIds },
               )).subagents,
             });
-      const restartNote = [
+      const turnContext = [
+        yield* bot.handoff(resumeSource ?? run, providerMessage),
         restartCancelledWork.length === 0
           ? ""
           : restartCancelledBackgroundWorkNote(restartCancelledWork),
@@ -1418,7 +1408,7 @@ export const layer: Layer.Layer<
             return handoffBudget({
               tokenCap,
               modelContextWindow,
-              userText: restartNote === "" ? userText : `${restartNote}\n\n${userText}`,
+              userText: turnContext === "" ? userText : `${turnContext}\n\n${userText}`,
               attachments: providerMessage.attachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
@@ -2092,7 +2082,7 @@ export const layer: Layer.Layer<
         retryHandoff.handoffs.length > 0 ||
         retryHandoff.attachments.length > 0 ||
         sideChatHandoff !== undefined ||
-        restartNote !== "" ||
+        turnContext !== "" ||
         noteContinuation;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
@@ -2323,7 +2313,7 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          const context = [delivery.context, sideChatContext, turnContext]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;

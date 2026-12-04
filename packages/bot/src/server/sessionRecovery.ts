@@ -218,6 +218,7 @@ export const checkSilentSessions = Effect.fn("bot.sessionRecovery.checkSilentSes
   const inactiveBefore = DateTime.formatIso(DateTime.makeUnsafe(now - SESSION_SILENCE_MS));
   for (const { threadId, runId, lastStep } of yield* deps.orchestration.findSilentRuns({
     projectIds,
+    crossThreadIds: yield* deps.store.activity.crossThreadIds(),
     inactiveBefore,
   })) {
     yield* Effect.gen(function* () {

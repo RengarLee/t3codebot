@@ -51,6 +51,13 @@ export type NewMemoryItem =
     })
   | (Pick<NoteItem, "kind" | "source" | NewItemFields> & { readonly status: "temp" | "active" });
 
+export interface MemoryQuoteRange {
+  readonly threadId: string;
+  readonly messageId: string;
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface MemoryDomain {
   readonly name: string;
   readonly about: string;
@@ -333,6 +340,14 @@ export interface MemoryStoreShape {
   readonly matchingInference: (
     item: NewMemoryItem,
   ) => Effect.Effect<MemoryItem | null, BotStoreError>;
+  readonly preferHomeQuote: (
+    quote: MemoryQuoteRange,
+    now: string,
+  ) => Effect.Effect<ReadonlyArray<MemoryItem>, BotStoreError>;
+  readonly insertReviewed: (
+    rows: ReadonlyArray<{ readonly item: NewMemoryItem; readonly quote: MemoryQuoteRange }>,
+    now: string,
+  ) => Effect.Effect<ReadonlyArray<MemoryItem>, BotStoreError>;
   readonly get: (kind: MemoryKind, id: number) => Effect.Effect<MemoryItem | null, BotStoreError>;
   /** Hottest first. */
   readonly list: (
@@ -619,6 +634,15 @@ export function makeMemoryStore(
       )
       .run(key, value);
 
+  type QuoteRange = Pick<MemoryQuoteRange, "start" | "end">;
+  type ReviewedQuote = QuoteRange & Pick<MemoryItem, "kind" | "id">;
+  const quoteKey = (writer: "home" | "review", quote: MemoryQuoteRange) =>
+    `memory-quote-${writer}:${JSON.stringify([quote.threadId, quote.messageId])}`;
+  const readQuotes = <A>(key: string): ReadonlyArray<A> =>
+    JSON.parse(readSetting(key)?.value ?? "[]") as ReadonlyArray<A>;
+  const homeCoversReview = (home: QuoteRange, review: QuoteRange) =>
+    home.start <= review.start && review.end <= home.end;
+
   return {
     insert: (items, now) =>
       tryOp("memory.insert", () =>
@@ -641,6 +665,50 @@ export function makeMemoryStore(
           );
         return matches.length === 1 ? matches[0]! : null;
       }),
+
+    preferHomeQuote: (quote, now) =>
+      tryOp("memory.preferHomeQuote", () =>
+        transaction(() => {
+          const voided = readQuotes<ReviewedQuote>(quoteKey("review", quote))
+            .filter((reviewed) => homeCoversReview(quote, reviewed))
+            .flatMap((reviewed) => {
+              const row = selectItem(reviewed.kind, reviewed.id);
+              if (row?.status !== "temp") return [];
+              db.prepare(
+                `UPDATE ${TABLE[row.kind]} SET status = 'void', updated_at = ? WHERE id = ?`,
+              ).run(now, row.id);
+              return [row];
+            });
+          const key = quoteKey("home", quote);
+          const claimed = readQuotes<QuoteRange>(key);
+          if (!claimed.some(({ start, end }) => start === quote.start && end === quote.end)) {
+            writeSetting(key, JSON.stringify([...claimed, { start: quote.start, end: quote.end }]));
+          }
+          return voided;
+        }),
+      ),
+
+    insertReviewed: (rows, now) =>
+      tryOp("memory.insertReviewed", () =>
+        transaction(() =>
+          rows.flatMap(({ item, quote }) => {
+            const claimed = readQuotes<QuoteRange>(quoteKey("home", quote));
+            if (claimed.some((home) => homeCoversReview(home, quote))) return [];
+            const row = insertRow(item, now, true);
+            if (row === null) return [];
+            const key = quoteKey("review", quote);
+            const reviewed: ReviewedQuote = {
+              kind: row.kind,
+              id: row.id,
+              start: quote.start,
+              end: quote.end,
+            };
+            writeSetting(key, JSON.stringify([...readQuotes<ReviewedQuote>(key), reviewed]));
+            return [row];
+          }),
+        ),
+      ),
+
     get: (kind, id) => tryOp("memory.get", () => selectItem(kind, id)),
 
     list: (kind, statuses, now) =>

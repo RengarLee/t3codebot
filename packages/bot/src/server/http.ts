@@ -7,15 +7,25 @@ import {
 } from "../contracts.ts";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import * as Duration from "effect/Duration";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import {
   BOT_FILE_COMMANDS,
   BOT_FILES_ROUTE_PREFIX,
+  BOT_ACTIVITY_ROUTE,
+  BOT_ACTIVITY_DAY_ROUTE,
+  BotActivityDayRequestSchema,
+  BotActivityDayPageSchema,
+  BotActivityRequestSchema,
+  BotActivityPageSchema,
+  BotTicketsSnapshotSchema,
   BOT_MEMORY_COMMANDS,
   BOT_MEMORY_ROUTE_PREFIX,
   BOT_HEALTH_ROUTE,
@@ -23,6 +33,7 @@ import {
   BotMemoryTallyRequestSchema,
   BotMemoryTallyResponseSchema,
   BOT_SESSION_RECEIPTS_ROUTE,
+  BOT_TICKETS_STREAM_ROUTE,
   BotSessionReceiptsResponseSchema,
   BOT_SESSIONS_ROUTE,
   BotSessionsRequestSchema,
@@ -40,32 +51,44 @@ import {
   MAIN_BOT_ID,
   type BotHealthResponse,
 } from "../contracts.ts";
+import { makeHomeToolPolicy } from "./banGuard.ts";
 import { makeBanPolicy } from "./banPolicy.ts";
 import { makeBotFileService } from "./botFiles.ts";
-import { openBotStore, type BotHome } from "./db.ts";
+import { BotStore, openBotStore, type BotHome } from "./db.ts";
 import { startBotEventSyncWorker } from "./eventSync.ts";
 import { ensureBotHome, type BotHomeDeps } from "./home.ts";
+import { checkHomeChoice, readHomeChoiceMenu } from "./homeChoice.ts";
+import { makeOpenHomeRouting } from "./homeRouting.ts";
+import { verifyHomeDirect } from "./homeDirectVerification.ts";
 import { makeHomeNoticeDelivery } from "./homeNotices.ts";
 import { readBotMemoryView } from "./memoryView.ts";
 import { BotServerHost, type BotRequestAccess } from "./host.ts";
 import { refreshBotsForSkills } from "./instructions.ts";
-import { readOpenBotReceipts, writeOpenSessionLedger } from "./openSessions.ts";
-import { ThreadId } from "@t3tools/contracts";
+import {
+  canControlHomeTicket,
+  readTicketsSnapshot,
+  writeOpenSessionLedger,
+} from "./openSessions.ts";
 import { updateBotProfile } from "./profile.ts";
 import { ensureMainBotInStateDir, listStateDirBots } from "./registry.ts";
-import { writeMemoryCli } from "./memoryCli.ts";
+import { MEMORY_CLI_PATH, writeMemoryCli } from "./memoryCli.ts";
 import { exportMemory } from "./memoryExport.ts";
 import { importLegacyMemory } from "./memoryImport.ts";
 import { makeDream } from "./dream.ts";
 import { runMemoryCommand } from "./memoryCommands.ts";
 import { makeSkillReview } from "./skillReview.ts";
+import { botSkillRoots } from "./skillRoots.ts";
 import { installBuiltinSkills, runSkillCommand, type SkillCommandDeps } from "./skills.ts";
 import { resolveBotStoragePaths } from "./storage.ts";
+import { BOT_HOME_DISPATCH_INSTRUCTIONS } from "./template.ts";
 import { updateBotWorkingFolders } from "./workingFolders.ts";
 
 const NO_STORE_HEADERS = {
   "cache-control": "no-store",
 } as const;
+
+// Cloudflare closes a stream after about 100 idle seconds.
+const HEARTBEAT_INTERVAL = Duration.seconds(20);
 
 export const createBotHealthPayload = (botsCount = 0): BotHealthResponse => ({
   ok: true,
@@ -124,6 +147,11 @@ const isLegacyMemoryTallyRequest = Schema.is(
 );
 const encodeMemoryTallyResponse = Schema.encodeEffect(BotMemoryTallyResponseSchema);
 const encodeMemoryView = Schema.encodeEffect(BotMemoryViewSchema);
+const encodeTicketsSnapshot = Schema.encodeEffect(BotTicketsSnapshotSchema);
+const decodeActivityRequest = Schema.decodeUnknownEffect(BotActivityRequestSchema);
+const encodeActivityPage = Schema.encodeEffect(BotActivityPageSchema);
+const decodeActivityDayRequest = Schema.decodeUnknownEffect(BotActivityDayRequestSchema);
+const encodeActivityDayPage = Schema.encodeEffect(BotActivityDayPageSchema);
 
 /**
  * Single mount point for all bot HTTP routes under `/api/bots/*`.
@@ -133,13 +161,24 @@ export const botHttpRoutesLayer = Layer.unwrap(
   Effect.gen(function* () {
     const host = yield* BotServerHost;
     const { stateDir } = host;
+    const path = yield* Path.Path;
     const paths = yield* resolveBotStoragePaths(stateDir);
-    const store = yield* openBotStore(paths.sqlitePath);
+    const mainBotPath = path.join(paths.directory, MAIN_BOT_ID);
+    const workspace = path.join(mainBotPath, "workspace");
+    const sharedStore = yield* Effect.serviceOption(BotStore);
+    const store =
+      sharedStore._tag === "Some" ? sharedStore.value : yield* openBotStore(paths.sqlitePath);
 
+    const ticketsChanged = yield* Effect.acquireRelease(
+      PubSub.sliding<void>({ capacity: 1, replay: 1 }),
+      PubSub.shutdown,
+    );
+    const publishTicketsChanged = PubSub.publish(ticketsChanged, undefined).pipe(Effect.asVoid);
+    yield* publishTicketsChanged;
     const homeDeps: BotHomeDeps | null =
       host.orchestration === undefined
         ? null
-        : { stateDir, store, orchestration: host.orchestration };
+        : { stateDir, store, orchestration: host.orchestration, publishTicketsChanged };
     // Two clients opening Home at once must not launch two Home threads.
     const homeLock = yield* Semaphore.make(1);
 
@@ -164,8 +203,52 @@ export const botHttpRoutesLayer = Layer.unwrap(
               Effect.provide(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),
             ),
           });
-    if (bans !== null) {
-      yield* host.registerToolGuard((input) => bans.checkBotPermission(input).pipe(Effect.orDie));
+    if (bans !== null && homeDeps !== null) {
+      const checkHomeTool = makeHomeToolPolicy(
+        path,
+        workspace,
+        botSkillRoots(path, { id: MAIN_BOT_ID, path: mainBotPath }),
+        MEMORY_CLI_PATH,
+        (threadId, action) => canControlHomeTicket(homeDeps, threadId, action),
+      );
+      yield* host.registerToolGuard(
+        (input) =>
+          Effect.gen(function* () {
+            if (input.toolName !== undefined) {
+              const home = yield* store.getHome(MAIN_BOT_ID);
+              if (home?.homeThreadId === input.threadId) {
+                const denial =
+                  (yield* checkHomeTool(input.toolName, input.toolInput)) ??
+                  (yield* checkHomeChoice(
+                    homeDeps,
+                    input.threadId,
+                    input.toolName,
+                    input.toolInput,
+                  ));
+                if (denial !== null) return denial;
+              }
+            }
+            return yield* bans.checkBotPermission(input);
+          }).pipe(Effect.orDie),
+        (threadId) =>
+          store.getHome(MAIN_BOT_ID).pipe(
+            Effect.map((home) =>
+              home?.homeThreadId === threadId ? BOT_HOME_DISPATCH_INSTRUCTIONS : "",
+            ),
+            Effect.orElseSucceed(() => ""),
+          ),
+        makeOpenHomeRouting(
+          store,
+          host.orchestration,
+          (ids) => store.hasHomeDeliveryNotices(ids).pipe(Effect.orElseSucceed(() => false)),
+          (source, draft, runtime) =>
+            runtime
+              ? verifyHomeDirect(host.orchestration, { source, draft, runtime })
+              : Effect.succeed({ kind: "unresolved" }),
+          (homeId, source) =>
+            readHomeChoiceMenu(homeDeps, homeId, source).pipe(Effect.orElseSucceed(() => null)),
+        ),
+      );
     }
     yield* ensureMainBot;
 
@@ -177,8 +260,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
     yield* exportMemory({ stateDir, store }, "all").pipe(
       Effect.catchCause((cause) => Effect.logWarning("bot memory export failed", { cause })),
     );
-    const path = yield* Path.Path;
-    yield* writeMemoryCli(path.join(paths.directory, MAIN_BOT_ID, "workspace")).pipe(
+    yield* writeMemoryCli(workspace).pipe(
       Effect.catchCause((cause) => Effect.logWarning("bot memory CLI write failed", { cause })),
     );
 
@@ -255,7 +337,7 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_HEALTH_ROUTE,
       Effect.gen(function* () {
         const { bots } = yield* listStateDirBots(stateDir);
-        return jsonOk(createBotHealthPayload(bots.length));
+        return jsonOk(createBotHealthPayload(bots.filter((bot) => bot.id === MAIN_BOT_ID).length));
       }),
     );
 
@@ -271,14 +353,21 @@ export const botHttpRoutesLayer = Layer.unwrap(
           Effect.option,
         );
         if (input._tag === "None") return jsonError("Invalid session query.");
-        const homes = yield* store.getHomesByBot();
-        const projectIds = [...homes.values()].flatMap((home) =>
-          home.projectId === null ? [] : [home.projectId],
-        );
+        const mainHome = yield* store.getHome(MAIN_BOT_ID);
+        const projectIds = mainHome?.projectId == null ? [] : [mainHome.projectId];
         const parent = yield* homeDeps.orchestration.getThread(input.value.parentThreadId);
-        if (parent === null || !projectIds.includes(parent.projectId))
+        const dispatches = yield* store.activity.dispatchParents();
+        if (
+          parent === null ||
+          (!projectIds.includes(parent.projectId) &&
+            !dispatches.some((d) => d.threadId === parent.threadId))
+        )
           return jsonError("Session not found.", 404);
-        const result = yield* homeDeps.orchestration.readSessions({ ...input.value, projectIds });
+        const result = yield* homeDeps.orchestration.readSessions({
+          ...input.value,
+          projectIds,
+          dispatches,
+        });
         return jsonOk(yield* encodeSessionsResponse(result));
       }).pipe(
         Effect.catchTags({
@@ -294,16 +383,96 @@ export const botHttpRoutesLayer = Layer.unwrap(
       BOT_SESSION_RECEIPTS_ROUTE,
       Effect.gen(function* () {
         if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
-        const receipts = yield* readOpenBotReceipts(homeDeps);
+        const snapshot = yield* readTicketsSnapshot(homeDeps);
+        const request = yield* HttpServerRequest.HttpServerRequest;
         return jsonOk(
-          yield* encodeReceiptsResponse(
-            receipts.map(({ receivedAt, ...receipt }) => ({
-              ...receipt,
-              threadId: ThreadId.make(receipt.threadId),
-              updatedAt: receivedAt,
-            })),
-          ),
+          new URL(request.originalUrl, "http://localhost").searchParams.has("tickets")
+            ? yield* encodeTicketsSnapshot(snapshot)
+            : yield* encodeReceiptsResponse(snapshot.receipts),
         );
+      }).pipe(
+        Effect.catchTags({
+          BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const ticketsStreamRoute = HttpRouter.add("GET", BOT_TICKETS_STREAM_ROUTE, (request) =>
+      host.authorize(request, "read").pipe(
+        Effect.match({
+          onFailure: (error) => jsonError(error.detail, error.status),
+          onSuccess: ({ awaitInvalidation }) => {
+            if (homeDeps === null) return jsonError("Bot orchestration is unavailable.", 503);
+            const snapshots = Stream.fromPubSub(ticketsChanged).pipe(
+              Stream.mapEffect(() =>
+                readTicketsSnapshot(homeDeps).pipe(
+                  Effect.flatMap(encodeTicketsSnapshot),
+                  Effect.map((snapshot) => `data: ${JSON.stringify(snapshot)}\n\n`),
+                ),
+              ),
+              Stream.changes,
+              Stream.catch((error) =>
+                Stream.fromEffect(Effect.logWarning("bot ticket stream ended", { error })).pipe(
+                  Stream.drain,
+                ),
+              ),
+            );
+            const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(Stream.map(() => ": ping\n\n"));
+            return HttpServerResponse.stream(
+              snapshots.pipe(
+                Stream.merge(heartbeat, { haltStrategy: "left" }),
+                Stream.interruptWhen(awaitInvalidation),
+                Stream.encodeText,
+              ),
+              {
+                contentType: "text/event-stream",
+                // no-transform keeps compression from buffering the stream.
+                headers: { "cache-control": "no-store, no-transform", "x-accel-buffering": "no" },
+              },
+            );
+          },
+        }),
+      ),
+    );
+
+    const activityRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_ACTIVITY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const input = yield* request.json.pipe(
+          Effect.flatMap(decodeActivityRequest),
+          Effect.option,
+        );
+        if (input._tag === "None") return jsonError("Invalid activity query.");
+        return jsonOk(
+          yield* store.activity.list(input.value).pipe(Effect.flatMap(encodeActivityPage)),
+        );
+      }).pipe(
+        Effect.catchTags({
+          BotStoreError: (error) => Effect.succeed(jsonError(error.message, 500)),
+        }),
+      ),
+    );
+
+    const activityDayRoute = addAuthorizedRoute(
+      "read",
+      "POST",
+      BOT_ACTIVITY_DAY_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const input = yield* request.json.pipe(
+          Effect.flatMap(decodeActivityDayRequest),
+          Effect.option,
+        );
+        if (input._tag === "None") return jsonError("Invalid activity day query.");
+        const page = yield* store.activity.day(
+          input.value,
+          host.orchestration?.readActivityDayEvidence,
+        );
+        return jsonOk(yield* encodeActivityDayPage(page));
       }).pipe(
         Effect.catchTags({
           BotHostError: (error) => Effect.succeed(jsonError(error.message, 502)),
@@ -351,8 +520,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
             .getHomesByBot()
             .pipe(Effect.orElseSucceed(() => new Map<string, BotHome>()));
         }
-        const result = yield* listStateDirBots(stateDir, homes);
-        return jsonOk(result);
+        const listed = yield* listStateDirBots(stateDir, homes);
+        const bots = listed.bots.filter((bot) => bot.id === MAIN_BOT_ID);
+        return jsonOk({ directory: listed.directory, bots });
       }),
     );
 
@@ -589,6 +759,9 @@ export const botHttpRoutesLayer = Layer.unwrap(
       healthRoute,
       sessionsRoute,
       receiptsRoute,
+      ticketsStreamRoute,
+      activityRoute,
+      activityDayRoute,
       memoryTallyRoute,
       listBotsRoute,
       memoryViewRoute,

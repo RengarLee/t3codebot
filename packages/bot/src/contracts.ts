@@ -1,6 +1,8 @@
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import {
   ModelSelection,
+  OrchestrationV2RunStatus,
   ScheduledTask,
   ScheduledTaskId,
   OrchestrationV2ThreadShell,
@@ -213,15 +215,151 @@ export const BotSessionReceiptSchema = Schema.Struct({
 });
 export type BotSessionReceipt = typeof BotSessionReceiptSchema.Type;
 
+const nullableText = Schema.NullOr(Schema.String);
+const nullableCount = Schema.NullOr(Schema.Number);
+export const BotActivitySchema = Schema.Struct({
+  id: Schema.String,
+  botId: Schema.String,
+  threadId: Schema.String,
+  title: Schema.String,
+  projectId: nullableText,
+  projectTitle: nullableText,
+  branch: nullableText,
+  kind: Schema.Literals(["session", "cross_project", "scheduled", "maintenance"]),
+  maintenanceKind: Schema.NullOr(
+    Schema.Literals(["update_memory", "update_working_folders", "memory_tidy", "skill_review"]),
+  ),
+  scheduledTaskId: nullableText,
+  scheduledTaskTitle: nullableText,
+  lifecycleState: Schema.Literals([
+    "idle",
+    "running",
+    "awaiting_confirmation",
+    "waiting_user",
+    "needs_decision",
+    "blocked",
+    "settled",
+    "failed",
+    "cancelled",
+    "no_action",
+  ]),
+  lastReceiptStatus: Schema.NullOr(BotSessionReceiptSchema.fields.status),
+  outcome: nullableText,
+  artifacts: Schema.Array(Schema.String),
+  domains: Schema.Array(Schema.String),
+  skills: Schema.Array(Schema.String),
+  startedAt: nullableText,
+  endedAt: nullableText,
+  settledAt: nullableText,
+  activeDurationMs: Schema.Number,
+  provider: nullableText,
+  model: nullableText,
+  inputTokens: nullableCount,
+  outputTokens: nullableCount,
+  cacheReadTokens: nullableCount,
+  cacheWriteTokens: nullableCount,
+  totalTokens: nullableCount,
+  tokenStatus: Schema.Literals(["exact", "partial", "unavailable"]),
+  hasStructuredReceipt: Schema.Boolean,
+  threadDeleted: Schema.Boolean,
+});
+export type BotActivity = typeof BotActivitySchema.Type;
+export const BOT_ACTIVITY_ROUTE = `${BOT_API_PREFIX}/activity`;
+export const BotActivityRequestSchema = Schema.Struct({
+  botId: Schema.String,
+  cursor: Schema.optional(Schema.Struct({ startedAt: Schema.String, id: Schema.String })),
+});
+
+export const BotActivityPageSchema = Schema.Struct({
+  entries: Schema.Array(BotActivitySchema),
+  nextCursor: Schema.NullOr(Schema.Struct({ startedAt: Schema.String, id: Schema.String })),
+});
+
+export const BOT_ACTIVITY_DAY_ROUTE = `${BOT_ACTIVITY_ROUTE}/day`;
+export const BOT_ACTIVITY_DAY_WAIT_LIMIT = 32;
+const activityDayInstant = Schema.String.check(
+  Schema.makeFilter(
+    (value) => {
+      const ms = Date.parse(value);
+      return (
+        value.length === 24 &&
+        Number.isFinite(ms) &&
+        DateTime.formatIso(DateTime.makeUnsafe(ms)) === value
+      );
+    },
+    { expected: "a canonical UTC timestamp with milliseconds" },
+  ),
+);
+const activityDayCursor = Schema.Struct({
+  requestedAt: activityDayInstant,
+  runId: Schema.NonEmptyString,
+});
+export const BotActivityDayRequestSchema = Schema.Struct({
+  botId: Schema.NonEmptyString,
+  startAt: activityDayInstant,
+  endAt: activityDayInstant,
+  cursor: Schema.optional(activityDayCursor),
+}).check(
+  Schema.makeFilter(
+    ({ startAt, endAt }) => {
+      const duration = Date.parse(endAt) - Date.parse(startAt);
+      return duration > 0 && duration <= 26 * 60 * 60 * 1_000;
+    },
+    { expected: "a positive interval of at most 26 hours" },
+  ),
+);
+export type BotActivityDayRequest = typeof BotActivityDayRequestSchema.Type;
+
+export const BotActivityDayWaitSchema = Schema.Struct({
+  kind: Schema.Literals(["approval", "input"]),
+  startAt: activityDayInstant,
+  endAt: Schema.NullOr(activityDayInstant),
+});
+export type BotActivityDayWait = typeof BotActivityDayWaitSchema.Type;
+
+export const BotActivityDayRunSchema = Schema.Struct({
+  runId: Schema.NonEmptyString,
+  threadId: ThreadId,
+  parentThreadId: Schema.NullOr(ThreadId),
+  title: Schema.String,
+  threadDeleted: Schema.Boolean,
+  ordinal: Schema.Int,
+  requestedAt: activityDayInstant,
+  startedAt: Schema.NullOr(activityDayInstant),
+  workStartedAt: Schema.NullOr(activityDayInstant),
+  completedAt: Schema.NullOr(activityDayInstant),
+  status: Schema.Union([OrchestrationV2RunStatus, Schema.Literal("unknown")]),
+  waits: Schema.Array(BotActivityDayWaitSchema).check(
+    Schema.isMaxLength(BOT_ACTIVITY_DAY_WAIT_LIMIT),
+  ),
+  waitsTruncated: Schema.Boolean,
+});
+export type BotActivityDayRun = typeof BotActivityDayRunSchema.Type;
+
+export const BotActivityDayPageSchema = Schema.Struct({
+  runs: Schema.Array(BotActivityDayRunSchema),
+  nextCursor: Schema.NullOr(activityDayCursor),
+});
+export type BotActivityDayPage = typeof BotActivityDayPageSchema.Type;
+
 export const BOT_SESSION_RECEIPTS_ROUTE = `${BOT_API_PREFIX}/session-receipts`;
 export const BotSessionReceiptViewSchema = Schema.Struct({
   ...BotSessionReceiptSchema.fields,
   runId: Schema.optional(Schema.String),
+  hasStructuredReceipt: Schema.optional(Schema.Boolean),
   threadId: ThreadId,
   updatedAt: Schema.String,
 });
 export type BotSessionReceiptView = typeof BotSessionReceiptViewSchema.Type;
 export const BotSessionReceiptsResponseSchema = Schema.Array(BotSessionReceiptViewSchema);
+
+export const BotTicketsSnapshotSchema = Schema.Struct({
+  tickets: Schema.Array(Schema.Struct({ threadId: ThreadId, projectId: Schema.String })),
+  receipts: BotSessionReceiptsResponseSchema,
+});
+export type BotTicketsSnapshot = typeof BotTicketsSnapshotSchema.Type;
+/** Server-sent events: one `BotTicketsSnapshot` on connect, then one each time it changes. */
+export const BOT_TICKETS_STREAM_ROUTE = `${BOT_API_PREFIX}/tickets/stream`;
 
 const HANDBACK_MEMORY_PROPERTIES = {
   type: {

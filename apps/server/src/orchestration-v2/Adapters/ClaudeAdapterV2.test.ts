@@ -1031,6 +1031,42 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
   });
 });
 
+describe("ClaudeAdapterV2 Bot Home instructions", () => {
+  it("adds the instructions only to the first prompt of a resumed session", async () => {
+    const botThreadInstructions = "Test Bot Home instructions";
+    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-bot-home",
+      resume: true,
+      cwd: "/workspace",
+      botThreadInstructions,
+    });
+    const contexts: string[] = [];
+    for (const prompt of ["first prompt", "second prompt"]) {
+      for (const { hooks } of options.hooks?.UserPromptSubmit ?? []) {
+        for (const hook of hooks) {
+          const result = await hook(
+            {
+              hook_event_name: "UserPromptSubmit",
+              session_id: "native-thread-bot-home",
+              transcript_path: "/transcript.jsonl",
+              cwd: "/workspace",
+              prompt,
+            },
+            undefined,
+            { signal: new AbortController().signal },
+          );
+          const output = "hookSpecificOutput" in result ? result.hookSpecificOutput : undefined;
+          if (output?.hookEventName === "UserPromptSubmit" && output.additionalContext) {
+            contexts.push(output.additionalContext);
+          }
+        }
+      }
+    }
+    assert.deepEqual(contexts, [botThreadInstructions]);
+  });
+});
+
 const decodeProviderTurnTokenUsage = Schema.decodeSync(OrchestrationV2ProviderTurnTokenUsage);
 
 describe("ClaudeAdapterV2 context usage", () => {

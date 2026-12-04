@@ -98,13 +98,17 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/server/src/orchestration-v2/ProviderTurnStartService.ts": 18,
   // Real-filesystem fixtures use the host path implementation on Windows.
   "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": 42,
-  // A PreToolUse hook asks the bot ban guard before every Claude tool call, in every permission mode.
-  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 18,
-  // Native-fork paths and CLI-update fixtures also support Windows.
-  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 78,
+  // Claude applies Bot's tool guard and the instructions for its bound Home thread.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 42,
+  // Covers Windows fixtures and the Bot Home resume hook regression.
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": 114,
   "packages/contracts/src/orchestrationV2.test.ts": 7,
+  "packages/provider-core/src/server/orchestrationInstructions.ts": 2,
+  "apps/server/src/provider/agentContextBudget.json": 4,
   "apps/server/package.json": 6,
   "apps/server/src/server.ts": 10,
+  // Let Bot Home reserve a cross-project launch before its native events are published.
+  "apps/server/src/mcp/toolkits/project/handlers.ts": 10,
   "apps/mobile/src/features/settings/environment-maintenance.test.ts": 10,
   "apps/server/src/cli/update.test.ts": 4,
   "apps/web/package.json": 6,
@@ -136,6 +140,14 @@ export const ALLOWED_UPSTREAM_GLUE_BUDGETS: Readonly<Record<string, number | nul
   "apps/web/src/components/settings/settingsSearch.ts": 16,
   "apps/web/src/routes/_chat.settings.tsx": 5,
   "apps/web/src/components/settings/SettingsScopeSentence.tsx": 2,
+  // The server supplies hidden project ids to the shared web, desktop and mobile shell.
+  "apps/server/src/ws.ts": 2,
+  "packages/contracts/src/server.ts": 1,
+  "apps/web/src/state/shell.ts": 6,
+  "apps/mobile/src/state/shell.ts": 6,
+  "packages/client-runtime/src/state/shell.ts": 32,
+  "packages/client-runtime/src/state/projectVisibility.ts": 50,
+  "packages/client-runtime/src/state/projectVisibility.test.ts": 75,
   "packages/client-runtime/src/authorization/index.ts": 1,
   "packages/shared/src/cliRelease.ts": 4,
   "packages/ssh/src/tunnel.test.ts": 4,

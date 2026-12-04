@@ -50,6 +50,7 @@ describe("bot-check-footprint", () => {
       { path: "apps/web/src/i18n/translations/en.json", added: 2, deleted: 0 },
       { path: "packages/contracts/src/settings.ts", added: 2, deleted: 0 },
       { path: ".github/workflows/release.yml", added: 1, deleted: 1 },
+      { path: "apps/server/src/project/ProjectService.ts", added: 1, deleted: 0 },
       { path: "apps/server/src/ws.ts", added: 5, deleted: 0 },
       { path: "apps/web/src/components/Sidebar.tsx", added: 25, deleted: 3 },
       { path: "t3.json", added: 11, deleted: 1 },
@@ -60,7 +61,8 @@ describe("bot-check-footprint", () => {
       ["apps/web/src/i18n/translations/en.json", "banned"],
       ["packages/contracts/src/settings.ts", "banned"],
       [".github/workflows/release.yml", "banned"],
-      ["apps/server/src/ws.ts", "unlisted"],
+      ["apps/server/src/project/ProjectService.ts", "unlisted"],
+      ["apps/server/src/ws.ts", "budget_exceeded"],
       ["apps/web/src/components/Sidebar.tsx", "budget_exceeded"],
       ["t3.json", "budget_exceeded"],
     ]);

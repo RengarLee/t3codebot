@@ -1,5 +1,5 @@
 import { BotOverviewPanel, type BotOverviewDropdownRow } from "@t3tools/bot/web/BotOverviewPanel";
-import { useBotList, useBotReceipts } from "@t3tools/bot/web/botList";
+import { useBotList } from "@t3tools/bot/web/botList";
 import { MAIN_BOT_ID, type BotSessionReceiptView, type BotSummary } from "@t3tools/bot/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
@@ -36,7 +36,7 @@ import { openSideThread } from "../../lib/sideChatPane";
 import { cn } from "../../lib/utils";
 import { requestWorkspaceFocus, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
-import { useProject, useThreadShellsForProjectRefs } from "../../state/entities";
+import { useProject } from "../../state/entities";
 import {
   useEnvironmentHttpBaseUrl,
   useEnvironmentIdentities,
@@ -57,12 +57,12 @@ import { TooltipPopup } from "../ui/tooltip";
 
 import {
   BOT_TICKET_PRIORITY,
-  isBotTicketThread,
   isBotTicketSnoozed,
   resolveBotTicket,
   type BotTicketStatus,
 } from "./botTicketStatus";
 import { useThreadSettleAction } from "./BotSessionSettleControl";
+import { useBotTicketThreads } from "./useBotTicketThreads";
 import { botTicketActions } from "./botTicketActions";
 import { botDetailsPanelTitle } from "./botDetailsSurface";
 
@@ -98,7 +98,7 @@ export function countBotActiveSessionStatuses(
   let runningCount = 0;
   let doneCount = 0;
   for (const thread of activeSessions) {
-    if (!isBotTicketThread(thread) || isBotTicketSnoozed(thread, now)) continue;
+    if (isBotTicketSnoozed(thread, now)) continue;
     const { status } = resolveBotTicket(thread, receipts.get(thread.id));
     if (status === null) continue;
     const priority = BOT_TICKET_PRIORITY[status];
@@ -176,15 +176,7 @@ function BotThreadDetails({
 }) {
   const { locale } = useSyncExternalStore(subscribeI18n, getI18nSnapshot);
   const navigate = useNavigate();
-  const receipts = useBotReceipts(useEnvironmentHttpBaseUrl(environmentId), true);
-  const projectRefs = bots.flatMap((candidate) =>
-    candidate.projectId === null
-      ? []
-      : [{ environmentId, projectId: ProjectId.make(candidate.projectId) }],
-  );
-  const sessions = useThreadShellsForProjectRefs(projectRefs).filter(
-    (thread) => isBotTicketThread(thread) && thread.id !== bot.homeThreadId,
-  );
+  const { threads: sessions, receipts } = useBotTicketThreads(environmentId, bots);
   const now = useSnoozeWakeClock(sessions);
   const sessionsById = new Map<string, EnvironmentThreadShell>(
     sessions.map((thread) => [thread.id, thread]),

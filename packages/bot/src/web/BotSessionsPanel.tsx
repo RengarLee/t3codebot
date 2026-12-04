@@ -13,6 +13,7 @@ import { createBotTranslator } from "./i18n.ts";
 import { layoutSessionTree, sessionConnector } from "./sessionTree.ts";
 import { useBotSessions } from "./useBotSessions.ts";
 import { BotActivitySplit } from "./BotActivitySplit.tsx";
+import { BotActivityDay } from "./BotActivityDay.tsx";
 
 export interface BotSessionControlProps {
   readonly kind: "open" | "back" | "in" | "out" | "fit" | "more";
@@ -35,20 +36,47 @@ const activityPositions = new Map<string, { top: number; count: number }>();
 
 export function BotActivityPanel(
   props: Omit<BotSessionsPanelProps, "onOpen"> & {
+    readonly dayRevision?: string;
     readonly resolveThread: (thread: OrchestrationV2ThreadShell) => OrchestrationV2ThreadShell;
     readonly renderConversation: (
-      thread: OrchestrationV2ThreadShell,
+      thread: Pick<OrchestrationV2ThreadShell, "id" | "title">,
       onClose: () => void,
     ) => ReactNode;
   },
 ) {
+  const [mode, setMode] = useState<"list" | "day">("list");
   const [activity, setActivity] = useState<{
     root: OrchestrationV2ThreadShell;
     selected: OrchestrationV2ThreadShell;
   } | null>(null);
   const t = createBotTranslator(props.locale);
+  const picker = (
+    <div className="inline-flex shrink-0 rounded-md border border-border p-0.5">
+      {(["list", "day"] as const).map((value) => (
+        <button
+          key={value}
+          type="button"
+          aria-pressed={mode === value}
+          onClick={() => setMode(value)}
+          className="cursor-pointer rounded px-2 py-1 text-xs text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted aria-pressed:font-medium aria-pressed:text-foreground"
+        >
+          {t(`bots.day.${value}`)}
+        </button>
+      ))}
+    </div>
+  );
+  if (mode === "day")
+    return (
+      <BotActivityDay {...props} picker={picker} revision={props.dayRevision ?? props.revision} />
+    );
   if (activity === null) {
-    return <BotSessionsPanel {...props} onOpen={(root) => setActivity({ root, selected: root })} />;
+    return (
+      <BotSessionsPanel
+        {...props}
+        picker={picker}
+        onOpen={(root) => setActivity({ root, selected: root })}
+      />
+    );
   }
   const root = props.resolveThread(activity.root);
   const selected = props.resolveThread(activity.selected);
@@ -82,7 +110,7 @@ export function BotActivityPanel(
   );
 }
 
-export function BotSessionsPanel(props: BotSessionsPanelProps) {
+export function BotSessionsPanel(props: BotSessionsPanelProps & { readonly picker?: ReactNode }) {
   const t = createBotTranslator(props.locale);
   const formatTime = new Intl.DateTimeFormat(props.locale, {
     dateStyle: "medium",
@@ -156,7 +184,10 @@ export function BotSessionsPanel(props: BotSessionsPanelProps) {
   };
   return (
     <div data-testid="bot-sessions" className="flex min-h-0 flex-col">
-      <div className="px-3 py-2 text-sm font-medium">{t("bots.sessions.title")}</div>
+      <div className="flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium">
+        {t("bots.sessions.title")}
+        {props.picker}
+      </div>
       <div
         ref={list}
         className="max-h-[min(40rem,65dvh)] overflow-y-auto overscroll-contain px-3 pb-2"
