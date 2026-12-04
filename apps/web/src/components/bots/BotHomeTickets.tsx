@@ -11,8 +11,10 @@ import {
 } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 
+import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { getI18nSnapshot, subscribeI18n } from "../../i18n/runtime";
 import { cn } from "../../lib/utils";
+import { readLocalApi } from "../../localApi";
 import { useBotTicketThreads } from "./useBotTicketThreads";
 import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { sortThreadsForSidebar, useSnoozeWakeClock } from "../Sidebar.logic";
@@ -113,6 +115,20 @@ function BotHomeTickets({
                 <button
                   type="button"
                   onClick={() => actions.select(thread, status)}
+                  onContextMenu={async (event) => {
+                    if (status !== "done") return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const action = await readLocalApi()
+                      ?.contextMenu.show(
+                        [{ id: "open", label: t("bots.ticket.viewDetails") }],
+                        { x: event.clientX, y: event.clientY },
+                        contextMenuSourceOf(event),
+                      )
+                      .catch(() => null);
+                    if (action === "open") actions.open(thread);
+                  }}
+                  onKeyDown={status === "done" ? openContextMenuFromKeyboard : undefined}
                   className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <Icon aria-hidden className={cn("size-3.5 shrink-0", tone)} />
@@ -126,7 +142,7 @@ function BotHomeTickets({
                     <span className="min-w-0 flex-1 truncate text-muted-foreground">{summary}</span>
                   ) : null}
                 </button>
-                {!native ? (
+                {!native && status !== "done" ? (
                   <button
                     type="button"
                     aria-label={t("bots.ticket.open", { title: thread.title })}

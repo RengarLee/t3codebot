@@ -3,12 +3,18 @@ import {
   isBotBackgroundThreadTitle,
   type BotSessionReceiptView,
 } from "@t3tools/bot/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   threadRuntimeIsActive,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 
-import { resolveSidebarThreadStatus } from "../Sidebar.logic";
+import {
+  hasUnseenCompletion,
+  resolveSidebarThreadStatus,
+  resolveThreadLastVisitedAt,
+  type SidebarThreadStatus,
+} from "../Sidebar.logic";
 
 export const BOT_TICKET_PRIORITY = {
   failed: 0,
@@ -26,6 +32,28 @@ export const BOT_TICKET_PRIORITY = {
 } as const;
 
 export type BotTicketStatus = keyof typeof BOT_TICKET_PRIORITY;
+
+const SIDEBAR_TICKET_STATUS: Partial<Record<BotTicketStatus, SidebarThreadStatus>> = {
+  blocked: "waiting",
+  needs_decision: "input",
+  failed: "failed",
+  settled: "ready",
+};
+
+export function resolveBotSessionRowStatus(
+  thread: EnvironmentThreadShell,
+  status: BotTicketStatus | null,
+  visits: Readonly<Record<string, string>>,
+) {
+  if (status !== "done") return status === null ? undefined : SIDEBAR_TICKET_STATUS[status];
+  const lastVisitedAt = resolveThreadLastVisitedAt(
+    thread.lastVisitedAt,
+    visits[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
+  );
+  return lastVisitedAt === undefined || hasUnseenCompletion({ ...thread, lastVisitedAt })
+    ? "done"
+    : "ready";
+}
 
 export function isBotTicketThread(thread: Pick<EnvironmentThreadShell, "archivedAt" | "title">) {
   return thread.archivedAt === null && !isBotBackgroundThreadTitle(thread.title);

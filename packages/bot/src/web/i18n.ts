@@ -302,6 +302,18 @@ export const BOT_MESSAGES = {
     ru: "Открыть сеанс",
     sv: "Visa session",
   },
+  "bots.ticket.viewDetails": {
+    en: "View details",
+    zh: "查看详情",
+    de: "Details anzeigen",
+    es: "Ver detalles",
+    fr: "Voir les détails",
+    ja: "詳細を表示",
+    ko: "세부 정보 보기",
+    "pt-BR": "Ver detalhes",
+    ru: "Посмотреть подробности",
+    sv: "Visa detaljer",
+  },
   "bots.ticket.open": {
     en: "View session: {title}",
     zh: "看现场：{title}",
