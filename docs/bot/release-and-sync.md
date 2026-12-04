@@ -18,7 +18,7 @@ All bot functionality lives inside the isolated workspace package `packages/bot/
 Dedicated bot-owned workflows (none touch upstream `.github/workflows/release.yml`, `release-desktop.yml`, or `ci.yml`):
 
 1. `.github/workflows/bot-upstream-sync.yml`
-   - Polls `pingdotgg/t3code` once daily (`02:23 UTC` / `10:23 UTC+8`) for the latest published **nightly** release (`vX.Y.Z-nightly.YYYYMMDD.N`, ignoring drafts and previews).
+   - Polls `pingdotgg/t3code` daily at `02:23 UTC` (`10:23 UTC+8`) for the latest published **nightly** release (`vX.Y.Z-nightly.YYYYMMDD.N`, ignoring drafts and previews). The `08:47 UTC` (`16:47 UTC+8`) fallback polls if no scheduled run has succeeded that UTC day.
    - Merges the new upstream tag into `sync/upstream-<tag>` and automatically regenerates `pnpm-lock.yaml` / `apps/web/src/routeTree.gen.ts` if only generated files conflict.
    - Runs `.github/workflows/bot-verify.yml` (footprint guard, `i18n:check`, `knip:check`, `vp check`, workspace `typecheck`, `@t3tools/bot` tests, sharded web/server/desktop tests, production web boot check, and full-stack Playwright E2E scenarios including `scripts/scenarios/bot-integration.e2e.ts` and `scripts/scenarios/replay-turn-streams.e2e.ts`).
    - Only when **every check passes** does it fast-forward `main`, cut a daily nightly tag via `scripts/bot-release-version.ts` (`v<X.Y.Z>-nightly.<YYYYMMDD>.<seq>`), and invoke `.github/workflows/bot-release.yml`.
