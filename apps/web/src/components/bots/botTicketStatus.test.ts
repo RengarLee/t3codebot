@@ -1,8 +1,9 @@
-import { ProviderInstanceId, RunId } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, ProviderInstanceId, RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
-import { resolveBotTicket } from "./botTicketStatus";
+import { resolveBotSessionRowStatus, resolveBotTicket } from "./botTicketStatus";
 
 const failedRuntime = {
   status: "failed" as const,
@@ -33,6 +34,42 @@ const decision = {
   updatedAt: "2026-12-01T00:01:01.000Z",
   outcome: "The validation step stopped. Retry it?",
 };
+
+it("shows Done until the current completion is visited in its environment", () => {
+  const latestRun = { ...failedRun, status: "completed" as const };
+  const thread = makeThreadFixture({ latestRun });
+  const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const localVisits = { [key]: latestRun.completedAt };
+  expect(resolveBotSessionRowStatus({ ...thread, lastVisitedAt: null }, "done", localVisits)).toBe(
+    "done",
+  );
+  expect(
+    resolveBotSessionRowStatus({ ...thread, lastVisitedAt: latestRun.completedAt }, "done", {}),
+  ).toBe("ready");
+  expect(resolveBotSessionRowStatus(thread, "done", localVisits)).toBe("ready");
+  expect(
+    resolveBotSessionRowStatus(
+      { ...thread, environmentId: EnvironmentId.make("other") },
+      "done",
+      localVisits,
+    ),
+  ).toBe("done");
+  expect(
+    resolveBotSessionRowStatus(
+      {
+        ...thread,
+        lastVisitedAt: latestRun.completedAt,
+        latestRun: {
+          ...latestRun,
+          runId: RunId.make("follow-up"),
+          completedAt: "2026-12-01T00:02:00.000Z",
+        },
+      },
+      "done",
+      { [key]: "2026-12-01T01:00:00.000Z" },
+    ),
+  ).toBe("done");
+});
 
 describe("resolveBotTicket", () => {
   it("shows a failure the bot gave up retrying as waiting on the user's decision", () => {

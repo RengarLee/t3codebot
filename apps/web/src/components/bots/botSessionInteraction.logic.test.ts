@@ -3,10 +3,15 @@ import {
   botDeliveryWakeDetail,
   isHiddenBotWakeNotification,
 } from "@t3tools/bot/contracts";
-import { MessageId, RunId } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { MessageId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { selectActiveRightPanelSurface, useRightPanelStore } from "../../rightPanelStore";
+import { makeThreadFixture } from "../../test-fixtures";
 import { deriveMessagesTimelineRows } from "../chat/MessagesTimeline.logic";
+import { botTicketActions } from "./botTicketActions";
 import { isBotTicketSnoozed } from "./botTicketStatus";
 import { isBotSessionThread } from "./useBotSessionChip";
 
@@ -15,6 +20,20 @@ type TimelineEntry = Parameters<typeof deriveMessagesTimelineRows>[0]["timelineE
 const at = (seconds: number) => `2026-11-23T00:00:${String(seconds).padStart(2, "0")}.000Z`;
 
 describe("bot session interaction", () => {
+  it("opens a completed ticket in Home's side panel and preserves its draft", () => {
+    const thread = makeThreadFixture();
+    const home = scopeThreadRef(thread.environmentId, ThreadId.make("home"));
+    const draft = useComposerDraftStore.getState().getComposerDraft(home);
+    botTicketActions(home).select(thread, "done");
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, home),
+    ).toMatchObject({
+      kind: "thread",
+      threadId: thread.id,
+    });
+    expect(useComposerDraftStore.getState().getComposerDraft(home)).toEqual(draft);
+  });
+
   it("returns a snoozed ticket to the action list when its stored deadline passes", () => {
     const thread = { snoozedUntil: at(20) };
     expect(isBotTicketSnoozed(thread, Date.parse(at(19)))).toBe(true);

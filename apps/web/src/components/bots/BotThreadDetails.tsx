@@ -37,6 +37,7 @@ import { cn } from "../../lib/utils";
 import { requestWorkspaceFocus, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import { useProject } from "../../state/entities";
+import { useUiStateStore } from "../../uiStateStore";
 import {
   useEnvironmentHttpBaseUrl,
   useEnvironmentIdentities,
@@ -58,6 +59,7 @@ import { TooltipPopup } from "../ui/tooltip";
 import {
   BOT_TICKET_PRIORITY,
   isBotTicketSnoozed,
+  resolveBotSessionRowStatus,
   resolveBotTicket,
   type BotTicketStatus,
 } from "./botTicketStatus";
@@ -469,19 +471,6 @@ const sessionRowDefaults = {
   onAcknowledgeWoke: ignoreSidebarAction,
 } satisfies Partial<ComponentProps<typeof SidebarThreadRow>>;
 
-const SIDEBAR_TICKET_STATUS: Partial<
-  Record<
-    BotTicketStatus,
-    NonNullable<ComponentProps<typeof SidebarThreadRow>["embedded"]>["status"]
-  >
-> = {
-  blocked: "waiting",
-  needs_decision: "input",
-  done: "done",
-  failed: "failed",
-  settled: "ready",
-};
-
 function BotSessionRow({
   thread,
   status,
@@ -513,7 +502,9 @@ function BotSessionRow({
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const settled = status === "settled";
   const { canOperate, pending, toggle } = useThreadSettleAction(threadRef, settled);
-  const statusOverride = snoozed || status === null ? undefined : SIDEBAR_TICKET_STATUS[status];
+  const statusOverride = useUiStateStore((state) =>
+    resolveBotSessionRowStatus(thread, snoozed ? null : status, state.threadLastVisitedAtById),
+  );
 
   return (
     <SidebarThreadRow

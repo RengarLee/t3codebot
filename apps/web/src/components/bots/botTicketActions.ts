@@ -15,7 +15,7 @@ export function botTicketActions(home: ScopedThreadRef) {
   return {
     open,
     select(thread: EnvironmentThreadShell, status: BotTicketStatus | null) {
-      if (status === "approval" || status === "input") {
+      if (status === "done" || status === "approval" || status === "input") {
         open(thread);
         return;
       }
