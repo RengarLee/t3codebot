@@ -3,6 +3,7 @@ import {
   BotHostError,
   BotServerHost,
   type BotRequestAccess,
+  type BotHostHomeDispatch,
   type BotHostOrchestrationShape,
   type BotHostThreadInfo,
   type BotHostThreadLifecycleEvent,
@@ -17,6 +18,7 @@ import {
 import { BotStore, getRetiredBotProjectIds } from "@t3tools/bot/server/db";
 import { dispatchHomeMessage, readHomeHandoffRun } from "@t3tools/bot/server/homeContext";
 import { botHttpRoutesLayer } from "@t3tools/bot/server/http";
+import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -28,6 +30,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
@@ -38,11 +41,13 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 // oxlint-disable-next-line t3code/no-raw-mcp-registration -- Adds visibility to existing MCP registrations.
 import * as McpServer from "effect/ai/McpServer";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -92,6 +97,226 @@ const EvidenceMessage = OrchestrationV2ConversationMessageJson.mapFields((fields
   creationSource: Schema.optional(fields.creationSource),
 }));
 const decodeEvidenceMessage = Schema.decodeUnknownEffect(Schema.fromJsonString(EvidenceMessage));
+
+const isResultFrame = Schema.is(Schema.Struct({ type: Schema.Literal("result") }));
+const decodeSettingsEnvironment = Schema.decodeUnknownEffect(
+  Schema.Record(Schema.String, Schema.String),
+);
+const encodeVerificationSettings = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const isUnexpectedVerificationAction = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("system"),
+    subtype: Schema.Literals(["api_retry", "model_refusal_fallback", "permission_denied"]),
+  }),
+);
+const isVerificationResult = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("result"),
+    subtype: Schema.Literal("success"),
+    is_error: Schema.Literal(false),
+    num_turns: Schema.Literal(1),
+    stop_reason: Schema.Literal("end_turn"),
+    terminal_reason: Schema.optionalKey(Schema.Literal("completed")),
+    permission_denials: Schema.Tuple([]),
+    result: Schema.String,
+  }),
+);
+
+const verificationEnvironment = {
+  CLAUDE_CODE_MAX_RETRIES: "0",
+  CLAUDE_CODE_RETRY_WATCHDOG: "0",
+  CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
+  CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK: "1",
+  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+  CLAUDE_CODE_DISABLE_REFUSAL_RETRY: "1",
+  CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+  CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES: "0",
+  CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE: "1",
+  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+};
+
+export const makeGenerateHomeVerification = (
+  fs: FileSystem.FileSystem,
+  query: (
+    input: Parameters<typeof claudeQuery>[0],
+  ) => AsyncIterable<unknown> & { close(): void } = claudeQuery,
+): NonNullable<BotHostOrchestrationShape["generateHomeVerification"]> =>
+  Effect.fn("botHostAdapter.generateHomeVerification")(
+    function* ({ instructions, prompt, runtime }) {
+      const { model, environment, binaryPath, cwd, settings, settingSources } = runtime;
+      if (!model.trim() || !cwd.trim()) return yield* Effect.fail("missing runtime");
+      const settingsFile = yield* fs.makeTempFileScoped({
+        prefix: "t3-home-verify-",
+        suffix: ".json",
+      });
+      const transport = Object.fromEntries(
+        Object.entries(settings ?? {}).filter(([key]) =>
+          [
+            "apiKeyHelper",
+            "proxyAuthHelper",
+            "awsCredentialExport",
+            "awsAuthRefresh",
+            "gcpAuthRefresh",
+            "forceLoginMethod",
+            "forceLoginOrgUUID",
+            "forceLoginGatewayUrl",
+            "gatewayInternalNetworks",
+            "allowedProviders",
+            "availableModels",
+            "deniedModels",
+            "enforceAvailableModels",
+            "availableModelsMatch",
+            "modelOverrides",
+          ].includes(key),
+        ),
+      );
+      const settingsEnv = yield* decodeSettingsEnvironment(settings?.env ?? {});
+      // CLI settings override the process environment. Keep the Home's flag-tier credentials off argv.
+      yield* fs.writeFileString(
+        settingsFile,
+        yield* encodeVerificationSettings({
+          ...transport,
+          env: { ...settingsEnv, ...verificationEnvironment },
+          disableAllHooks: true,
+          fallbackModel: [],
+          disableClaudeAiConnectors: true,
+        }),
+        { mode: 0o600 },
+      );
+      const run = yield* Effect.acquireRelease(
+        Effect.try({
+          try: () =>
+            query({
+              prompt,
+              options: {
+                model,
+                cwd,
+                env: { ...environment, ...verificationEnvironment },
+                ...(binaryPath === undefined ? {} : { pathToClaudeCodeExecutable: binaryPath }),
+                tools: [],
+                mcpServers: {},
+                strictMcpConfig: true,
+                permissionMode: "dontAsk",
+                skills: [],
+                maxTurns: 1,
+                persistSession: false,
+                promptSuggestions: false,
+                title: "Home routing",
+                systemPrompt: instructions,
+                settings: settingsFile,
+                extraArgs: {
+                  "safe-mode": null,
+                  "disable-slash-commands": null,
+                  ...(settingSources === undefined ? {} : { "setting-sources": settingSources }),
+                },
+              },
+            }),
+          catch: () => "Home verification could not start",
+        }),
+        (session) => Effect.sync(() => session.close()),
+      );
+      return yield* Effect.tryPromise({
+        try: async () => {
+          let reply: string | undefined;
+          for await (const frame of run) {
+            if (isUnexpectedVerificationAction(frame))
+              throw new Error("Unexpected verification action");
+            if (!isResultFrame(frame)) continue;
+            if (reply !== undefined || !isVerificationResult(frame))
+              throw new Error("Invalid verification result");
+            reply = frame.result;
+          }
+          if (reply === undefined) throw new Error("Verification ended without a completed reply");
+          return reply;
+        },
+        catch: () => "Home verification response was invalid",
+      });
+    },
+    Effect.scoped,
+    Effect.timeout("45 seconds"),
+    Effect.mapError(
+      () =>
+        new BotHostError({
+          operation: "generateHomeVerification",
+          detail: "Home verification did not complete.",
+        }),
+    ),
+  );
+
+export const makeReadHomeRoutingSource = (sql: SqlClient.SqlClient) =>
+  Effect.fn("botHostAdapter.readHomeRoutingSource")(
+    function* (threadId: string, messageId: string) {
+      const [row] = yield* sql<{
+        payload_json: string;
+        restartContinuationOfRunId: string | null;
+        sourceMessageId: string | null;
+      }>`
+        SELECT m.payload_json, json_extract(r.payload_json, '$.restartContinuationOfRunId') AS restartContinuationOfRunId,
+          json_extract(source.payload_json, '$.userMessageId') AS sourceMessageId
+        FROM orchestration_v2_projection_messages m
+        LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id = m.thread_id AND r.run_id = m.run_id
+          AND json_extract(r.payload_json, '$.userMessageId') = m.message_id
+        LEFT JOIN orchestration_v2_projection_runs source ON source.thread_id = r.thread_id
+          AND source.run_id = json_extract(r.payload_json, '$.restartContinuationOfRunId')
+        WHERE m.thread_id = ${threadId} AND m.message_id = ${messageId} AND m.role = 'user' AND m.streaming = 0
+      `;
+      if (!row) return null;
+      const message = yield* decodeEvidenceMessage(row.payload_json);
+      return {
+        messageId: message.id,
+        text: message.text,
+        hasAttachments: message.attachments.length > 0,
+        isDirectUser: isDirectUserMessage(message),
+        senderThreadId: message.senderThreadId ?? null,
+        createdBy: message.createdBy ?? null,
+        creationSource: message.creationSource ?? null,
+        notification: message.notification ?? null,
+        scheduledTaskId: message.scheduledTaskId ?? null,
+        restartContinuationOfRunId: row.restartContinuationOfRunId,
+        sourceMessageId: row.sourceMessageId,
+      };
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError((cause) => toHostError("readHomeRoutingSource", cause)),
+  );
+
+export const makeReadHomeDispatch = (sql: SqlClient.SqlClient, environmentId: EnvironmentId) =>
+  Effect.fn("botHostAdapter.readHomeDispatch")(
+    function* (nativeThreadId: string) {
+      const [row] = yield* sql<
+        Omit<BotHostHomeDispatch, "link" | "environmentId"> & { title: string }
+      >`
+        SELECT t.thread_id AS threadId, t.project_id AS projectId, t.title,
+          json_extract(t.payload_json, '$.settledAt') AS settledAt,
+          json_extract(t.payload_json, '$.snoozedUntil') AS snoozedUntil,
+          json_extract(m.payload_json, '$.senderThreadId') AS senderThreadId,
+          m.message_id AS firstMessageId, json_extract(m.payload_json, '$.text') AS firstMessageText,
+          r.run_id AS initialRunId
+        FROM orchestration_v2_projection_threads t
+        JOIN orchestration_v2_projection_messages m ON m.thread_id = t.thread_id AND m.message_id = t.thread_id
+        JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.ordinal = 1
+          AND r.run_id = m.run_id AND json_extract(r.payload_json, '$.userMessageId') = m.message_id
+        WHERE t.thread_id = ${nativeThreadId} AND t.deleted_at IS NULL
+          AND json_extract(t.payload_json, '$.creationSource') = 'mcp' AND json_extract(t.payload_json, '$.createdBy') = 'agent'
+          AND m.role = 'user' AND m.streaming = 0 AND json_extract(m.payload_json, '$.creationSource') = 'mcp'
+          AND json_extract(m.payload_json, '$.createdBy') = 'agent' AND json_type(m.payload_json, '$.senderThreadId') = 'text'
+          AND json_type(m.payload_json, '$.text') = 'text'
+      `;
+      if (!row) return null;
+      const { title, ...dispatch } = row;
+      return {
+        ...dispatch,
+        environmentId,
+        link: formatThreadLink(
+          { environmentId, threadId: ThreadId.make(dispatch.threadId) },
+          title,
+        ),
+      };
+    },
+    NodeSqliteClient.readOnly,
+    Effect.mapError((cause) => toHostError("readHomeDispatch", cause)),
+  );
 
 type MessageDispatch = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
 
@@ -219,7 +444,7 @@ export const readHomeChoiceTurn = Effect.fn("botHostAdapter.readHomeChoiceTurn")
     (latest.context?.records.length ?? 0) > 0
   )
     return null;
-  const current = { text: latest.text, clarification: null };
+  const current = { messageId: latest.id, text: latest.text, clarification: null };
   if (rows.length !== 1) return current;
   const [prior] = yield* sql<{ prompt: string | null; reply: string | null }>`
     SELECT
@@ -244,7 +469,7 @@ export const readHomeChoiceTurn = Effect.fn("botHostAdapter.readHomeChoiceTurn")
   )
     return current;
   return {
-    text: latest.text,
+    ...current,
     clarification: {
       answer: prompt.text,
       question: reply.text,
@@ -652,7 +877,8 @@ export const layerBotServerHostLive = Layer.effect(
   BotServerHost,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
+    const environmentId = yield* (yield* ServerEnvironment.ServerEnvironmentIdentity)
+      .getEnvironmentId;
     const schedules = yield* ScheduledTasks.ScheduledTaskService;
     const orchestrator = yield* OrchestratorV2.OrchestratorV2;
     const events = yield* EventSinkV2;
@@ -661,6 +887,7 @@ export const layerBotServerHostLive = Layer.effect(
     const projectStore = yield* ProjectStoreV2.ProjectStoreV2;
     const projectService = yield* ProjectService.ProjectService;
     const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+    const verificationFileSystem = yield* FileSystem.FileSystem;
     const random = yield* SecureRandom.SecureRandom;
     const sql = yield* SqlClient.SqlClient;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -687,7 +914,8 @@ export const layerBotServerHostLive = Layer.effect(
     });
 
     const orchestration: BotHostOrchestrationShape = {
-      localEnvironmentId: yield* environment.getEnvironmentId,
+      localEnvironmentId: environmentId,
+      generateHomeVerification: makeGenerateHomeVerification(verificationFileSystem),
       withHomeLock: homeLock.withLock,
       readExecutedHomeHandoff: Effect.fn("botHostAdapter.readExecutedHomeHandoff")(
         function* (candidate) {
@@ -1086,6 +1314,9 @@ export const layerBotServerHostLive = Layer.effect(
         if (records._tag === "None" || records.value.thread.deletedAt !== null) return null;
         return toHostThreadMessages(records.value.messages);
       }),
+
+      readHomeRoutingSource: makeReadHomeRoutingSource(sql),
+      readHomeDispatch: makeReadHomeDispatch(sql, environmentId),
 
       historicalLaunches: Effect.fn("botHostAdapter.historicalLaunches")(function* (homeIds) {
         // A local MCP launch gives its thread and initial message the same command ID.

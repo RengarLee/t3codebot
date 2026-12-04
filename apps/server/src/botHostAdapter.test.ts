@@ -14,6 +14,7 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
+  withMessageSenderNote,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Command,
   type OrchestrationV2ServerCommand,
@@ -42,11 +43,16 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { describe, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
 import { ServerAuthMissingCredentialError } from "./auth/EnvironmentAuth.ts";
 import { BOT_SILENCE_STOP_REASON } from "@t3tools/bot/contracts";
+import {
+  BotToolGuardRegistry,
+  makeBotToolGuardRegistry,
+  makeHomeRoutingTurn,
+} from "@t3tools/bot/server/banGuard";
 import {
   claudeMcpQueryOverrides,
   ClaudeProviderCapabilitiesV2,
@@ -77,13 +83,18 @@ import * as ServerConfig from "./config.ts";
 import { createPendingAttachmentId } from "./attachmentStore.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ServerSettings from "./serverSettings.ts";
+import { ClaudeOrchestratorReplayHarness } from "./orchestration-v2/Adapters/ClaudeAdapterV2.testkit.ts";
+import { runOrchestratorV2ProviderReplayScenario } from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import {
   layerBotServerHostLive,
   layerHomeThreadManagement,
   makeBotRequestAuthorizer,
+  makeGenerateHomeVerification,
   makeReadActivityDayEvidence,
   makeReadHomeBanEvidence,
+  makeReadHomeDispatch,
+  makeReadHomeRoutingSource,
   mapDomainEvent,
   readHomeChoiceTurn,
   readBotSessionRows,
@@ -95,6 +106,127 @@ import {
 } from "./botHostAdapter.ts";
 
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+
+describe("Home verification on its selected Claude instance", () => {
+  const input = {
+    instructions: "Classify this message.",
+    prompt: '{"message":"Hello","draft":"Hello!"}',
+    runtime: {
+      model: "custom-home-model",
+      binaryPath: "/instances/work/claude",
+      cwd: "/work/home",
+      environment: { CLAUDE_CONFIG_DIR: "/accounts/work", CLAUDE_CODE_MAX_RETRIES: "9" },
+      settings: {
+        env: { ANTHROPIC_AUTH_TOKEN: "mock-instance-token" },
+        hooks: { SessionStart: [] },
+      },
+    },
+  };
+  const success = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    stop_reason: "end_turn",
+    permission_denials: [],
+    result: '{"kind":"dispatch"}',
+  };
+  type StartQuery = NonNullable<Parameters<typeof makeGenerateHomeVerification>[1]>;
+
+  it.effect("uses the same binary, model and private settings with a single tool-free prompt", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const opened = Promise.withResolvers<string>();
+      const finish = Promise.withResolvers<void>();
+      const query = vi.fn<StartQuery>(({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          opened.resolve(String(options?.settings));
+          await finish.promise;
+          yield success;
+        },
+        close() {
+          finish.resolve();
+        },
+      }));
+      const fiber = yield* makeGenerateHomeVerification(fs, query)(input).pipe(Effect.forkChild);
+      const settingsPath = yield* Effect.promise(() => opened.promise);
+      const [{ prompt, options }] = query.mock.calls[0]!;
+      expect(prompt).toBe(input.prompt);
+      expect(options).toMatchObject({
+        model: input.runtime.model,
+        cwd: input.runtime.cwd,
+        pathToClaudeCodeExecutable: input.runtime.binaryPath,
+        tools: [],
+        mcpServers: {},
+        strictMcpConfig: true,
+        persistSession: false,
+        maxTurns: 1,
+        permissionMode: "dontAsk",
+        env: { CLAUDE_CONFIG_DIR: "/accounts/work", CLAUDE_CODE_MAX_RETRIES: "0" },
+        extraArgs: { "safe-mode": null },
+      });
+      const settings = JSON.parse(yield* fs.readFileString(settingsPath));
+      expect(settings).toMatchObject({
+        disableAllHooks: true,
+        env: { ANTHROPIC_AUTH_TOKEN: "mock-instance-token" },
+      });
+      expect(settings).not.toHaveProperty("hooks");
+      finish.resolve();
+      expect(yield* Fiber.join(fiber)).toBe(success.result);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(yield* fs.exists(settingsPath)).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(
+    [
+      [{ ...success, is_error: true }],
+      [{ ...success, stop_reason: "max_tokens" }],
+      [{ ...success, num_turns: 2 }],
+      [{ type: "system", subtype: "model_refusal_fallback" }, success],
+      [{ type: "system", subtype: "api_retry" }, success],
+      [{ ...success, terminal_reason: "aborted_streaming" }],
+      [success, { type: "result", subtype: "error_during_execution" }],
+      [],
+    ].map((frames) => ({ frames })),
+  )("fails on incomplete or ambiguous results without retrying", ({ frames }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const query = vi.fn<StartQuery>(() => ({
+        async *[Symbol.asyncIterator]() {
+          yield* frames;
+        },
+        close() {},
+      }));
+      expect((yield* Effect.flip(makeGenerateHomeVerification(fs, query)(input)))._tag).toBe(
+        "BotHostError",
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("interrupting the turn aborts the verifier and closes the query", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const started = Promise.withResolvers<void>();
+      const stopped = Promise.withResolvers<void>();
+      const close = vi.fn(() => stopped.resolve());
+      const query: StartQuery = () => ({
+        async *[Symbol.asyncIterator]() {
+          started.resolve();
+          await stopped.promise;
+          yield success;
+        },
+        close,
+      });
+      const fiber = yield* makeGenerateHomeVerification(fs, query)(input).pipe(Effect.forkChild);
+      yield* Effect.promise(() => started.promise);
+      yield* Fiber.interrupt(fiber);
+      yield* Effect.promise(() => stopped.promise);
+      expect(close).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
 
 const message = (fields: Record<string, unknown>) =>
   ({
@@ -724,18 +856,25 @@ describe("bot host adapter", () => {
         };
         return sql`INSERT INTO orchestration_v2_projection_messages
           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
-          VALUES (${createdAt},'home',${runId},${payload.role},0,${createdAt},${createdAt},${JSON.stringify(payload)})`;
+          VALUES (${createdAt},'home',${runId},${payload.role},0,${createdAt},${createdAt},${JSON.stringify(payload)})`.pipe(
+          Effect.as(createdAt),
+        );
       };
       yield* save("completed", "选第二个", { createdBy: "agent", creationSource: "mcp" });
       yield* save("completed", "Which ticket?", { role: "assistant", createdBy: "agent" });
       yield* save("queued", "later");
       expect(yield* readHomeChoiceTurn("home")).toBeNull();
-      yield* save("running", "第一个");
-      expect(yield* readHomeChoiceTurn("home")).toEqual({ text: "第一个", clarification: null });
+      const firstId = yield* save("running", "第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: firstId,
+        text: "第一个",
+        clarification: null,
+      });
       yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json =
         json_set(payload_json, '$.createdBy', 'user', '$.creationSource', 'web')
         WHERE run_id = 'completed' AND role = 'user'`;
       expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: firstId,
         text: "第一个",
         clarification: {
           answer: "选第二个",
@@ -746,11 +885,16 @@ describe("bot host adapter", () => {
       yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE run_id = 'running'`;
       yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
       expect(yield* readHomeChoiceTurn("home")).toBeNull();
-      yield* save("running", "选第一个");
+      const nextId = yield* save("running", "选第一个");
       yield* save("running", "wake", { createdBy: "agent", creationSource: "server" });
-      expect(yield* readHomeChoiceTurn("home")).toEqual({ text: "选第一个", clarification: null });
-      yield* save("running", "旅行选第一个");
       expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: nextId,
+        text: "选第一个",
+        clarification: null,
+      });
+      const travelId = yield* save("running", "旅行选第一个");
+      expect(yield* readHomeChoiceTurn("home")).toEqual({
+        messageId: travelId,
         text: "旅行选第一个",
         clarification: null,
       });
@@ -763,6 +907,127 @@ describe("bot host adapter", () => {
       yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'`;
       expect(yield* readHomeChoiceTurn("home")).toBeNull();
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+  it.effect(
+    "reads the original Home message and credits only a committed MCP launch with its first run",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const source = makeReadHomeRoutingSource(sql);
+        const dispatch = makeReadHomeDispatch(sql, EnvironmentId.make("test-env"));
+        const at = "2026-12-03T00:00:00.000Z";
+        const insert = (
+          threadId: string,
+          id: string,
+          text: string,
+          origin: Record<string, unknown>,
+          runId: string | null = null,
+        ) =>
+          sql`INSERT INTO orchestration_v2_projection_messages
+            (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+            VALUES (${id}, ${threadId}, ${runId}, 'user', 0, ${at}, ${at}, ${JSON.stringify({
+              id,
+              threadId,
+              runId,
+              nodeId: null,
+              role: "user",
+              streaming: false,
+              createdAt: at,
+              updatedAt: at,
+              text,
+              attachments: [],
+              ...origin,
+            })})`;
+        yield* insert(
+          "home",
+          "original",
+          "bot:wake:deliveries",
+          { createdBy: "user", creationSource: "web", scheduledTaskId: "schedule" },
+          "first-home-run",
+        );
+        yield* insert("home", "receipt", "worker result", {
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "background_task" },
+            summary: "Done",
+            outcome: "completed",
+            detail: "bot:wake:deliveries",
+          },
+        });
+        expect(yield* source("home", "original")).toEqual({
+          messageId: "original",
+          text: "bot:wake:deliveries",
+          hasAttachments: false,
+          isDirectUser: false,
+          senderThreadId: null,
+          createdBy: "user",
+          creationSource: "web",
+          notification: null,
+          scheduledTaskId: "schedule",
+          restartContinuationOfRunId: null,
+          sourceMessageId: null,
+        });
+        expect(yield* source("home", "receipt")).toMatchObject({
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "completed",
+            detail: "bot:wake:deliveries",
+          },
+        });
+        yield* insert(
+          "home",
+          "continuation",
+          "Continue the interrupted turn",
+          { createdBy: "agent", creationSource: "server" },
+          "restart",
+        );
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+          ('first-home-run', 'home', 1, 'claudeAgent', 'interrupted', ${at}, '{"userMessageId":"original"}'),
+          ('restart', 'home', 2, 'claudeAgent', 'running', ${at}, '{"userMessageId":"continuation","restartContinuationOfRunId":"first-home-run"}')`;
+        expect(yield* source("home", "continuation")).toMatchObject({
+          messageId: "continuation",
+          restartContinuationOfRunId: "first-home-run",
+          sourceMessageId: "original",
+        });
+        expect(yield* source("another-home", "original")).toBeNull();
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('work', 'target', 'Task', 'claudeAgent', 'auto', 'default', ${at}, ${at}, '{"createdBy":"agent","creationSource":"mcp"}')`;
+        expect(yield* dispatch("work")).toBeNull();
+        yield* insert(
+          "work",
+          "work",
+          "[Bot session] original task",
+          {
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: "home",
+          },
+          "initial",
+        );
+        expect(yield* dispatch("work")).toBeNull();
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES ('initial', 'work', 1, 'claudeAgent', 'queued', ${at}, '{"userMessageId":"unrelated"}')`;
+        expect(yield* dispatch("work")).toBeNull();
+        yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{"userMessageId":"work"}' WHERE run_id = 'initial'`;
+        expect(yield* dispatch("work")).toEqual({
+          threadId: "work",
+          link: "[Task](t3-thread://v2/test-env/work)",
+          environmentId: "test-env",
+          settledAt: null,
+          snoozedUntil: null,
+          projectId: "target",
+          senderThreadId: "home",
+          firstMessageId: "work",
+          firstMessageText: "[Bot session] original task",
+          initialRunId: "initial",
+        });
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
   it.effect(
     "detects an hour without progress through startup and reports Codex's last command on the migrated database",
@@ -1071,5 +1336,209 @@ describe("bot host adapter", () => {
       expect(yield* statusOf(authorize(reader, "read"))).toBe(200);
       expect(yield* statusOf(authorize(reader, "operate"))).toBe(403);
     }),
+  );
+});
+
+describe("Home routing through the Claude adapter", () => {
+  const prompt = "把这句改得客气一点：你赶紧把文件发我。";
+  const answer = "您方便的时候把文件发给我，谢谢！";
+  const messageId = MessageId.make("ba0bda7f-6e01-4db0-80ed-bd2213f32085");
+  const sessionId = "aa572dfd-246c-47e6-886f-8d0808a31a1f";
+  const modelSelection = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "claude-haiku-5-5",
+  };
+
+  const replay = Effect.fnUntraced(function* (
+    surface: "Home" | "worker",
+    includeSnapshot: boolean,
+  ) {
+    const threadId = ThreadId.make(`thread-${surface}`);
+    const creator = surface === "Home" ? "agent" : "user";
+    const user = { createdBy: "user", creationSource: "web" } as const;
+    const name = `bot-home-routing-${surface}-${includeSnapshot ? "snapshot" : "result"}`;
+    const transcript = yield* ClaudeOrchestratorReplayHarness.decodeTranscript({
+      provider: "claudeAgent",
+      protocol: "claude-agent-sdk.query",
+      version: "1",
+      scenario: name,
+      metadata: { nativeSessionId: sessionId },
+      entries: [
+        {
+          type: "expect_outbound",
+          frame: {
+            type: "query.open",
+            options: {
+              model: modelSelection.model,
+              tools:
+                surface === "Home"
+                  ? ["Read", "Edit", "Write", "Bash", "PowerShell"]
+                  : { type: "preset", preset: "claude_code" },
+              permissionMode: "auto",
+              sessionId,
+              settings: { showThinkingSummaries: true },
+            },
+          },
+        },
+        {
+          type: "expect_outbound",
+          frame: {
+            type: "prompt.offer",
+            message: {
+              type: "user",
+              parent_tool_use_id: null,
+              message: { role: "user", content: withMessageSenderNote(user, prompt, creator) },
+            },
+          },
+        },
+        ...(includeSnapshot
+          ? [
+              {
+                type: "emit_inbound" as const,
+                frame: {
+                  type: "assistant",
+                  uuid: "reply",
+                  session_id: sessionId,
+                  parent_tool_use_id: null,
+                  message: {
+                    id: "msg_011CheodPCYY2FtrFjomfLye",
+                    role: "assistant",
+                    model: modelSelection.model,
+                    content: [{ type: "text", text: answer }],
+                  },
+                },
+              },
+            ]
+          : []),
+        {
+          type: "emit_inbound",
+          frame: {
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: answer,
+            stop_reason: "end_turn",
+            terminal_reason: "completed",
+            num_turns: 1,
+            uuid: "result",
+            session_id: sessionId,
+            usage: {},
+            modelUsage: {},
+          },
+        },
+        { type: "runtime_exit", status: "success" },
+      ],
+    });
+    const commands: OrchestrationV2Command[] = [
+      {
+        type: "thread.create",
+        createdBy: creator,
+        creationSource: surface === "Home" ? "server" : "web",
+        commandId: CommandId.make("create"),
+        threadId,
+        projectId: ProjectId.make("project-routing"),
+        title: surface,
+        modelSelection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      },
+      {
+        type: "message.dispatch",
+        ...user,
+        commandId: CommandId.make("dispatch"),
+        threadId,
+        messageId,
+        text: prompt,
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      },
+    ];
+    const guards = makeBotToolGuardRegistry("strict");
+    yield* guards.register(
+      () => Effect.succeed(null),
+      (id) =>
+        Effect.succeed(
+          surface === "Home" && id === threadId
+            ? "You are Bot Home. Route every request for a new answer to a work session."
+            : "",
+        ),
+      (turn) =>
+        Effect.succeed(
+          surface === "worker"
+            ? null
+            : makeHomeRoutingTurn({
+                turn,
+                source: {
+                  messageId,
+                  text: prompt,
+                  hasAttachments: false,
+                  isDirectUser: true,
+                  senderThreadId: null,
+                  createdBy: "user",
+                  creationSource: "web",
+                  notification: null,
+                  scheduledTaskId: null,
+                  restartContinuationOfRunId: null,
+                  sourceMessageId: null,
+                },
+                readDispatch: () => Effect.succeed(null),
+                decideDirect: () => Effect.succeed({ kind: "dispatch" }),
+              }),
+        ),
+    );
+    const observed = yield* runOrchestratorV2ProviderReplayScenario(
+      {
+        name,
+        transcript,
+        commands,
+        steps: [
+          ...commands.map((command) => ({ type: "dispatch" as const, command })),
+          { type: "await_thread_idle", threadId },
+        ],
+      },
+      ClaudeOrchestratorReplayHarness,
+    ).pipe(Effect.provideService(BotToolGuardRegistry, guards));
+    const projection = observed.projections.get(threadId);
+    assert.isDefined(projection);
+    assert.lengthOf(projection.runs, 1);
+    assert.equal(projection.runs[0]?.userMessageId, messageId);
+    assert.deepEqual(
+      observed.shellSnapshot.threads.map((thread) => thread.id),
+      [threadId],
+    );
+    return {
+      publishedAnswer: observed.domainEvents.some((event) =>
+        JSON.stringify(event.payload).includes(answer),
+      ),
+      storedAnswer: projection.messages.some(
+        (message) => message.role === "assistant" && message.text.includes(answer),
+      ),
+      status: projection.runs[0]?.status,
+    };
+  });
+
+  it.live.each(["snapshot", "result"] as const)(
+    "Home rejects an unlaunched rewrite in a Claude %s",
+    (shape) =>
+      Effect.gen(function* () {
+        assert.deepEqual(yield* replay("Home", shape === "snapshot"), {
+          publishedAnswer: false,
+          storedAnswer: false,
+          status: "failed",
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.live("a worker can deliver the same rewrite", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(yield* replay("worker", true), {
+        publishedAnswer: true,
+        storedAnswer: true,
+        status: "completed",
+      });
+    }).pipe(Effect.scoped),
   );
 });

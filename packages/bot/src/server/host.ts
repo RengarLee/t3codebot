@@ -1,3 +1,8 @@
+import type {
+  OrchestrationV2Actor,
+  OrchestrationV2CreationSource,
+  OrchestrationV2Notification,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -162,6 +167,42 @@ export interface BotDeliveryMemoryContext {
   }>;
 }
 
+export interface BotHostHomeRoutingSource {
+  readonly messageId: string;
+  readonly text: string;
+  readonly hasAttachments: boolean;
+  readonly isDirectUser: boolean;
+  readonly senderThreadId: string | null;
+  readonly createdBy: OrchestrationV2Actor | null;
+  readonly creationSource: OrchestrationV2CreationSource | null;
+  readonly notification: Pick<OrchestrationV2Notification, "source" | "outcome" | "detail"> | null;
+  readonly scheduledTaskId: string | null;
+  readonly restartContinuationOfRunId: string | null;
+  readonly sourceMessageId: string | null;
+}
+
+export interface BotHostHomeVerificationRuntime {
+  readonly model: string;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly cwd: string;
+  readonly binaryPath?: string | undefined;
+  readonly settings?: Readonly<Record<string, unknown>> | undefined;
+  readonly settingSources?: string | undefined;
+}
+
+export interface BotHostHomeDispatch {
+  readonly threadId: string;
+  readonly environmentId: string;
+  readonly settledAt: string | null;
+  readonly snoozedUntil: string | null;
+  readonly link: string;
+  readonly projectId: string;
+  readonly senderThreadId: string;
+  readonly firstMessageId: string;
+  readonly firstMessageText: string;
+  readonly initialRunId: string;
+}
+
 export interface BotActivityHistoryRow {
   readonly threadId: string;
   readonly deleted: boolean;
@@ -233,6 +274,11 @@ export type BotHostThreadLifecycleEvent =
  */
 export interface BotHostOrchestrationShape {
   readonly localEnvironmentId?: string;
+  readonly generateHomeVerification?: (input: {
+    readonly instructions: string;
+    readonly prompt: string;
+    readonly runtime: BotHostHomeVerificationRuntime;
+  }) => Effect.Effect<string, BotHostError>;
   readonly readExecutedHomeHandoff?: (
     candidate: HomeHandoffCandidate,
   ) => Effect.Effect<string | null, BotHostError>;
@@ -243,6 +289,7 @@ export interface BotHostOrchestrationShape {
   readonly isThreadBusy: (threadId: string) => Effect.Effect<boolean, BotHostError>;
   readonly readHomeChoiceTurn?: (threadId: string) => Effect.Effect<
     {
+      readonly messageId?: string;
       readonly text: string;
       readonly clarification: { answer: string; question: string; askedAt: string } | null;
     } | null,
@@ -326,6 +373,13 @@ export interface BotHostOrchestrationShape {
   readonly readThreadMessages: (
     threadId: string,
   ) => Effect.Effect<ReadonlyArray<BotHostThreadMessage> | null, BotHostError>;
+  readonly readHomeRoutingSource?: (
+    threadId: string,
+    messageId: string,
+  ) => Effect.Effect<BotHostHomeRoutingSource | null, BotHostError>;
+  readonly readHomeDispatch?: (
+    nativeThreadId: string,
+  ) => Effect.Effect<BotHostHomeDispatch | null, BotHostError>;
   readonly readDeliveryMemoryContext: (
     threadId: string,
     runId: string,

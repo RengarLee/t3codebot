@@ -6724,6 +6724,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const clearedNativeSessions = new Map<string, string>();
         const runtimeContext = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(runtimeContext);
+        const homeRouting = BotToolGuard.claudeSession(botToolGuards, runPromise);
 
         // Overlays state the adapter owns per native session onto persisted provider metadata.
         const withAdapterNativeMetadata = (
@@ -6770,6 +6771,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         };
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) => {
+          if (homeRouting.hold(event)) return Effect.void;
           if (event.type === "provider_thread.updated") {
             const nativeThreadId = event.providerThread.nativeThreadRef?.nativeId ?? "";
             event = {
@@ -9908,6 +9910,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly result?: SDKResultMessage;
         }) {
           // A turn stopped by the retry budget settles as failed with the retry's error.
+          const reply = yield* homeRouting.finish(requested.status, requested.result);
+          if (reply?.failure)
+            requested = { ...requested, status: "failed", failure: reply.failure };
           const retryBudgetFailure = requested.context.retryBudgetFailure;
           const input =
             requested.status === "interrupted" && retryBudgetFailure !== undefined
@@ -10008,6 +10013,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             subagentToolCalls.delete(toolCall.nativeItemId);
           }
 
+          if (reply) homeRouting.replaceDraft(input.context.assistant, reply.text);
           const fallbackText = joinFallbackText(
             input.context.assistant.earlierFallbackText,
             input.context.assistant.fallbackText,
@@ -13591,15 +13597,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
-          const onStop: HookCallback = () =>
+          const onStop: HookCallback = (hook, _toolUseId, { signal }) =>
             runPromise(
               Effect.gen(function* () {
-                if (goalsByNativeThread.get(nativeThreadId)?.status !== "active") return {};
+                if (goalsByNativeThread.get(nativeThreadId)?.status !== "active") {
+                  const turn = yield* Ref.get(activeTurn);
+                  if (!turn || (yield* Ref.get(interruptedTurns)).has(turn.providerTurnId))
+                    return {};
+                  return yield* homeRouting.stop(hook, signal);
+                }
                 const pendingWake = (yield* mcpSessions.read(turnInput.threadId))?.hasPendingWake;
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
-          const botThread = yield* BotToolGuard.claudeThread(botToolGuards, turnInput, runPromise);
+          const botThread = yield* homeRouting.thread(turnInput);
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             botHome: botThread.botThreadInstructions !== "",
@@ -14198,7 +14209,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                       Effect.provideService(Path.Path, path),
                     );
+            yield* homeRouting.start(turnInput);
             const querySession = yield* openQuery(turnInput, nativeThreadId, queryPolicy);
+            homeRouting.selectModel(querySession.selection.apiModelId);
             yield* applySessionTitle(querySession.query, nativeThreadId, turnInput.appThread.title);
             const autoCompactWindow = yield* resolveAutoCompactWindow(
               querySession.settingsCwd,
@@ -14674,6 +14687,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const steerTurn = Effect.fn("ClaudeAdapterV2.steerTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2SteerInput) {
+            if (homeRouting.separateSteer()) {
+              return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                driver: CLAUDE_PROVIDER,
+                providerThreadId: turnInput.providerThread.id,
+                providerTurnId: turnInput.providerTurnId,
+              });
+            }
             modelCatalog = yield* loadModelCatalog;
             // Measured from the request, not from when the moves are forked:
             // building the message and the moves can take clock time a timer
