@@ -34,6 +34,24 @@ describe("bot session interaction", () => {
     expect(useComposerDraftStore.getState().getComposerDraft(home)).toEqual(draft);
   });
 
+  it("attaches a ticket to Home's composer without opening the side panel", () => {
+    const thread = makeThreadFixture({
+      id: ThreadId.make("ticket-attach"),
+      title: "Nightly audit",
+    });
+    const home = scopeThreadRef(thread.environmentId, ThreadId.make("home-attach"));
+    botTicketActions(home).attach(thread);
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, home),
+    ).toBeNull();
+    expect(useComposerDraftStore.getState().getComposerDraft(home)?.threadContexts).toEqual([
+      expect.objectContaining({
+        threadId: thread.id,
+        title: "Nightly audit",
+      }),
+    ]);
+  });
+
   it("returns a snoozed ticket to the action list when its stored deadline passes", () => {
     const thread = { snoozedUntil: at(20) };
     expect(isBotTicketSnoozed(thread, Date.parse(at(19)))).toBe(true);
