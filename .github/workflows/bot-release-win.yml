@@ -263,6 +263,7 @@ jobs:
           name: cli-win-${{ inputs.arch }}
           path: release-cli/*
           if-no-files-found: error
+          retention-days: 1
           compression-level: 0
 
       - name: Build Windows desktop artifact
@@ -389,6 +390,7 @@ jobs:
           name: desktop-win-${{ inputs.arch }}
           path: release-publish/*
           if-no-files-found: error
+          retention-days: 1
           compression-level: 0
 
   verify:
